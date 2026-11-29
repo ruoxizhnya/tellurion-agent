@@ -19,6 +19,7 @@ verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节�
 | 改表 / 加列 | [`db-schema.md`](db-schema.md) |
 | 加 / 改接口 | [`api-schema.md`](api-schema.md) |
 | 改数据流向或顺序 | [`dataflow.md`](dataflow.md) |
+| 值班 / 排查故障 / 启动与配额 | [`runbook.md`](runbook.md) |
 | 想知道"为什么这样设计" | [`adr/`](adr/README.md) |
 | 要做删档 / 迁移 / 流程变更 | [`odr/`](odr/README.md) |
 | 查历史 | [`archive/`](archive/README.md) |
@@ -31,6 +32,7 @@ verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节�
 | [`db-schema.md`](db-schema.md) | **表结构唯一真相源** + 所有权声明 | 改表的人 |
 | [`api-schema.md`](api-schema.md) | **对外接口唯一真相源** + 错误码 / 幂等 / 兼容 | 改接口的人 |
 | [`dataflow.md`](dataflow.md) | 数据流向、时序、fail-closed 点、不变量 | 改链路的人 |
+| [`runbook.md`](runbook.md) | 运维手册：启动、健康检查、配额与故障排查（**不是给 agent 的上下文**，是值班用） | 值班 / 运维 |
 | [`archive/contracts-import-replacement-2026-10-23.md`](archive/contracts-import-replacement-2026-10-23.md) | S1 下游腿 agent 侧 import 全替清单（A4 产出 / B4 输入，**已执行并归档**） | 只读 |
 | [`s3-decoupling-plan.md`](s3-decoupling-plan.md) | S3 去 core 实现包 import 的 15 包拆解清单：三类归属、逐包动作、子批顺序、core 侧前置（B6 产出；**S3-a~d 已全部执行，2026-10-25**） | 查 S3 决策与施工记录时 |
 | [`TASKS.md`](TASKS.md) | 可执行任务（六字段） | 每个人 |
