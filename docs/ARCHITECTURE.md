@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-11
-verified-by: 代码-文档对齐审计 —— 配置行号随 `config/ai-service.yaml` 重排校正（`:101`→`:72`）；DBT-18 状态按归档翻 ✅；三份契约（db / api / dataflow）边界未变
+last-verified: 2026-11-30
+verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节与本次治理修复；仅文档复核，未重验代码现状）；此前：代码-文档对齐审计 —— 配置行号随 `config/ai-service.yaml` 重排校正（`:101`→`:72`）；DBT-18 状态按归档翻 ✅；三份契约（db / api / dataflow）边界未变
 ---
 
 # 架构 — tellurion-agent
