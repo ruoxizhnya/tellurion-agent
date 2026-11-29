@@ -118,6 +118,6 @@ tellurion-agent
 
 > 本节只记**本仓在 v2.0 中会多做什么**，是目标而非现状；现行行为以上文与三份契约为准。v2.0 的唯一目标真相在 `tellurion-docs:docs/design/v2-0-target-architecture.md`，本仓不复制其正文；施工只认 `tellurion:docs/TASKS.md` 的工单，所需 ADR 未 `Accepted` 前不得当成已批准，未触发不建设。（2026-11-30 增补）
 
-- **本仓增量**：维持 Hermes 单一编排，复用 5+1 验证并完整计数；按痛点接入可选 Python 粗筛（只读研究快照、无生产写权、只有淘汰权；须 `ADR-042` `Proposed` → `Accepted`），按门禁评估旁路 challenger。
+- **本仓增量**：维持 Hermes 单一编排，复用 5+1 验证并完整计数；按痛点接入可选 Python 粗筛（只读研究快照、无生产写权、只有淘汰权；边界见已生效的 `ADR-042`，启用条件见其 D11 触发度量），按门禁评估旁路 challenger。
 - **门禁关联**：P1b（5+1 完整计数、未评估 ≠ 通过）、P1d、P2b。
 - **不变边界**：不在进程内跑引擎、不直连 core 业务表、不逐 bar 远程；AI 不直接下单或绕过确定性执行链。
