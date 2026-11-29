@@ -188,7 +188,16 @@ func redundancyProbability(r RedundancyResult) float64 {
 }
 
 func redundancyChallenges(in RedundancyInput, r RedundancyResult) []Challenge {
-	var cs []Challenge
+	// 先说读数，再说异常：这一维算过之后必须留下「跟几条比过、最大相关多少」，
+	// 否则一个没有触阈值的结论只有概率没有依据，读的人无从复核。
+	cs := []Challenge{{
+		Dimension: DimensionRedundancy,
+		Severity:  SeverityNote,
+		Message: fmt.Sprintf(
+			"冗余维已评估：与 %d 条已有策略比较，最大 |ρ|=%.2f（与「%s」），"+
+				"平均 |ρ|=%.2f，样本 %d 期。",
+			r.Compared, r.MaxAbsCorr, r.MaxCorrName, r.MeanAbsCorr, r.SampleSize),
+	}}
 
 	switch {
 	case r.MaxAbsCorr >= NearDuplicateThreshold:

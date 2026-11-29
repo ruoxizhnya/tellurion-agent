@@ -41,6 +41,7 @@
 | AGENT-PROBE-HEALTHZ | 增加 `/healthz` 并保留 `/health` 兼容别名 | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-PROBE-HEALTHZ) |
 | AGENT-README-DEPENDENCY-WORDING | README 依赖口径澄清（无 Go 编译依赖 vs 运行期 HTTP 单向依赖） | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-README-DEPENDENCY-WORDING) |
 | AGENT-CI-GATES | CI 起 PG + gofmt 门 + 覆盖率门（库侧 21 条 SKIP→PASS；实测 65.6% → 门 60%） | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-CI-GATES) |
+| AGENT-V2-P1B-REDUNDANCY-EXISTING | 冗余维喂 `Existing` 输入，避免整维「未评估」 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-V2-P1B-REDUNDANCY-EXISTING) |
 
 ---
 
@@ -991,3 +992,30 @@
 - **破坏 / 负向验证（真做真还原）**：① 删 `pkg/ai/gene_pool/integration_test.go` ⇒ **64.0%**（仍门内，单文件最大影响 1.6 点）；② 删 `pkg/ai/tools/builtin` + `pkg/ai/pipeline` 两包全部测试 ⇒ **46.8% < 60% 门红**，逐字节还原后 `git status` 为空；③ 删到破坏编译的用例 ⇒ 测试步 `EXIT=1`；④ **如实登记**：漏配 DSN 实测 `62.5% > 60%`，本仓这项**不**单独触红（测试面 7,202 条语句），门的定位是防累计漂移 + 拦大块测试丢失。
 - **文档**：`AGENTS.md` §2 补 CI 链（gofmt / 迁移 / 覆盖率门）、两条 bullet（DB 腿 21 条 SKIP→PASS、门 60% 的来源与边界）与 `-p 1` 必需说明；`docs/TASKS.md` 三单收口指针、frontmatter 记 `completed-2026-11-13`。
 - **门禁**：`gofmt -l .` 无输出；`go build ./...` / `go vet ./...` / `go test ./... -count=1 -p 1`（无 DSN，库侧按设计 skip）全绿；`python -c "import yaml;yaml.safe_load(open('.github/workflows/ci.yml'))"` 解析通过。
+
+---
+
+## 2026-11-30 收口（v2.0 门禁 · P1b）
+
+<a id="AGENT-V2-P1B-REDUNDANCY-EXISTING"></a>
+### AGENT-V2-P1B-REDUNDANCY-EXISTING · 冗余维喂 `Existing` 输入，避免整维「未评估」 [P2] ✅ 2026-11-30
+
+> 档 5（v2 门禁）· 来源：v2 目标 §6 P1b / §5.3（未评估 ≠ 通过）· 依赖：无（可立即开工）
+
+- **① 目标**：让 5+1 验证里的冗余维在真实探索轮次中有 `Existing` 输入可用，从而产出真实评估而不是整维 `unassessed`。
+- **② 上下文（实测）**：聚合器已支持 `Existing` 输入并且缺输入时整维标「未评估」（`pkg/ai/validation/aggregate.go:198-216`），计数与失败基数也已完整（`aggregate.go:24-62,96-216`、`pkg/ai/loop/loop.go:319-335`）；**未确证**生产循环是否真的把候选集喂给冗余维（本次只读静态核对，未跑真轮次），因此本条只写「待证伪 + 补齐」，不假设已坏。
+- **③ 要求**：① 读码确认生产路径（`pkg/ai/loop`）是否构造并传入 `Existing`，把结论写进本条施工记录；② 未传则补输入（候选 = 本轮已有策略 / 因子集合），**不得**把「缺输入」改成「默认通过」（ADR-041）；③ 补一条集成用例：喂 3 个 `Existing` 候选 + 1 个新候选，断言冗余维产出真实结论且 `unassessed=false`；④ 读数证据入 verdict 原文（不是测试日志里的一句话）。
+- **④ 约束与非目标**：不改 ADR-041 冻结的验证器语义；不为此重建验证框架（目标 §5.3）；不引入粗筛；不改六维权重。
+- **⑤ 验收**（可机械执行）：① `go test ./pkg/ai/validation -run 'TestRedundancy_WithExistingInput|TestRedundancy_MissingInputUnassessed' -count=1` PASS（有输入 → 该维结论非空；无输入 → 该维 `unassessed=true` 且整维有否决权）；② 一次探索轮次的 verdict（落盘或接口返回）中冗余维 `unassessed=false` 并带理由文本；③ 破坏验证：移除 `Existing` 注入 ⇒ 用例 ① 第二条本来就要绿、第一条红（该维回到未评估）。
+- **⑥ 边界**：验证器输入与循环编排在本仓；verdict 展示归 `tellurion-ui`；verdict 资产登记归 `tellurion-strategy`。
+
+**施工记录（2026-11-30）**：
+
+- **① 读码结论（② 的「待证伪」成立为「确实没传」）**：`pkg/ai/loop/loop.go` 的 `Controller.Run` 构造 `validation.Proposal` 时只填 `Name / Result / NumTrials / FailedTrials / Neighbors / Bias`，**没有 `Existing`**；非测试代码全仓 `grep "Existing"` 除 docs 外只命中 `pkg/ai/validation` 自身（`aggregate.go:45,199`、`redundancy.go:56,116,153,317`），无一处写侧构造。⇒ 生产路径上冗余维的 `len(p.Existing)==0` 恒成立，整轮探索每一次尝试都落进 `aggregate.go:209-216` 的「未评估」分支。本轮不假设「聚合器坏了」——它没问题，缺的是接线。
+- **② 补齐（候选 = 本轮已有策略）**：`pkg/ai/loop/loop.go` 的 `Run` 新增 `existing map[string]*domain.BacktestResult`（容量 `MaxTries`，键 = `本轮第N次尝试`），随 `Proposal.Existing` 传入；**先裁决、后入册**——本次尝试不进自己的对照集，避免与自身比出 |ρ|=1 的假结论；只有 `a.OK` 的尝试入册（失败/无效运行没有可用净值曲线，不入册也不伪造）。第 1 次尝试时 `existing` 必为空，冗余维如实记未评估并附「没有传入已有策略」note —— 缺输入仍走未评估路径，**没有**改成默认通过。
+- **③ 读数入 verdict 原文**：`pkg/ai/validation/redundancy.go` 的 `redundancyChallenges` 首条补一条 `SeverityNote` 读数说明（比较条数 / 最大 |ρ| 与对手名 / 平均 |ρ| / 样本期数）。**概率、阈值（0.7 / 0.9 / 30 点 / 收缩先验）、blocking 判据一律未动**，ADR-041 冻结的验证器语义不变；之前只有触发阈值时才有文本，未触阈值时结论只剩一个数字，读的人无从复核。
+- **④ 测试（先红后绿）**：`pkg/ai/validation/aggregate_test.go` 新增 `TestRedundancy_WithExistingInput` / `TestRedundancy_MissingInputUnassessed`，并补 `varyingResult` 夹具 —— 收益**逐期不同**的净值曲线（既有 `resultFixture` 是同一收益率连乘，收益序列近乎恒定，Pearson 在零方差序列上无定义，拿它测冗余维是在测噪声）。`pkg/ai/loop/loop_redundancy_test.go` 新增 `TestLoop_RedundancyUsesPriorAttempts`：4 次尝试 = 3 个已有 + 1 个新，断言第 1 次 `unassessed`、第 4 次 `compared=3`、同一主线的尝试必须出 blocking 且点名「本轮第N次尝试」、note 带读数，并对 `json.Marshal(verdict)` 断言 `"redundancy":{"compared":3` / `"max_corr_name":"本轮第` / `"sample_size":` 出现在**落盘/接口返回的那份 payload** 里。`cmd/ai/explore_redundancy_api_test.go` 新增 `TestExploreStatus_RedundancyAssessedWithPriorAttempts`：走 `POST /api/explore/runs` → `GET /api/explore/runs/{id}`，直接验状态接口返回的 verdict（这是 ② 的「接口返回」支路）。
+- **⑤ 验收（真实输出）**：`go test ./pkg/ai/validation -run 'TestRedundancy_WithExistingInput|TestRedundancy_MissingInputUnassessed' -count=1` → PASS（2/2）。`go test ./pkg/ai/loop -run TestLoop_RedundancyUsesPriorAttempts -count=1 -v` → PASS，日志实测 `冗余质疑：与「本轮第3次尝试」的相关 |ρ|=1.00 —— 基本是同一条策略换了参数…`。`go test ./cmd/ai -run TestExploreStatus_RedundancyAssessedWithPriorAttempts -count=1` → PASS。全仓 `go build ./...` / `go vet ./...` / `gofmt -l pkg cmd`（无输出）/ `go test ./... -count=1` 全绿。覆盖率（改动所在包）：`validation 90.1%`、`loop 97.8%`（既有 floor 60%，未下降）；新增/改动语句在 `-coverprofile` 里逐块命中 `1`（loop.go 260-302、331-358；redundancy.go 190-211 全覆盖）。
+- **⑥ 破坏验证（真做真还原）**：**A. 移除 `Existing` 注入**（删 `loop.go` 的 `Existing: existing,` 一行）⇒ `pkg/ai/loop` 红（`前 3 次成功尝试应成为冗余维的已有输入，实际未评估：[bias redundancy causal]`）+ `cmd/ai` 接口用例红（`…实际未评估：[redundancy causal]`），`pkg/ai/validation` 两条仍绿（它们自己直接喂输入，与任务 ③ 描述的一致）；**B. 移除读数 note**（`redundancyChallenges` 首条换回 `[]Challenge{}`）⇒ `TestRedundancy_WithExistingInput` 红（`冗余维已评估却没有读数说明`）。两次均逐字节还原：`loop.go` SHA256 `85A04E15…B2286`、`redundancy.go` SHA256 `8FADBEC1…7D48C` 与改坏前一致，还原后复绿。
+- **⑦ 未覆盖（如实登记，不是通过）**：真栈端到端一轮（起 ai-service + core 回测、verdict 落 `ai.experiments` 行后回读）**未执行** —— 本机 Docker engine 未运行（`docker ps` → `open //./pipe/dockerDesktopLinuxEngine` 失败），core 回测服务未监听 8080/8081（只有本机 PG 5432 在听），起不了完整栈。替代证据是同一份 payload：落盘走 `cmd/ai` 的 `recordVerdict` = `json.Marshal(a.Verdict)`，与 ④ 中被断言的 JSON 是同一对象、同一序列化路径；接口支路已由 `TestExploreStatus_RedundancyAssessedWithPriorAttempts` 真跑 httptest 路由验证。严格栈级复跑待环境可用时补。
+- **⑧ 未改**：不改 ADR-041 语义（概率/阈值/blocking 判据）；不引入粗筛（ADR-042 触发条件仍未满足，见 TASKS.md「不立项」）；不改六维权重；UI 展示与 verdict 资产登记不在本仓。

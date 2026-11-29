@@ -1,7 +1,9 @@
 package validation
 
 import (
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -181,6 +183,107 @@ func TestAggregate_RedundancyIncludedWhenPeersGiven(t *testing.T) {
 	if v.Dimensions[DimensionRedundancy] > 0.1 {
 		t.Fatalf("与完全相同的策略比，冗余概率应很低，实际 %.3f",
 			v.Dimensions[DimensionRedundancy])
+	}
+}
+
+// varyingResult 造一份「收益逐期不同」的回测结果。
+//
+// 冗余维要算相关性，而 resultFixture 的净值是同一收益率连乘出来的 ——
+// 收益序列近乎恒定，Pearson 在这种序列上没有可用的定义（见 redundancy.go 的
+// isConstant）。这里显式给一条会波动的收益序列。
+func varyingResult(returns []float64, sharpe float64) *domain.BacktestResult {
+	start := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	values := make([]domain.PortfolioValue, len(returns)+1)
+	eq := 1_000_000.0
+	values[0] = domain.PortfolioValue{Date: start, TotalValue: eq}
+	for i, r := range returns {
+		eq *= 1 + r
+		values[i+1] = domain.PortfolioValue{Date: start.AddDate(0, 0, i+1), TotalValue: eq}
+	}
+	return &domain.BacktestResult{
+		SharpeRatio:     sharpe,
+		TotalReturn:     eq/1_000_000.0 - 1,
+		TotalTrades:     1,
+		PortfolioValues: values,
+		Trades: []domain.Trade{{
+			Symbol: "600000.SH", Direction: domain.DirectionLong,
+			Quantity: 1000, Price: 50, Timestamp: start,
+		}},
+		UniverseMaxSize: intPtr(40),
+	}
+}
+
+// 有已有策略时，冗余维必须给出**真实结论**：进 Dimensions、不进 Unassessed，
+// 且读数与理由落在 verdict 原文里 —— 不是只在测试日志里说一句。
+func TestRedundancy_WithExistingInput(t *testing.T) {
+	cand := varyingResult(series(300, 1), 1.0)
+	peers := map[string]*domain.BacktestResult{
+		"peer-a": varyingResult(series(300, 11), 1.0),
+		"peer-b": varyingResult(series(300, 12), 1.0),
+		"peer-c": varyingResult(series(300, 13), 1.0),
+	}
+
+	v := ValidateProposal(Proposal{Result: cand, NumTrials: 3, Existing: peers})
+
+	prob, ok := v.Dimensions[DimensionRedundancy]
+	if !ok {
+		t.Fatalf("喂了 3 条已有策略，冗余维却未评估：%v", v.Unassessed)
+	}
+	if prob < 0 || prob > 1 {
+		t.Fatalf("冗余维概率越界：%.3f", prob)
+	}
+	if containsString(v.Unassessed, DimensionRedundancy) {
+		t.Fatalf("冗余维已有结论，不该再记进 Unassessed：%v", v.Unassessed)
+	}
+	if v.Redundancy == nil {
+		t.Fatal("冗余维的完整结果必须挂进 verdict，否则读数无处可查")
+	}
+	if v.Redundancy.Compared != len(peers) {
+		t.Fatalf("应比较 %d 条已有策略，实际 %d", len(peers), v.Redundancy.Compared)
+	}
+
+	// 读数证据入 verdict 原文：note 里要能看到比了几条、最大 |ρ| 是多少。
+	var note string
+	for _, c := range v.Challenges {
+		if c.Dimension == DimensionRedundancy && c.Severity == SeverityNote {
+			note = c.Message
+			break
+		}
+	}
+	if note == "" {
+		t.Fatalf("冗余维已评估却没有读数说明：%+v", v.Challenges)
+	}
+	if !strings.Contains(note, fmt.Sprintf("%d 条", len(peers))) {
+		t.Fatalf("读数说明里应写清比较了几条已有策略，实际 %q", note)
+	}
+	if !strings.Contains(note, fmt.Sprintf("|ρ|=%.2f", v.Redundancy.MaxAbsCorr)) {
+		t.Fatalf("读数说明里应带最大相关读数 |ρ|=%.2f，实际 %q", v.Redundancy.MaxAbsCorr, note)
+	}
+}
+
+// 没有已有策略时，冗余维必须**诚实记未评估**（ADR-041：缺输入不等于通过），
+// 不能造一个中性结论冒充「查过了」。
+func TestRedundancy_MissingInputUnassessed(t *testing.T) {
+	v := ValidateProposal(Proposal{Result: varyingResult(series(300, 1), 1.0), NumTrials: 3})
+
+	if _, ok := v.Dimensions[DimensionRedundancy]; ok {
+		t.Fatal("没有已有策略时冗余维不该给出概率 —— 那会被读成「不冗余」")
+	}
+	if !containsString(v.Unassessed, DimensionRedundancy) {
+		t.Fatalf("冗余维应记进 Unassessed，实际 %v", v.Unassessed)
+	}
+	if v.Redundancy != nil {
+		t.Fatal("没输入就不该有冗余结论，不能拿中性 0.5 冒充评估结果")
+	}
+
+	found := false
+	for _, c := range v.Challenges {
+		if c.Dimension == DimensionRedundancy && strings.Contains(c.Message, "冗余维未评估") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("未评估必须明说，实际质疑：%+v", v.Challenges)
 	}
 }
 

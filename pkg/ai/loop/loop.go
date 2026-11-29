@@ -268,6 +268,11 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 	// 本轮已完成的成功尝试 —— 它天然就是稳健维要的「参数邻域」：
 	// 一轮探索里试过的那些相近参数，正是判断中心点是高原还是尖峰的素材。
 	history := make([]validation.NeighborPoint, 0, cfg.MaxTries)
+	// existing 是同一批东西的另一面：冗余维要的「组合里已有的策略」。
+	// 真实探索轮次里「已有」的最直接来源就是本轮已经跑成功的尝试 ——
+	// 不把这里接上，聚合器那套 Existing 逻辑在生产路径上永远收不到输入，
+	// 整维恒为未评估（V2 P1b）。
+	existing := make(map[string]*domain.BacktestResult, cfg.MaxTries)
 	failed := 0
 	// seq → 实验日志行 ID。Proposer 只给 seq，翻译成 ID 要靠这张表。
 	idBySeq := make(map[int]int64, cfg.MaxTries)
@@ -335,8 +340,13 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 				FailedTrials: base.Failed + failed,
 				Neighbors:    history,
 				Bias:         cfg.Bias,
+				Existing:     existing,
 			})
 			a.Verdict = &v
+
+			// 先裁决、后入册：这次尝试不该拿自己当对照物。第 1 次到这里
+			// existing 还是空的，冗余维会如实记未评估 —— 缺输入不是通过。
+			existing[fmt.Sprintf("本轮第%d次尝试", a.Seq+1)] = res.BacktestResult
 
 			history = append(history, validation.NeighborPoint{
 				Params: a.Params,
