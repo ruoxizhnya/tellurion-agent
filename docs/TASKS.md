@@ -67,10 +67,10 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 
 - **① 目标**：让 5+1 验证里的冗余维在真实探索轮次中有 `Existing` 输入可用，从而产出真实评估而不是整维 `unassessed`。
 - **② 上下文（实测）**：聚合器已支持 `Existing` 输入并且缺输入时整维标「未评估」（`pkg/ai/validation/aggregate.go:198-216`），计数与失败基数也已完整（`aggregate.go:24-62,96-216`、`pkg/ai/loop/loop.go:319-335`）；**未确证**生产循环是否真的把候选集喂给冗余维（本次只读静态核对，未跑真轮次），因此本条只写「待证伪 + 补齐」，不假设已坏。
-- **③ 要求**：① 读码确认生产路径是否构造并传入 `Existing`；② 未传则补输入（候选 = 本轮已有的策略 / 因子集合），不要把「缺输入」改成「默认通过」；③ 留一条真轮次或集成用例的读数证据（该维非 `unassessed`）。
-- **④ 约束与非目标**：不改 ADR-041 冻结的验证器语义；不为此重建验证框架（目标 §5.3）；不引入粗筛。
-- **⑤ 验收**：一次探索轮次的 verdict 里冗余维有实际评估结论；破坏验证 = 移除 `Existing` 注入 ⇒ 该维回到「未评估」、用例红。
-- **⑥ 边界**：验证器输入与循环编排在本仓；verdict 展示归 `tellurion-ui`。
+- **③ 要求**：① 读码确认生产路径（`pkg/ai/loop`）是否构造并传入 `Existing`，把结论写进本条施工记录；② 未传则补输入（候选 = 本轮已有策略 / 因子集合），**不得**把「缺输入」改成「默认通过」（ADR-041）；③ 补一条集成用例：喂 3 个 `Existing` 候选 + 1 个新候选，断言冗余维产出真实结论且 `unassessed=false`；④ 读数证据入 verdict 原文（不是测试日志里的一句话）。
+- **④ 约束与非目标**：不改 ADR-041 冻结的验证器语义；不为此重建验证框架（目标 §5.3）；不引入粗筛；不改六维权重。
+- **⑤ 验收**（可机械执行）：① `go test ./pkg/ai/validation -run 'TestRedundancy_WithExistingInput|TestRedundancy_MissingInputUnassessed' -count=1` PASS（有输入 → 该维结论非空；无输入 → 该维 `unassessed=true` 且整维有否决权）；② 一次探索轮次的 verdict（落盘或接口返回）中冗余维 `unassessed=false` 并带理由文本；③ 破坏验证：移除 `Existing` 注入 ⇒ 用例 ① 第二条本来就要绿、第一条红（该维回到未评估）。
+- **⑥ 边界**：验证器输入与循环编排在本仓；verdict 展示归 `tellurion-ui`；verdict 资产登记归 `tellurion-strategy`。
 
 > **不立项**：① **可选 Python / 向量粗筛** —— `ADR-042` 已生效（2026-11-30 授权代裁），边界已定（只读、只有淘汰权、5% 对照组、淘汰率闸），但**启用触发条件未满足**：D11 要求「单轮候选数 × 单候选精验成本 > 预算 50% 且连续 3 轮」或「同一 `dataset_snapshot_hash` 被 ≥2 run / ≥2 研究任务引用」，今天两条都没有实测证据。满足任一条件时**另立单**（不得以"补充说明"挂在本节）。② **旁路 challenger（P2b）** —— 未触发（需 P2a 通过 + 动态选包 ADR Accepted）。
 
