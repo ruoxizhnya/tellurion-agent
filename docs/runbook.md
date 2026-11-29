@@ -1,3 +1,9 @@
+---
+status: active
+last-verified: 2026-11-30
+verified-by: 2026-11-30 文档治理：仅补 R1 frontmatter 并纳入入口索引，未重验文中命令
+---
+
 # ai-service runbook（tellurion-agent）
 
 > 适用对象：`cmd/ai`（ai-service，默认发布到 `127.0.0.1:8086`）。
