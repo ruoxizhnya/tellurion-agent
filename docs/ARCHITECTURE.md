@@ -113,3 +113,11 @@ tellurion-agent
 | S3 | 删 `replace ../tellurion`，改 HTTP | ✅ 2026-10-25：S3-a/b/c-1~4/d 全部落；`go.mod` 无 core require / replace，CI 单仓 checkout，`grep '"tellurion/'` 零命中 |
 | DBT-18 | 候选生成归 agent + 确定性 MCTS 提议器 | ✅ 2026-11-07：归属 (a) 已落（§2.1 + ADR-0003）；MCTS / 落库 / seed 留痕已落；`-race` 腿 2026-11-10 经 Docker + CGO 实跑通过（归档 `docs/archive/tasks-archive-2026-11.md#DBT-18`） |
 | — | SSE 已上线（OPS-01-A ✅ 2026-10-15） | ✅ |
+
+## 9. v2.0 目标增量（目标，非现状）
+
+> 本节只记**本仓在 v2.0 中会多做什么**，是目标而非现状；现行行为以上文与三份契约为准。v2.0 的唯一目标真相在 `tellurion-docs:docs/design/v2-0-target-architecture.md`，本仓不复制其正文；施工只认 `tellurion:docs/TASKS.md` 的工单，所需 ADR 未 `Accepted` 前不得当成已批准，未触发不建设。（2026-11-30 增补）
+
+- **本仓增量**：维持 Hermes 单一编排，复用 5+1 验证并完整计数；按痛点接入可选 Python 粗筛（只读研究快照、无生产写权），按门禁评估旁路 challenger。
+- **门禁关联**：P1a（5+1 完整计数、未评估 ≠ 通过）、P1d、P2b。
+- **不变边界**：不在进程内跑引擎、不直连 core 业务表、不逐 bar 远程；AI 不直接下单或绕过确定性执行链。
