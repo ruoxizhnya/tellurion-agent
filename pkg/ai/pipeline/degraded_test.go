@@ -35,9 +35,10 @@ func failingLLMParser(t *testing.T) *intent.Parser {
 	return intent.NewParserWithClient(c)
 }
 
-func newDegradedPipeline(t *testing.T, parser *intent.Parser, client ai.LLMClient, sink ExperimentSink) *Pipeline {
+func newDegradedPipeline(t *testing.T, parser *intent.Parser, client ai.LLMClient, sink ExperimentSink, opts ...PipelineOption) *Pipeline {
 	t.Helper()
-	return NewPipelineWithDeps(parser, yamlgen.NewGenerator(), client, WithExperimentSink(sink))
+	opts = append([]PipelineOption{WithExperimentSink(sink)}, opts...)
+	return NewPipelineWithDeps(parser, yamlgen.NewGenerator(), client, opts...)
 }
 
 func TestExecute_LLMFailureIsRecordedNotSwallowed(t *testing.T) {
@@ -62,6 +63,24 @@ func TestExecute_LLMFailureIsRecordedNotSwallowed(t *testing.T) {
 	assert.Equal(t, aistore.DegradedFailed, merged["intent"].State)
 }
 
+func TestExecute_CodeArtifactDisabledByDefault(t *testing.T) {
+	sink := &memSink{}
+	// 默认装配（不传 WithCodeArtifact）：即使 AI 已配置，也不生成产物。
+	p := newDegradedPipeline(t, intent.NewParserWithClient(nil),
+		&ai.MockClient{Configured: true, ChatResponse: "package plugins\n"}, sink)
+	runner := &mockBacktestRunner{result: &domain.BacktestResult{TotalTrades: 1, TotalReturn: 0.01, SharpeRatio: 0.5}}
+
+	result, err := p.Execute(context.Background(), "动量策略", runner)
+	require.NoError(t, err)
+
+	step, ok := result.Degraded["code_artifact"]
+	require.True(t, ok, "通道关闭也要有状态，不能留空")
+	assert.Equal(t, aistore.DegradedDisabled, step.State)
+	assert.Contains(t, step.Reason, "ADR-024")
+	assert.Empty(t, result.GeneratedCode, "默认不调模型生成产物")
+	require.Contains(t, sink.merged[sink.inserted[0].ID], "code_artifact")
+}
+
 func TestExecute_CodeArtifactStatesAreExplicit(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -77,7 +96,7 @@ func TestExecute_CodeArtifactStatesAreExplicit(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &memSink{}
-			p := newDegradedPipeline(t, intent.NewParserWithClient(nil), tc.client, sink)
+			p := newDegradedPipeline(t, intent.NewParserWithClient(nil), tc.client, sink, WithCodeArtifact())
 			runner := &mockBacktestRunner{result: &domain.BacktestResult{TotalTrades: 1, TotalReturn: 0.01, SharpeRatio: 0.5}}
 
 			result, err := p.Execute(context.Background(), "动量策略", runner)

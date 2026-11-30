@@ -261,6 +261,14 @@ type Pipeline struct {
 	// findProjectRoot at construction time and can be overridden via
 	// the WithBuildDir option for testing or containerised deployment.
 	buildDir string
+	// codeArtifact 控制 ADR-024 的「LLM 生成 Go 代码 artifact」通道。
+	//
+	// 默认关闭，因为该通道在本仓已经**按设计不适用**：产物不加载也不执行
+	// （执行载体是表达式），而它唯一的审阅契约 strategy.Strategy 随策略引擎
+	// 留在 core —— 本仓生成的代码没有任何可对照的接口，也永远编译不过。
+	// 继续默认生成只会给每轮实验记一条 failed，把正常实验显示成「链路坏了」。
+	// 需要人工审阅时用 WithCodeArtifact 显式开启。
+	codeArtifact bool
 }
 
 // PipelineOption configures a Pipeline at construction time using the
@@ -278,6 +286,14 @@ func WithBuildDir(dir string) PipelineOption {
 			p.buildDir = dir
 		}
 	}
+}
+
+// WithCodeArtifact 显式开启 ADR-024 的代码产物通道（默认关闭）。
+//
+// 开启后会真调一次模型生成代码并做 `go build` 校验，状态如实记 ok / failed。
+// 部署里没有 Go 工具链时不要开：那只会把「本机没工具链」写成 failed。
+func WithCodeArtifact() PipelineOption {
+	return func(p *Pipeline) { p.codeArtifact = true }
 }
 
 // findProjectRoot walks upward from the current working directory
@@ -496,10 +512,17 @@ func (p *Pipeline) resolveStrategy(yamlStr string) (*yamlgen.ResolvedStrategy, *
 // generateCodeArtifact 让 LLM 生成一段 Go 代码，编译校验，把结果留在
 // result.GeneratedCode / result.BuildError 里供人类审阅。
 //
-// 产物**不加载也不执行** —— 执行载体是 Stage 3 注册的表达式策略。因此
-// 这里的任何失败都只记录、不阻断：LLM 写不出能编译的代码，不该导致
-// 整个实验跑不了，何况回测压根不用这段代码。
+// 产物**不加载也不执行** —— 执行载体是 Stage 3 交给 core 的表达式策略。
+// 通道默认关闭（见 Pipeline.codeArtifact）：本仓没有可对照的 strategy 接口，
+// 默认生成只会每轮留下一条编译失败，把实验显示成链路坏了。
+// 开启后这里的任何失败都只记录、不阻断：产物本来就不参与回测。
 func (p *Pipeline) generateCodeArtifact(ctx context.Context, i *intent.Intent, result *Result) {
+	if !p.codeArtifact {
+		result.Degraded.Set("code_artifact", aistore.DegradedDisabled,
+			"ADR-024：代码产物不参与执行，本仓无 strategy 审阅契约，通道默认关闭")
+		p.log(result, "Code artifact disabled by design (ADR-024); enable with WithCodeArtifact")
+		return
+	}
 	if p.aiClient == nil || !p.aiClient.IsConfigured() {
 		result.Degraded.Set("code_artifact", aistore.DegradedDisabled, "AI 客户端未配置")
 		p.log(result, "Code artifact skipped: AI client not configured")
@@ -686,7 +709,8 @@ func (p *Pipeline) generateStrategyCode(ctx context.Context, i *intent.Intent) (
 		return "", fmt.Errorf("AI client not configured")
 	}
 
-	prompt := fmt.Sprintf(`Generate a complete Go trading strategy implementing the strategy.Strategy interface.
+	prompt := fmt.Sprintf(`Generate a complete, self-contained Go reference implementation of the trading signal logic described below.
+It is a review artifact only: it is never loaded or executed (ADR-024), so it must simply compile in this repository.
 
 Strategy Type: %s
 Strategy Name: %s
@@ -698,12 +722,11 @@ Timeframe: %s
 
 Requirements:
 1. Package must be "plugins"
-2. Implement all Strategy interface methods
-3. Use market.OHLCV for price data
-4. Return []strategy.Signal with Action "buy" or "sell"
-5. Include init() function that calls strategy.GlobalRegister()
-6. No fmt.Print, log.Print, or side effects
-7. Keep under 100 lines
+2. Import only the standard library and "github.com/ruoxizhnya/tellurion-contracts/domain/market" (use market.OHLCV for price bars)
+3. Declare your own exported Params and Signal structs in the file, and expose func Signals(bars map[string][]market.OHLCV, params Params) []Signal
+4. Do NOT import core packages (tellurion/pkg/...) and do NOT call any registry (no init(), no GlobalRegister)
+5. No fmt.Print, log.Print, or side effects
+6. Keep under 100 lines
 
 Output ONLY the Go source code, no explanations.`, i.StrategyType, i.StrategyName, i.Description, i.Indicators, i.Parameters, i.Universe, i.Timeframe)
 

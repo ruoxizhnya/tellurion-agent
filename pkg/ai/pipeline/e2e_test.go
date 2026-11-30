@@ -258,7 +258,7 @@ func TestE2E_Execute_FullFlow_WithMockLLM_NoRunner(t *testing.T) {
 	client := newConfiguredClient(server.URL)
 	parser := intent.NewParser()
 	gen := yamlgen.NewGenerator()
-	p := NewPipelineWithDeps(parser, gen, client)
+	p := NewPipelineWithDeps(parser, gen, client, WithCodeArtifact())
 
 	result, err := p.Execute(context.Background(), "动量策略，使用RSI指标", nil)
 	if err != nil {
@@ -383,7 +383,7 @@ func TestE2E_Execute_CompilationFailure(t *testing.T) {
 	client := newConfiguredClient(server.URL)
 	parser := intent.NewParser()
 	gen := yamlgen.NewGenerator()
-	p := NewPipelineWithDeps(parser, gen, client)
+	p := NewPipelineWithDeps(parser, gen, client, WithCodeArtifact())
 
 	result, err := p.Execute(context.Background(), "动量策略", nil)
 
@@ -470,7 +470,7 @@ func TestE2E_Execute_MarkdownFencesStripped(t *testing.T) {
 	client := newConfiguredClient(server.URL)
 	parser := intent.NewParser()
 	gen := yamlgen.NewGenerator()
-	p := NewPipelineWithDeps(parser, gen, client)
+	p := NewPipelineWithDeps(parser, gen, client, WithCodeArtifact())
 
 	result, err := p.Execute(context.Background(), "动量策略", nil)
 	if err != nil {

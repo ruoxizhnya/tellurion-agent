@@ -83,11 +83,13 @@ func TestExecute_SubmitsCoreExecutableStrategy(t *testing.T) {
 
 // TestExecute_BrokenGeneratedCodeIsArtifactOnly：LLM 写的代码编译不过时，
 // 只记录不阻断 —— 真正执行的是 YAML/表达式策略，两者不是同一个东西。
+// 产物通道默认关闭（ADR-024），这里显式开启后才验证「失败了也不拖累回测」。
 func TestExecute_BrokenGeneratedCodeIsArtifactOnly(t *testing.T) {
 	mock := &ai.MockClient{Configured: true, ChatResponse: "package broken\nthis is not go code"}
 	runner := &registryBacktestRunner{}
 
-	res, err := newTestPipeline(mock).Execute(context.Background(), "做一个均值回归策略", runner)
+	p := NewPipelineWithDeps(intent.NewParser(), yamlgen.NewGenerator(), mock, WithCodeArtifact())
+	res, err := p.Execute(context.Background(), "做一个均值回归策略", runner)
 
 	require.NoError(t, err)
 	assert.Equal(t, StageComplete, res.Status)
