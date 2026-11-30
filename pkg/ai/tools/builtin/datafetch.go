@@ -124,13 +124,14 @@ type IndexConstituent struct {
 	OutDate   time.Time `json:"out_date"`
 }
 
-// FetchIndexConstituents 读取某个指数的成分行（含 in_date / out_date）。
+// FetchIndexConstituents 读取某个指数的**全量成分区间行**（含 in_date / out_date）。
 //
 // 这是 data 侧唯一的指数成分读面（tellurion-data `GET /index/{code}/constituents`）。
-// 不带 date 参数取的是**当前快照**：data 只有 Tushare index_weight 的最新一期，
-// 所以时点筛选由调用方按 in_date / out_date 自己做，不能指望服务端按历史日期返。
+// 必须带 `?history=1`：不带时 data 只返回**当期快照**（今天仍生效的那一期），
+// 已调出的票根本不出现 —— 拿它按区间筛票池等于把生存偏差写进回测。带 history=1
+// 才返回 `[in_date, out_date)` 全量区间行，由调用方按回测区间自己筛时点成分。
 func (c *DataSourceClient) FetchIndexConstituents(ctx context.Context, indexCode string) ([]IndexConstituent, error) {
-	path := "/index/" + url.PathEscape(indexCode) + "/constituents"
+	path := "/index/" + url.PathEscape(indexCode) + "/constituents?history=1"
 	var out []IndexConstituent
 	if err := c.doGet(ctx, path, "constituents", &out); err != nil {
 		return nil, err

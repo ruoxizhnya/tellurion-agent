@@ -65,6 +65,29 @@ func (s *dataTestServer) handle(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 
+	case r.URL.Path == "/index/000300.SH/constituents":
+		// 成分读面有两种形状：默认只给当期生效的快照，`history=1` 才给全量
+		// [in_date, out_date) 区间行。按回测区间筛票池只用前者会退化成
+		// 生存偏差池。日期是 data 侧 time.Time 直出（RFC3339），
+		// 「仍在成分内」= out_date 零值，不是 null。
+		if r.URL.Query().Get("history") != "1" {
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"constituents": []map[string]interface{}{
+					{"symbol": "600000.SH", "index_code": "000300.SH",
+						"in_date": "2026-10-30T00:00:00Z", "out_date": "0001-01-01T00:00:00Z"},
+				},
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"constituents": []map[string]interface{}{
+				{"symbol": "600000.SH", "index_code": "000300.SH",
+					"in_date": "2021-01-29T00:00:00Z", "out_date": "2022-03-31T00:00:00Z"},
+				{"symbol": "000001.SZ", "index_code": "000300.SH",
+					"in_date": "2022-04-01T00:00:00Z", "out_date": "0001-01-01T00:00:00Z"},
+			},
+		})
+
 	case r.URL.Path == "/fundamentals/000001.SZ":
 		// Without date range, return a single object.
 		if r.URL.Query().Get("start_date") == "" {
@@ -91,6 +114,23 @@ func (s *dataTestServer) handle(w http.ResponseWriter, r *http.Request) {
 func (s *dataTestServer) close() { s.server.Close() }
 
 // ─── DataOHLCVTool tests ──────────────────────────────────────────────
+
+func TestFetchIndexConstituents_RequestsHistoryReadFace(t *testing.T) {
+	srv := newDataTestServer()
+	defer srv.close()
+
+	rows, err := NewDataSourceClient(srv.server.URL, nil).
+		FetchIndexConstituents(context.Background(), "000300.SH")
+	require.NoError(t, err)
+
+	assert.Contains(t, srv.lastPath, "history=1",
+		"必须走历史区间读面：当期快照只有今天还在池里的票，按时点筛会退化成生存偏差")
+	require.Len(t, rows, 2, "history=1 应返回全量区间行（含已调出的）")
+	assert.Equal(t, "600000.SH", rows[0].Symbol)
+	assert.Equal(t, "2021-01-29", rows[0].InDate.Format("2006-01-02"))
+	assert.Equal(t, "2022-03-31", rows[0].OutDate.Format("2006-01-02"))
+	assert.True(t, rows[1].OutDate.IsZero(), "仍在成分内的一行 out_date 为空（零值）")
+}
 
 func TestDataOHLCVTool_Name(t *testing.T) {
 	c := NewDataSourceClient("http://x", nil)
