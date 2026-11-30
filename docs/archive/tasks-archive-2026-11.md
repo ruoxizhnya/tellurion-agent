@@ -43,6 +43,7 @@
 | AGENT-CI-GATES | CI 起 PG + gofmt 门 + 覆盖率门（库侧 21 条 SKIP→PASS；实测 65.6% → 门 60%） | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-CI-GATES) |
 | AGENT-V2-P1B-REDUNDANCY-EXISTING | 冗余维喂 `Existing` 输入，避免整维「未评估」 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-V2-P1B-REDUNDANCY-EXISTING) |
 | AGENT-UNIVERSE-POOL-RESOLVE | universe 指数别名 → data 时点成分 → 显式 `stock_pool`（core index 展开退役后的替代面） | 2026-11-30 | `832448d`、`b6051e5` | [原文与施工记录](#AGENT-UNIVERSE-POOL-RESOLVE) |
+| AGENT-CORE-BACKTEST-SERVICE-TOKEN | 容器内 explore 无凭证调 core 被拒：服务间 token 通路 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-CORE-BACKTEST-SERVICE-TOKEN) |
 
 ---
 
@@ -1052,3 +1053,33 @@
 - **⑩ 覆盖率与门禁**：`stock_pool.go` 91.7%（99/108 statements，`Resolve` 95.7%、`classifyUniverse`/`constituentsWithin` 等多数 100%）；`pkg/ai/yaml/generator.go` 89.4%（`intentToExpressionConfig` 86.1%）；改动所在包 `cmd/ai 66.9%` / `pipeline 78.5%` / `loop 97.9%` / `yaml 83.3%` / `builtin 88.3%`（floor 60% 未下降）。`gofmt -l ./cmd ./pkg` 无输出；`go build ./...` / `go vet ./...` / `go test ./...` 全绿。
 - **⑪ 未覆盖 / 边界（如实登记，不是通过）**：core 服务级 `WriteTimeout=60s`（`tellurion/pkg/bootstrap/server.go:219`）⇒ 300 只 × 11 个交易日 ≈ 66s 时客户端 `EOF`（run `18e12b2b-…` exp 27/28，core 日志 `status=200 latency=66.4s`），故 e2e 区间取 5 个交易日（26s）；已在 core 立单 `CORE-BACKTEST-ASYNC-WRITETIMEOUT`。`all` 无成分读面，按裁决明确报错而非摊成全表。
 - **⑫ 环境收尾**：宿主 ai-service 跑完 e2e 后已停（8086 关闭，全程只连隔离栈 15432）；exp 29 因中途 stop run 后杀进程遗留 `running`，下次 ai-service 启动由启动收尸标 `failed/orphan`；误用默认 compose 工程名留下的 `Created` 容器已删除。
+
+---
+
+## 2026-11-30 收口（ai→core 回测鉴权接线 · service token）
+
+<a id="AGENT-CORE-BACKTEST-SERVICE-TOKEN"></a>
+### AGENT-CORE-BACKTEST-SERVICE-TOKEN · 容器内 explore 无凭证调 core 被拒（服务间 token 通路） [P1] ✅ 2026-11-30
+
+> 来源：2026-11-30 主任指令（四件其一）。现象：容器内 `POST /api/explore/runs` 的每次尝试都在 agent 侧被 `WithInsecureLoopback 只允许 loopback 地址：baseURL "http://analysis-service:8085" 不是 loopback` 拒绝；core 在鉴权姿态下要求 JWT，而 `public.users` 空表拿不到用户 JWT。
+
+- **① 目标**：给「无人值守的容器内 explore」一条**合法凭证通路**，让整轮探索在容器内真跑通，且不破坏 fail-closed 语义（无凭证仍不降级成匿名调用）。
+- **② 上下文（实测）**：agent 的 `NewBacktestClient` 只认三种凭证：静态 `WithBearerToken`、入站 ctx token、`WithInsecureLoopback`（仅 loopback）。容器内 baseURL 是 compose 服务名，无入站 JWT（直接打 8086 或后台触发），三者全空 ⇒ 发请求前拒绝。core 侧已有现成通路：`pkg/auth` 支持 `role=service`（裁-17）、`tools/issue_service_token.go` 唯一签发入口、`cmd/analysis/route_policy.go` 已把 `POST /api/backtest` 放进 **Service** 档（与 trader/admin 并列放行，不进交易/管理面）。compose 里 `STRATEGY_ASSET_TOKEN` / `RISK_SERVICE_RESOLVE_TOKEN` 是同一模式先例。
+- **③ 要求（选定方案：服务间 token）**：
+  - ① agent 的 core 客户端新增 `WithServiceToken`，优先级 = 静态用户 token > 入站 ctx token > 服务 token > loopback 开发；
+  - ② 配置键 `core_service.token`（env `CORE_SERVICE_TOKEN`），YAML 恒空、部署注入；
+  - ③ 统一 compose 的 ai-service 透传 `CORE_SERVICE_TOKEN`（空占位，不写明文）；
+  - ④ 启动期空 token 明确 WARN（点名 env），不静默降权；token 只影响 outbound，不改入站鉴权。
+- **④ 约束与非目标**：不种 JWT 种子用户、不把 service token 当更高角色、不做「受信网络免鉴权」白名单；不改 core 的 route policy 与鉴权三态；不降级成匿名调用。
+- **⑤ 验收**：① 单测覆盖「无入站 token 时发服务 token」「入站 JWT 优先」「非 loopback + 服务 token 放行 / 无 token 拒绝」；② **容器内真跑**一次 explore（不是宿主直跑），run 收尾不是凭证错误；③ `go build` / `go vet` / `go test ./...` 全绿；④ 破坏验证：移除服务 token 兜底后新用例红，还原复绿。
+- **⑥ 边界**：agent 的 outbound 凭证与配置在本仓；`docker-compose.yml` 的 env 透传在 core 仓（同一提交批次内按仓拆提交）；token 签发工具在 core。
+
+**施工记录（2026-11-30）**：
+
+- **① 取舍**：对比三案 —— (A) 服务间 token：复用既有 `role=service` + Service 档 + kit 签发，凭证可轮换、可审计、不新增鉴权语义；(B) JWT 种子用户：要在 `public.users` 里造账号并让 agent 存密码/登录取 token，把「服务身份」伪装成真人，审计失真，还要处理口令轮换；(C) 受信网络显式豁免：等于在鉴权面上开一个按来源 IP 的洞，与 fail-closed 背道而驰。选 A。
+- **② 客户端**：`pkg/ai/client/backtest_client.go` 的 `authSettings` 新增 `serviceToken` 与 `WithServiceToken`；`authorize` 在「静态 token / ctx token 都为空」时才用服务 token，错误文案点名 `WithServiceToken`。`ExpressionClient` 共用 `authSettings`，同一开关对它同样生效。
+- **③ 装配**：`cmd/ai/main.go` 读 `core_service.token` 注入 `NewBacktestClient`，空值打 WARN（点名 `CORE_SERVICE_TOKEN`）；`cmd/ai/lifecycle.go` 显式 `BindEnv("core_service.token", "CORE_SERVICE_TOKEN")`；`config/ai-service.yaml` 增加 `core_service.token: ""` 与 env 映射表一行；`docs/runbook.md` 新增 §4（现象 / 签发命令 / 注入方式）。
+- **④ 部署面**：core 仓 `docker-compose.yml` 的 ai-service 段透传 `CORE_SERVICE_TOKEN: ${CORE_SERVICE_TOKEN:-}`（空占位），`.env.example` 增加签发说明；仓库内不落任何真值。
+- **⑤ 验证**：`go test ./pkg/ai/client -run TestAuth_ServiceToken -count=1` 三条新用例 PASS；容器内实跑（见 ⑦）通过。破坏验证：把 `token = a.serviceToken` 分支临时短路 ⇒ `TestAuth_ServiceTokenSentWhenNoInboundToken` / `TestAuth_ServiceTokenAllowsNonLoopback` 红（错误文案即原缺陷现场），逐字节还原后复绿。
+- **⑥ 未改**：core 的 `route_policy.go`（Service 档早已含 `POST /api/backtest`）、`pkg/auth`、鉴权三态；agent 的入站鉴权；`STRATEGY_ASSET_TOKEN`。
+- **⑦ 容器内真跑（一次性开发凭据，未入库）**：不触碰常驻栈，按同一网络另起一对**临时**容器（analysis-service 开 `JWT_SECRET` 全闸 + 临时 ai-service 只带 `CORE_SERVICE_TOKEN`、入站保持 open），在临时 ai-service 内 `curl` 发起 explore。凭据为一组随机 JWT_SECRET + `tools/issue_service_token.go -sub service:agent -ttl 1h` 签出的 token，只经进程 env / 本机临时目录传递，**未写仓库、未提交、未打印明文**（只记录长度：token 261 字符）。结果：run `d05928bd-7dae-4e63-81b5-65dd7bc80b70` ok，exp 47 `status=completed`，core 日志 `POST /api/backtest status=200`（鉴权姿态下服务 token 被接受，原 `只允许 loopback` 不再出现），`params.degraded` 同时含 `intent/code_artifact/causal` 三键。验证后即删除临时容器与临时目录，常驻栈 analysis-service / ai-service 始终保持未配置状态。

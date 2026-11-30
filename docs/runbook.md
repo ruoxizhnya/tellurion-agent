@@ -233,7 +233,34 @@ docker compose -f deploy/compose.yaml logs --tail=200 ai-service | grep -E 'sand
 **处置**：按上表逐项修；`working_dir` 改动后重启 ai-service。不要在镜像里临时装 Go
 来「让它能编」——那会把工具链塞进持有 DB 口令与 AI key 的进程，违反既有沙箱裁决。
 
-## 4. 一次生成请求的排查顺序
+## 4. explore / 后台作业调 core 回测 401：服务间凭证
+
+容器内 `POST /api/explore/runs` 没有入站用户 JWT，回测请求会以 agent 自己的
+身份打 analysis-service。core 在鉴权姿态（设了 `JWT_SECRET`）下要求 token，
+而 `public.users` 可能为空、拿不到用户 JWT —— 这不是「fail-closed 坏了」，
+缺的是合法凭证通路。
+
+**现象**：run 的每次尝试都失败，错误落在 agent 侧（请求根本没发出去）：
+
+```
+WithInsecureLoopback 只允许 loopback 地址：baseURL "http://analysis-service:8085"
+不是 loopback，拒绝无凭证调用；服务间调用请配 WithServiceToken
+```
+
+**处置**：用 core 的 `tools/issue_service_token.go` 签一个 `role=service` 的
+access token（与 core 共享 `JWT_SECRET`），注入 ai-service：
+
+```bash
+# 在 tellurion 仓执行；secret 只从 env 读，签发结果直接进 env
+JWT_SECRET=<core 的共享 secret> go run ./tools/issue_service_token.go -sub service:agent -ttl 720h
+# 把上一行的输出注入 ai-service 的 CORE_SERVICE_TOKEN（compose 已透传该变量）
+```
+
+core 的 route policy 已把 `POST /api/backtest` 放进 Service 档（裁-17）：service
+与 trader/admin 并列放行，但**不能**进交易 / 管理面。token 为空时无人值守链路
+fail-closed（不静默降权）；有人调用时入站 JWT 优先，审计仍落到真人。
+
+## 5. 一次生成请求的排查顺序
 
 1. `POST /api/copilot/generate`，body 至少 `{"description":"..."}`。
    - 503 `AI not configured` → §3.3；400 `description is required` → 补参数；202 → 拿 `job_id`。
@@ -245,7 +272,7 @@ docker compose -f deploy/compose.yaml logs --tail=200 ai-service | grep -E 'sand
    - `sandbox_rejected`：§3.4 / §3.5 的链、目录、静态检查、登记、promote 闸门分支。
 4. 需要看落库证据时查 `ai.generation_chain`（每次 attempt 一行：源码指纹、编译状态、错误、阻断原因）。
 
-## 5. 常用命令速查
+## 6. 常用命令速查
 
 ```bash
 # 起停

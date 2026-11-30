@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -88,16 +89,24 @@ func main() {
 	// ── 回测 / walk-forward 只走 HTTP（QT-17 S3-c-3）───────────────
 	//
 	// 本进程不再装配 backtest.Engine / WalkForwardEngine：逐 bar 执行留 core，
-	// agent 一次请求覆盖整段区间（D24 粗粒度动作）。凭据按入站请求转发 ——
-	// 网关把用户的 Authorization 交给本进程，中间件放进 ctx，客户端只转发、
-	// 不签发。本地 loopback + 无凭证时由 WithInsecureLoopback 放行；其余
-	// 缺凭证的场景 fail-closed。
+	// agent 一次请求覆盖整段区间（D24 粗粒度动作）。凭据三级优先：
+	//   1) 入站请求的 Authorization（网关转发，审计落到真人）；
+	//   2) core_service.token —— 服务间 service token（容器内 explore / 后台
+	//      作业无人值守时的合法通路，core route policy 的 Service 档）；
+	//   3) loopback 开发模式（只对 loopback 地址生效）。
+	// 三者都没有时 fail-closed，不降级成匿名调用。
 	analysisURL := analysisAPIURL(v)
+	coreToken := strings.TrimSpace(v.GetString("core_service.token"))
 	btClient := client.NewBacktestClient(
 		analysisURL,
 		client.WithTokenFromContext(),
+		client.WithServiceToken(coreToken),
 		client.WithInsecureLoopback(),
 	)
+	if coreToken == "" {
+		logger.Warn().
+			Msg("core_service.token is empty: unattended calls to core (explore / background jobs) will fail closed unless an inbound JWT is forwarded or the target is loopback; set CORE_SERVICE_TOKEN")
+	}
 	// universe 里的指数别名（csi300 等）在这里换成显式成分股：core 的
 	// index_code 展开已随数据面退役，本进程是唯一的回测出网点，别名解析
 	// 也只该落在这里（读面是 data-service 的 /index/{code}/constituents）。

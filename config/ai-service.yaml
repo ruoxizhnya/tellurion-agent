@@ -65,6 +65,7 @@ database:
 #   ai_service.factor_api_url AI_SERVICE_FACTOR_API_URL http://127.0.0.1:8085
 #   strategy_asset.url       STRATEGY_ASSET_URL        http://127.0.0.1:8090
 #   strategy_asset.token     STRATEGY_ASSET_TOKEN      （空 = 不发 Authorization）
+#   core_service.token       CORE_SERVICE_TOKEN        （空 = 无入站 JWT 时 fail-closed）
 data_service:
   url: "http://127.0.0.1:8081"
 
@@ -75,6 +76,16 @@ data_service:
 #   backtest.run 读回测结果。
 ai_service:
   factor_api_url: "http://127.0.0.1:8085"
+
+# 调 core analysis-service 的服务间凭证（容器内 explore / 后台作业无人值守时
+# 的合法通路）。token 由 core 的 `tools/issue_service_token.go` 用共享
+# JWT_SECRET 签发（sub=service:agent，role=service）；core 的 route policy
+# 已把 `POST /api/backtest` 放进 Service 档。
+# **本文件恒为空**：入库文件不放真值，部署经 `CORE_SERVICE_TOKEN` 注入。
+# 空值时不发服务 token：有人调用走入站 JWT 转发，本地 loopback 开发另由
+# WithInsecureLoopback 放行；容器内无人值守链路会在调用侧 fail-closed。
+core_service:
+  token: ""
 
 copilot:
   # LLM 生成代码的编译沙箱目录，必须含能解析

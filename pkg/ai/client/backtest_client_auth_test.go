@@ -99,3 +99,60 @@ func TestAuth_HealthDoesNotRequireCredentials(t *testing.T) {
 		t.Errorf("无凭证的 /health 应放行，got %v", err)
 	}
 }
+
+// TestAuth_ServiceTokenSentWhenNoInboundToken：容器内无人值守链路（explore /
+// 后台作业）没有入站 JWT 时，用配置的服务间 token 打 core。
+func TestAuth_ServiceTokenSentWhenNoInboundToken(t *testing.T) {
+	stub, rawURL := newStubServer(t, completedFlatBody)
+	c := NewBacktestClient(rawURL, WithTokenFromContext(), WithServiceToken("svc-agent"))
+
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err != nil {
+		t.Fatalf("配置了服务 token 就不该 fail-closed，got %v", err)
+	}
+	if got, want := stub.lastRequest(t).Auth, "Bearer svc-agent"; got != want {
+		t.Errorf("Authorization want %q got %q", want, got)
+	}
+}
+
+// TestAuth_InboundTokenBeatsServiceToken：有人调用时用那个人的身份，
+// 服务 token 只是无人值守时的兜底（审计要落到真人身上）。
+func TestAuth_InboundTokenBeatsServiceToken(t *testing.T) {
+	stub, rawURL := newStubServer(t, completedFlatBody)
+	c := NewBacktestClient(rawURL, WithTokenFromContext(), WithServiceToken("svc-agent"))
+
+	ctx := WithBearerTokenInContext(context.Background(), "user-jwt")
+	if _, err := c.RunBacktest(ctx, BacktestRequest{Strategy: "momentum"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stub.lastRequest(t).Auth, "Bearer user-jwt"; got != want {
+		t.Errorf("Authorization want %q got %q", want, got)
+	}
+}
+
+// TestAuth_ServiceTokenAllowsNonLoopback：容器内 baseURL 是 compose 服务名
+// （http://analysis-service:8085），不是 loopback —— 这正是原缺陷现场。
+// 服务 token 必须让它通过；没有 token 时仍然 fail-closed。
+func TestAuth_ServiceTokenAllowsNonLoopback(t *testing.T) {
+	const containerURL = "http://analysis-service:8085"
+
+	without := NewBacktestClient(containerURL, WithInsecureLoopback())
+	req, err := http.NewRequest(http.MethodPost, containerURL+"/api/backtest", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := without.authorize(req); err == nil {
+		t.Fatal("非 loopback + 无 token 必须 fail-closed")
+	}
+
+	with := NewBacktestClient(containerURL, WithInsecureLoopback(), WithServiceToken("svc-agent"))
+	req, err = http.NewRequest(http.MethodPost, containerURL+"/api/backtest", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := with.authorize(req); err != nil {
+		t.Fatalf("服务 token 必须放行容器内调用，got %v", err)
+	}
+	if got, want := req.Header.Get("Authorization"), "Bearer svc-agent"; got != want {
+		t.Errorf("Authorization want %q got %q", want, got)
+	}
+}

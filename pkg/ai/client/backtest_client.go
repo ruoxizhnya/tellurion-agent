@@ -25,15 +25,24 @@ var ErrBacktestFailed = errors.New("backtest failed")
 // BacktestClient / ExpressionClient 都要以入站调用者身份打 analysis-service）。
 type authSettings struct {
 	bearerToken           string
+	serviceToken          string
 	tokenFromContext      bool
 	allowInsecureLoopback bool
 }
 
 // authorize 给请求挂上凭证；无凭证且未显式允许 loopback 开发时**不发请求**。
+//
+// 优先级：静态用户 token（WithBearerToken）> 入站请求 token（WithTokenFromContext）
+// > 服务间 token（WithServiceToken）> loopback 开发模式。
+// 服务间 token 排在入站 token 之后：有人在调用时就用那个人的身份，
+// 无人值守（容器内 explore、后台作业）才退回服务自己的身份。
 func (a *authSettings) authorize(req *http.Request, baseURL string) error {
 	token := a.bearerToken
 	if token == "" && a.tokenFromContext {
 		token = BearerTokenFromContext(req.Context())
+	}
+	if token == "" {
+		token = a.serviceToken
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -43,9 +52,9 @@ func (a *authSettings) authorize(req *http.Request, baseURL string) error {
 		if isLoopbackURL(baseURL) {
 			return nil
 		}
-		return fmt.Errorf("WithInsecureLoopback 只允许 loopback 地址：baseURL %q 不是 loopback，拒绝无凭证调用", baseURL)
+		return fmt.Errorf("WithInsecureLoopback 只允许 loopback 地址：baseURL %q 不是 loopback，拒绝无凭证调用；服务间调用请配 WithServiceToken", baseURL)
 	}
-	return fmt.Errorf("对 core 的请求没有凭证（默认 fail-closed）：用 WithBearerToken 配 JWT；本地 loopback 开发用 WithInsecureLoopback 显式开启")
+	return fmt.Errorf("对 core 的请求没有凭证（默认 fail-closed）：用 WithBearerToken 配 JWT；服务间调用用 WithServiceToken；本地 loopback 开发用 WithInsecureLoopback 显式开启")
 }
 
 // BacktestClient is an HTTP client for the backtest API
@@ -101,6 +110,18 @@ func WithBearerToken(token string) Option {
 // 「本地开发」不该变成「对远端悄悄降级成匿名调用」。
 func WithInsecureLoopback() Option {
 	return func(a *authSettings) { a.allowInsecureLoopback = true }
+}
+
+// WithServiceToken 让客户端在**没有入站用户 token**时以服务身份调 core。
+//
+// 这是容器内无人值守链路（explore / 后台作业）的合法凭证通路：token 由 core 的
+// `tools/issue_service_token.go` 用共享 JWT_SECRET 签发（sub=service:agent，
+// role=service），core 的 route policy 已把 `POST /api/backtest` 放进 Service 档。
+// 它不是「更高角色」，也不进交易/管理面 —— 泄露不得等值于下单权。
+//
+// 有人调用时入站 JWT 优先（见 authorize），审计能落到真人身上。
+func WithServiceToken(token string) Option {
+	return func(a *authSettings) { a.serviceToken = strings.TrimSpace(token) }
 }
 
 // WithTokenFromContext 开启「按请求转发入站 JWT」（QT-17 S3-c-3）。

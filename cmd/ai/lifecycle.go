@@ -71,6 +71,10 @@ func loadConfig(defaultPath string) (*viper.Viper, error) {
 	// 不发 Authorization：公开期链路照旧；strategy 收紧写端点后，缺 token 会在
 	// 调用侧以 401 暴露（见 pkg/ai/client.StrategyAssetConfig.Token）。
 	_ = v.BindEnv("strategy_asset.token", "STRATEGY_ASSET_TOKEN")
+	// 调 core analysis-service 的 service token（sub=service:agent，role=service，
+	// 与上面的资产服务 token 同源同 secret 但**分开注入**：两个下游的权限面不同，
+	// 共用一个值会让「换一边」变成「两边一起换」）。
+	_ = v.BindEnv("core_service.token", "CORE_SERVICE_TOKEN")
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, err
