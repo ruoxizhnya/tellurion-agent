@@ -48,9 +48,10 @@ type Result struct {
 	BuildError     string                 `json:"build_error,omitempty"`
 	BacktestResult *domain.BacktestResult `json:"backtest_result,omitempty"`
 	BacktestError  string                 `json:"backtest_error,omitempty"`
-	// Degraded 记录这次尝试里各环节的降级/未启用状态（intent / code_artifact /
-	// causal）。v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见 ——
-	// 留空等于把降级伪装成正常。
+	// Degraded 记录这次尝试里各环节的降级/未启用状态（intent / expression /
+	// code_artifact / causal）。v2 口径：模型挂了可以继续跑，但「用的是规则结果」
+	// 必须可见 —— 留空等于把降级伪装成正常。expression 记的是「意图能否落成
+	// 可执行表达式」：custom 缺 expression 时是 failed，不是沉默。
 	Degraded aistore.Degradation `json:"degraded,omitempty"`
 	// ExperimentID 是这次尝试在实验日志中的行 ID（P1-2）。调用方要靠它把
 	// 尝试串成父子链 —— 控制器知道「第 n 次」，但只有 pipeline 知道那一行
@@ -424,6 +425,18 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	// 照它采出来的参数跑，而不是每次都跑同一个默认配置。
 	applyParameterOverrides(parsedIntent, ctx)
 	p.log(result, fmt.Sprintf("Parsed intent: type=%s, name=%s", parsedIntent.StrategyType, parsedIntent.StrategyName))
+
+	// DD-09 ②：custom 必须在生成 YAML / 开回测之前判死。
+	//
+	// 执行面只支持表达式类；custom 没有默认表达式，继续往下走到 Stage 3
+	// 只会得到一句「only expression-type strategies are supported」——
+	// 既没说是 custom 的问题，也没给改法，max_tries=1 时整轮直接报废。
+	if err := yamlgen.CheckExecutable(parsedIntent); err != nil {
+		result.Degraded.Set("expression", aistore.DegradedFailed, err.Error())
+		p.recordDegradation(ctx, expID, result)
+		p.fail(result, StageGenerate, fmt.Sprintf("Strategy not executable: %v", err))
+		return err
+	}
 
 	// Stage 2: Generate YAML
 	p.log(result, "Stage 2/5: Generating YAML configuration...")

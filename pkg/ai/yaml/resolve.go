@@ -63,6 +63,12 @@ func ResolveExpression(yamlStr string) (*ResolvedStrategy, error) {
 
 	hasExpressionSection := cfg.Expression.Signal.Expression != ""
 	if !hasExpressionSection && cfg.Strategy.Type != "expression" {
+		if cfg.Strategy.Type == "custom" {
+			return nil, fmt.Errorf(
+				"yaml: ResolveExpression: custom 需要 expression 段（expression.signal.expression），"+
+					"或改用 expression 类策略（momentum / mean_reversion / trend_following / breakout / "+
+					"multi_factor / value / quality）；执行面只支持表达式类，custom 没有可推导的默认表达式")
+		}
 		return nil, fmt.Errorf(
 			"yaml: ResolveExpression: only expression-type strategies are supported; "+
 				"either add an 'expression:' section with signal.expression or set "+

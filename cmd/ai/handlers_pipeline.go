@@ -11,6 +11,7 @@ import (
 	"tellurion-agent/pkg/ai/adoption"
 	"tellurion-agent/pkg/ai/intent"
 	"tellurion-agent/pkg/ai/pipeline"
+	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
 )
 
@@ -323,6 +324,12 @@ func (h *PipelineHandler) RunPipeline(c *gin.Context) {
 	// Stage 5 gracefully — preserving backward compatibility.
 	result, err := h.pipeline.Execute(c.Request.Context(), req.Description, h.runner)
 	if err != nil {
+		// DD-09 ②：custom 缺 expression 是**请求**问题（改描述或补表达式即可），
+		// 不是服务器故障 —— 用 400 说清楚改法，别塞进 200 的部分结果里。
+		if errors.Is(err, yamlgen.ErrCustomWithoutExpression) {
+			httpserver.Error(c, http.StatusBadRequest, err)
+			return
+		}
 		// Return the result even if there was an error, so the client can see partial results
 		c.JSON(http.StatusOK, pipelineResultToResponse(result))
 		return

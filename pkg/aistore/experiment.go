@@ -103,7 +103,7 @@ type DegradedStep struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// Degradation 是一次尝试里各环节的降级状态（键：intent / code_artifact / causal）。
+// Degradation 是一次尝试里各环节的降级状态（键：intent / expression / code_artifact / causal）。
 type Degradation map[string]DegradedStep
 
 // Set 记录一个环节的状态。

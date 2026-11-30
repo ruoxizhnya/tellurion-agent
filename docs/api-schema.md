@@ -183,7 +183,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `duration_ms` | int64 | 耗时 |
 | `logs` | string[]? | 阶段日志 |
 
-错误：`400`（请求体非法 / `description` 疑似非 UTF-8 编码或已被错误转码）。
+错误：`400`（请求体非法 / `description` 疑似非 UTF-8 编码或已被错误转码 / 意图为 `custom` 但没有任何 `expression` —— 后者在生成 YAML 与回测之前判定，错误信息给出「补 `signal_expr` 或改用 expression 类意图」两条改法，并同步落在该次实验的 `params.degraded.expression`）。
 
 **`GET /api/pipeline/jobs`** — 响应 `200`，**今天恒为 `[]`**：pipeline 任务未持久化，列表端点没有数据源（不是空指针，是明确的空数组）。
 **`GET /api/pipeline/jobs/{id}`** — 响应 `200` `PipelineJobResponse`；`404` `job not found`。

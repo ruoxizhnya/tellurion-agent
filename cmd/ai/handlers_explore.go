@@ -216,7 +216,7 @@ type AttemptView struct {
 	// 没有回测结果就没有可被证伪的东西，不给一个看起来正常的裁决。
 	Verdict *validation.Verdict `json:"verdict,omitempty"`
 
-	// Degraded 是这次尝试各环节的降级状态（intent / code_artifact / causal）。
+	// Degraded 是这次尝试各环节的降级状态（intent / expression / code_artifact / causal）。
 	// v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见。
 	Degraded aistore.Degradation `json:"degraded,omitempty"`
 }
