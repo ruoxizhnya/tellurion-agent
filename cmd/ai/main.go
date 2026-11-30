@@ -110,11 +110,13 @@ func main() {
 	// universe 里的指数别名（csi300 等）在这里换成显式成分股：core 的
 	// index_code 展开已随数据面退役，本进程是唯一的回测出网点，别名解析
 	// 也只该落在这里（读面是 data-service 的 /index/{code}/constituents）。
-	poolResolver := NewStockPoolResolver(
-		builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient),
-	)
+	dataClient := builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient)
+	poolResolver := NewStockPoolResolver(dataClient)
 	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver)
 	wfRunner := NewHTTPWalkForwardRunner(btClient)
+	// explore 的 lookback 搜索上界要按窗口可用 bar 数派生（EXPLORE-LOOKBACK-BAR-BOUND）：
+	// bar 数取自 data 的交易日历，与成分股读取同一条匿名只读通道。
+	windowBars := newCalendarWindowBars(dataClient)
 
 	copilotService := BuildCopilot(v, NewChainSink(aiStore), NewStrategyAssetRegistrar(v, logger), aiStore, logger)
 
@@ -162,7 +164,7 @@ func main() {
 		expSink = aiStore
 	}
 	registerPipelineRoutes(router, backtestRunner, expSink)
-	registerExploreRoutes(router, backtestRunner, expSink)
+	registerExploreRoutes(router, backtestRunner, expSink, windowBars)
 
 	// AUD-02 (ODR-065 H5)：WithToolsAuth 按工具的审计副作用类做 per-tool
 	// RBAC —— save_factor / save_strategy 要 trader-or-admin，其余未分类

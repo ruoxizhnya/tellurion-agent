@@ -44,6 +44,7 @@
 | AGENT-V2-P1B-REDUNDANCY-EXISTING | 冗余维喂 `Existing` 输入，避免整维「未评估」 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-V2-P1B-REDUNDANCY-EXISTING) |
 | AGENT-UNIVERSE-POOL-RESOLVE | universe 指数别名 → data 时点成分 → 显式 `stock_pool`（core index 展开退役后的替代面） | 2026-11-30 | `832448d`、`b6051e5` | [原文与施工记录](#AGENT-UNIVERSE-POOL-RESOLVE) |
 | AGENT-CORE-BACKTEST-SERVICE-TOKEN | 容器内 explore 无凭证调 core 被拒：服务间 token 通路 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-CORE-BACKTEST-SERVICE-TOKEN) |
+| AGENT-EXPLORE-LOOKBACK-BAR-BOUND | explore 的 lookback 搜索上界按窗口可用 bar 数派生（窗口过短显式拒绝） | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-EXPLORE-LOOKBACK-BAR-BOUND) |
 
 ---
 
@@ -1083,3 +1084,59 @@
 - **⑤ 验证**：`go test ./pkg/ai/client -run TestAuth_ServiceToken -count=1` 三条新用例 PASS；容器内实跑（见 ⑦）通过。破坏验证：把 `token = a.serviceToken` 分支临时短路 ⇒ `TestAuth_ServiceTokenSentWhenNoInboundToken` / `TestAuth_ServiceTokenAllowsNonLoopback` 红（错误文案即原缺陷现场），逐字节还原后复绿。
 - **⑥ 未改**：core 的 `route_policy.go`（Service 档早已含 `POST /api/backtest`）、`pkg/auth`、鉴权三态；agent 的入站鉴权；`STRATEGY_ASSET_TOKEN`。
 - **⑦ 容器内真跑（一次性开发凭据，未入库）**：不触碰常驻栈，按同一网络另起一对**临时**容器（analysis-service 开 `JWT_SECRET` 全闸 + 临时 ai-service 只带 `CORE_SERVICE_TOKEN`、入站保持 open），在临时 ai-service 内 `curl` 发起 explore。凭据为一组随机 JWT_SECRET + `tools/issue_service_token.go -sub service:agent -ttl 1h` 签出的 token，只经进程 env / 本机临时目录传递，**未写仓库、未提交、未打印明文**（只记录长度：token 261 字符）。结果：run `d05928bd-7dae-4e63-81b5-65dd7bc80b70` ok，exp 47 `status=completed`，core 日志 `POST /api/backtest status=200`（鉴权姿态下服务 token 被接受，原 `只允许 loopback` 不再出现），`params.degraded` 同时含 `intent/code_artifact/causal` 三键。验证后即删除临时容器与临时目录，常驻栈 analysis-service / ai-service 始终保持未配置状态。
+
+---
+
+## 2026-11-30 收口（explore 搜索空间 · lookback 上界按窗口 bar 数派生）
+
+<a id="AGENT-EXPLORE-LOOKBACK-BAR-BOUND"></a>
+### AGENT-EXPLORE-LOOKBACK-BAR-BOUND · explore 的 lookback 搜索上界按窗口可用 bar 数派生 [P1] ✅ 2026-11-30
+
+> 来源：真栈实测（csi300 + 2024 按季度、`max_tries=1`、10 轮）确认的非随机失败源 · 顺序 2026-11-30 当批 · 依赖：data 的 `GET /api/v1/trading/calendar`（已提供）
+
+- **① 目标**：让提议器的 `lookback_days` 搜索上界由**该回测窗口实际可用的 bar 数**派生（扣掉默认信号模板所需的最小 bar 余量），而不是写死 5..250；窗口过短、连最小 lookback 都算不出信号时显式拒绝启动，不硬跑一轮注定 `zero_trades` 的探索。
+- **② 上下文（实测证据）**：csi300 + 2024 按季度、`max_tries=1`、10 轮，季度窗口只有 58~60 根 bar；成功 4 轮 lookback ∈ {5,20,23,24}，失败 6 轮 ∈ {90,113,117,178,181}，失败原因全部是同一类 `backtest produced an invalid run: zero_trades`（无环境失败 / 超时 / 401 / 402）。根因：`ts_pct_change(close, N)` 要 N+1 根才有非 NaN 的最后一点（`defaultSignalExpression` 的 `RequiredBars=lb+1`），N 超过窗口长度时信号整列为空；旧 `Start` 的搜索空间固定 `lbMin=5 / lbMax=250`（`handlers_explore.go`），与窗口长度无关。原始逐轮记录：`C:\Users\ruoxi\AppData\Local\Temp\s1_pre_run\`（`explore_runs.jsonl`、`explore_replay.jsonl`、`resp_*.json`）。
+- **③ 要求**：① 新增纯函数 `deriveLookbackMax(bars, requested)`：上界 = `bars - yaml.LookbackBarMargin`，且不超过调用方给的上界；`bars` 小于最小 lookback + 余量时返回 ok=false；② `yaml.LookbackBarMargin` 与默认模板 `RequiredBars` 同源（动量 / 多因子 `ts_pct_change` 的 off-by-one），用测试钉住，不许另维护一份；③ bar 数取自 data 的 `GET /api/v1/trading/calendar`（返回交易日数），走与成分股读取同一条匿名只读通道（`builtin.DataSourceClient`），不新造鉴权路径；④ 带显式区间才派生；窗口过短或 `lookback_min` 超过派生上界 → `400` 并点名 bar 数/余量/最小 lookback；日历读失败或未装配 → `503`，不静默退回 250；⑤ 启动响应回显实际生效的 `lookback_min` / `lookback_max` / `window_bars`。
+- **④ 约束与非目标**：不吞掉 `zero_trades`、不放宽 `InvalidReasons` 判据（它仍是可见的失败分类）；不改提议器采样算法本身；不把搜索空间整体压小糊过去；不破坏 `CORE-V2-P1A-REPLAY-BITWISE`（同请求两次的成交/明细/净值/`run_spec_hash`/`dataset_snapshot_hash`/`params_hash` 全等）；不传区间时沿用既有 5..250（YAML 默认区间 2020..2024 远超 250 根，派生不适用）。
+- **⑤ 验收**：① 先写红用例：上界派生、边界（恰好等于 bar 数、lookback 为 0/负数、窗口 5 根 vs 6 根）、窗口过短显式拒绝、日历失败 fail loud、无区间保持静态空间；② 实现后全绿；③ 破坏验证：去掉余量 / 余量改 2 两腿分别复红，逐字节还原后复绿；④ `go build ./... && go vet ./... && go test ./...` 全绿；⑤ 隔离栈（`tellurion-next` 叠加 `deploy/compose/isolated-test.override.yml`，写库只到 15432）按同口径 csi300 + 2024 按季度复跑 10 次，证明 `zero_trades` 不再由 lookback 引起，记录成功率、耗时与 `ai.ai_costs` 增量。
+- **⑥ 边界**：`cmd/ai` 的 explore 启动面与窗口 bar 数适配器、`pkg/ai/yaml` 的余量常量；交易日历读面归 tellurion-data（本单只消费）；回测引擎的 `validity` / `InvalidReasons` 归 tellurion-contracts 与 core，本单不动。
+
+**施工记录（2026-11-30）**：
+
+- **① 根因与取舍**：`ts_pct_change(close, N)` 的窗口是 N 根收益差、需要 N+1 个收盘价才有非 NaN 的最后一点；旧搜索空间把 `lookback_days` 固定在 5..250，与回测窗口长度无关，于是 58~60 根的季度窗口一旦采到 > 窗口 bar 数，表达式整列 NaN → 信号为空 → core 判 `zero_trades`。选择「按窗口可用 bar 数派生上界」而非「整体调小空间」：前者随窗口自适应（长窗口仍可试大 lookback），后者会把长窗口也一起压窄，且不解决根因。余量常量放进 `pkg/ai/yaml` 并用测试与 `defaultSignalExpression` 的 `RequiredBars` 同源钉住，避免模板改大后探索又漂回必然零成交。
+- **② 实现**：
+  - `pkg/ai/yaml/generator.go`：新增 `LookbackBarMargin = 1`（动量 / 多因子 `ts_pct_change` 的 off-by-one；均值回归/突破 0，价值/质量不依赖回看窗口）。
+  - `cmd/ai/explore_window_bars.go`（新）：`deriveLookbackMax(bars, requested)` = `min(requested, bars - LookbackBarMargin)`；窗口不足最小 lookback + 余量时 `ok=false`。`calendarWindowBars` 用交易日历返回长度作为 bar 数；`newCalendarWindowBars(nil)` 启动即 panic（装配错误不留到运行期）。
+  - `pkg/ai/tools/builtin/datafetch.go`：`DataSourceClient.TradingCalendar(ctx, start, end)`，走 `GET /api/v1/trading/calendar` 的匿名只读通道（与成分股读取同一条）。
+  - `cmd/ai/main.go`：复用同一个 `DataSourceClient` 构造 `windowBars` 并注入 `registerExploreRoutes`。
+  - `cmd/ai/handlers_explore.go`：仅带显式区间时派生；窗口过短 / `lookback_min` 超过派生上界 → `400`；日历读失败或未装配 → `503`（不退回 250）；启动响应新增 `lookback_min` / `lookback_max` / `window_bars`；凭证取出提前到返回前（日历调用与异步 ctx 共用）。
+  - `docs/api-schema.md`：补派生口径、响应字段与 400/503 语义。
+- **③ 测试（先红后绿）**：
+  - `pkg/ai/yaml/lookback_budget_test.go`：余量必须等于动量模板 `RequiredBars - lookback`；规则解析器可产出的六类策略的额外 bar 需求不得超过余量（`trend_following` 只可能由 LLM 增强产出，且本余量按任务要求的「最小余量」口径，不替 3 倍长窗口预留）。
+  - `cmd/ai/explore_lookback_bound_test.go`：上界派生表（58→57、请求上界更小、请求上界恰好 58 仍扣余量、6 根→5、5 根/0/负数不可跑）、启动响应回显、20 次采样全部落在 [5,57] 且能到达 24 以上、边界 6 根可跑 / 5 根 400、`lookback_min` 超上界 400、0/负数下界兜底 5、日历失败 503、未装配 503、无区间保持 5..250 且不查日历、nil 读面 panic、日历错误原样带出。
+  - `pkg/ai/tools/builtin/datafetch_test.go`：日历路径/查询参数/解包、读失败传播。
+  - 破坏验证两腿：① `deriveLookbackMax` 去掉余量（等价于旧行为）⇒ 派生表与响应/采样用例红；② `LookbackBarMargin` 改 2 ⇒ yaml 同源用例红。两腿均逐字节还原后复绿。
+  - 覆盖率：新增/改动函数 `deriveLookbackMax` / `newCalendarWindowBars` / `WindowBars` / `TradingCalendar` 均 100%；包覆盖 `builtin` 88.8%、`yaml` 83.9%；`cmd/ai` 68.0%（main 包既有基线，本次新增文件 100%）。
+- **④ 全量门**：`go build ./... && go vet ./... && go test ./...` 全绿（27 个包，含 `cmd/ai` / `pkg/ai/pipeline` / `pkg/ai/yaml` / `pkg/ai/tools/builtin`）。
+- **⑤ 真栈 10 轮（隔离栈，同口径）**：`tellurion-next` 叠加 `deploy/compose/isolated-test.override.yml`，ai-service 重建为本次 HEAD 镜像（env 与重建前逐项一致），写库只到隔离 PG（宿主 127.0.0.1:15432）。请求与 `s1_pre_run` 完全相同（同季度、同 seed、`max_tries=1`、同一描述）：
+
+| # | 季度 | 窗口 | window_bars | 上界 | 采样 lb | s1 lb/结果 | 本轮结果 | 耗时(s) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Q1 | 2024-01-02..03-29 | 58 | 57 | 19 | 90 / zero_trades | ✅ | 373.6 |
+| 2 | Q1 | 2024-01-02..03-29 | 58 | 57 | 19 | 90 / zero_trades | ✅ | 388.6 |
+| 3 | Q2 | 2024-04-01..06-28 | 59 | 58 | 14 | 20 / ok | ✅ | 408.8 |
+| 4 | Q3 | 2024-07-01..09-30 | 64 | 63 | 61 | 181 / zero_trades | ✅ | 428.9 |
+| 5 | Q4 | 2024-10-08..12-31 | 61 | 60 | 29 | 5 / ok | ✅ | 413.7 |
+| 6 | Q1(seed 111) | 2024-01-02..03-29 | 58 | 57 | 40 | 23 / ok | ✅ | 378.3 |
+| 7 | Q2(seed 222) | 2024-04-01..06-28 | 59 | 58 | 39 | 117 / zero_trades | ✅ | 398.6 |
+| 8 | Q3(seed 333) | 2024-07-01..09-30 | 64 | 63 | 40 | 178 / zero_trades | ✅ | 418.8 |
+| 9 | Q4(seed 444) | 2024-10-08..12-31 | 61 | 60 | 24 | 24 / ok | ✅ | 429.1 |
+| 10 | Q1(seed 555) | 2024-01-02..03-29 | 58 | 57 | 35 | 113 / zero_trades | ✅ | 363.4 |
+
+  - 结果：`ok_runs=10/10`，`zero_trades=0`，其他错误 0；s1 的 6 轮 `zero_trades` 全部转绿，且第 4 轮在窗口 64 根时采到 61（贴近上界）仍能出信号——上界不再是「安全但没用」的过度收缩。
+  - 耗时：单轮 363.4~429.1s，10 轮合计 4001.8s（约 66.7 分钟）。
+  - `ai.ai_costs` 增量（隔离库）：`calls` 37→57（+20）、`prompt_tokens` 15163→23445（+8282）、`completion_tokens` 75129→103986（+28857）、`cost_usd` 0.088946→0.123804（+0.034858 USD）。
+  - 可复现性：第 1、2 轮是同一请求（同 seed），两轮都采到 `lb=19`，`sharpe` 完全相同（`0.5122821510595303`，exp 68/69）——同请求两次的候选序列未被派生腿打破。
+  - run_id：`26fcbf14-11e9-4bd8-8b4e-7f30cb0d96d1`、`74342cfa-e36a-4dbd-95ae-15fef714d321`、`3feb58c5-3321-49a0-8fab-f61c0f23a9b4`、`589498a4-1fae-4aa1-beb7-d60fffbe70ae`、`1a9aa3e3-0124-4439-b672-6b71d58b7ced`、`575d4311-8fff-4796-b167-38424a6a099e`、`3885a962-c81e-483e-8c55-4d718a556850`、`74359535-78c8-4144-ac5c-4fb24f8c21d3`、`61f70ac3-a3af-4e4c-8340-68a433a3cbc4`、`1fcc1fbe-6545-4d58-bdd1-b9a83fc0e56d`；逐轮原始记录在 `%TEMP%\s2_post_run\`（`explore_runs.jsonl`、`summary.json`），未入库。
+  - 鉴权口径说明：隔离栈 `CORE_SERVICE_TOKEN` 为空（见 `AGENT-CORE-BACKTEST-SERVICE-TOKEN` 的已知条件），explore 请求显式带 `Authorization: Bearer verify-open-stack` 以解锁 agent 侧 outbound fail-closed；analysis-service 为 open 姿态，token 不参与下游鉴权。此为本轮验证的请求级 harness，不是本单引入的鉴权改动。
+- **⑥ 未改**：core 的 `InvalidReasons` / `validity` 判据与回测引擎；`pkg/ai/search` 的 TPE 采样算法；不传区间的默认搜索空间；`pkg/ai/client/reference_data_client.go`（仍保留供将来需要转发 JWT 的读面使用）；`CORE-V2-P1A-REPLAY-BITWISE` 的逐位可复现契约。

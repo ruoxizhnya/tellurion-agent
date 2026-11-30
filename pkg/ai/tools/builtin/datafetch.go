@@ -139,6 +139,23 @@ func (c *DataSourceClient) FetchIndexConstituents(ctx context.Context, indexCode
 	return out, nil
 }
 
+// ─── 交易日历（窗口可用 bar 数）─────────────────────────────────────────
+
+// TradingCalendar 读取 [startDate, endDate] 内的交易日（`YYYY-MM-DD`）。
+//
+// 读面是 tellurion-data 的 `GET /api/v1/trading/calendar`，与成分股读取同一条
+// **匿名只读通道**（agent 对 data 的只读访问不带 JWT）。返回值按日期保序，
+// 长度就是该窗口内的交易 bar 数 —— 探索据此派生 lookback 上界
+// （EXPLORE-LOOKBACK-BAR-BOUND）。
+func (c *DataSourceClient) TradingCalendar(ctx context.Context, startDate, endDate string) ([]string, error) {
+	path := "/api/v1/trading/calendar?start=" + url.QueryEscape(startDate) + "&end=" + url.QueryEscape(endDate)
+	var days []string
+	if err := c.doGet(ctx, path, "trading_days", &days); err != nil {
+		return nil, err
+	}
+	return days, nil
+}
+
 // ─── DataOHLCVTool ────────────────────────────────────────────────────
 
 // DataOHLCVTool fetches OHLCV candlestick data for a single symbol.

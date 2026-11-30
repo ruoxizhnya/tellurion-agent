@@ -288,6 +288,18 @@ type signalTemplate struct {
 // defaultLookback 是意图没指定窗口时用的默认值（沿用此前写死的值）。
 const defaultLookback = 20
 
+// LookbackBarMargin 是默认信号模板在 lookback 之外额外需要的最小 bar 数。
+//
+// 取值来自 defaultSignalExpression 的 RequiredBars 口径：动量 / 多因子的
+// `ts_pct_change(close, N)` 要 N+1 根才有非 NaN 的最后一点，而均值回归 /
+// 突破只要 N 根、价值 / 质量不依赖回看窗口。所以「窗口能用」的最小余量是 1。
+//
+// 探索控制器按窗口可用 bar 数 B 收紧 lookback 上界时用 B - LookbackBarMargin：
+// 保证采样到的窗口不超过 B 时表达式至少算得出最后一个点，而不是整列 NaN →
+// 必然 zero_trades。模板的 RequiredBars 若改大，本常量必须跟着改
+// （lookback_budget_test.go 钉住这条同源关系）。
+const LookbackBarMargin = 1
+
 func defaultSignalExpression(i *intent.Intent) (signalTemplate, bool) {
 	lb := intentLookback(i, defaultLookback)
 	switch i.StrategyType {

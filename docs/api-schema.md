@@ -67,12 +67,14 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `description` | string | 是 | — | 自然语言目标，例如「做一个动量策略」 |
 | `max_tries` | int | 否 | `20` | `<=0` 时取 20 |
 | `lookback_min` | int | 否 | `5` | 回看窗口搜索下界；`<=0` 时取 5 |
-| `lookback_max` | int | 否 | `250` | 上界；`<=lookback_min` 时取 250 |
+| `lookback_max` | int | 否 | `250` | 上界；`<=lookback_min` 时取 250。**带 `start_date`/`end_date` 时还会按该窗口实际可用的 bar 数收敛**（见下） |
 | `seed` | int64 | 否 | 墙上时钟 | 提议器随机种子；实际使用值在响应 / 状态 / 日志回显 |
 | `proposer` | string | 否 | `tpe` | 仅 `tpe` / `mcts`；其他值 400 |
 
-响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>"}`
-错误：`400`（JSON 非法 / 未知 proposer）。
+**lookback 上界派生（EXPLORE-LOOKBACK-BAR-BOUND）**：带显式区间时，`lookback_max` 取 `min(请求上界, 窗口可用 bar 数 - 1)`。`1` 是默认信号模板的最小 bar 余量（`ts_pct_change(close,N)` 需 `N+1` 根）；窗口连最小 lookback（5）都支撑不了时 400，不启动一轮注定 `zero_trades` 的探索。bar 数取自 tellurion-data 的 `GET /api/v1/trading/calendar`（与成分股读取同一条匿名只读通道）。不传区间时沿用 5..250（YAML 默认区间远超 250 根）。
+
+响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。
+错误：`400`（JSON 非法 / 未知 proposer / 窗口过短 / `lookback_min` 超过派生上界）；`503`（窗口 bar 数读面未装配或读取失败 —— 不静默退回 250）。
 
 **`GET /api/explore/runs/{runID}`** — 响应 `200` `ExploreStatusResponse`：
 

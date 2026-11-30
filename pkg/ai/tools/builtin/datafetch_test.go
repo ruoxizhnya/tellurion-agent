@@ -88,6 +88,12 @@ func (s *dataTestServer) handle(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 
+	case r.URL.Path == "/api/v1/trading/calendar":
+		// data-service 包装成 {"trading_days": ["YYYY-MM-DD", ...]}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"trading_days": []string{"2024-01-02", "2024-01-03", "2024-01-04"},
+		})
+
 	case r.URL.Path == "/fundamentals/000001.SZ":
 		// Without date range, return a single object.
 		if r.URL.Query().Get("start_date") == "" {
@@ -130,6 +136,32 @@ func TestFetchIndexConstituents_RequestsHistoryReadFace(t *testing.T) {
 	assert.Equal(t, "2021-01-29", rows[0].InDate.Format("2006-01-02"))
 	assert.Equal(t, "2022-03-31", rows[0].OutDate.Format("2006-01-02"))
 	assert.True(t, rows[1].OutDate.IsZero(), "仍在成分内的一行 out_date 为空（零值）")
+}
+
+func TestTradingCalendar_RequestsWindowAndUnwrapsDays(t *testing.T) {
+	srv := newDataTestServer()
+	defer srv.close()
+
+	days, err := NewDataSourceClient(srv.server.URL, nil).
+		TradingCalendar(context.Background(), "2024-01-01", "2024-03-29")
+	require.NoError(t, err)
+
+	assert.Contains(t, srv.lastPath, "/api/v1/trading/calendar")
+	assert.Contains(t, srv.lastPath, "start=2024-01-01")
+	assert.Contains(t, srv.lastPath, "end=2024-03-29")
+	assert.Equal(t, []string{"2024-01-02", "2024-01-03", "2024-01-04"}, days,
+		"交易日数就是窗口可用 bar 数，探索据此派生 lookback 上界")
+}
+
+func TestTradingCalendar_PropagatesReadFailure(t *testing.T) {
+	srv := newDataTestServer()
+	defer srv.close()
+	srv.failWith = "boom"
+
+	_, err := NewDataSourceClient(srv.server.URL, nil).
+		TradingCalendar(context.Background(), "2024-01-01", "2024-03-29")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "data-service")
 }
 
 func TestDataOHLCVTool_Name(t *testing.T) {

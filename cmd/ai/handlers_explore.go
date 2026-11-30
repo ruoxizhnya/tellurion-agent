@@ -23,6 +23,7 @@ import (
 	"tellurion-agent/pkg/ai/pipeline"
 	"tellurion-agent/pkg/ai/search"
 	"tellurion-agent/pkg/ai/validation"
+	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
 )
 
@@ -117,6 +118,10 @@ type ExploreHandler struct {
 	// pending 是顶栏「待审阅 N」的取数面。nil = 读面 503，由 core 聚合层
 	// 编码成 unavailable（UI 显示「—」），不给一个看起来正常的 0。
 	pending reviewPendingSource
+	// windowBars 是窗口可用 bar 数的来源（data 的交易日历）。nil = 未装配：
+	// 带显式区间的探索请求一律 503，不静默退回 250（那正是必然零成交的原始
+	// 形态），见 explore_window_bars.go。
+	windowBars windowBarsSource
 
 	mu   sync.Mutex
 	runs map[string]*exploreRun
@@ -259,12 +264,13 @@ func (h *ExploreHandler) RegisterExploreRoutes(router *gin.RouterGroup) {
 //
 // 探索用的 pipeline 实例**必须带上实验日志落点** —— 否则这一路的尝试一行
 // 都不会记，而「试了多少次」正是过拟合检测唯一依赖的数字。
-func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, sink pipeline.ExperimentSink) {
+func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, sink pipeline.ExperimentSink, windowBars windowBarsSource) {
 	var opts []pipeline.PipelineOption
 	if sink != nil {
 		opts = append(opts, pipeline.WithExperimentSink(sink))
 	}
 	handler := NewExploreHandler(buildPipeline(sink, opts...), runner)
+	handler.windowBars = windowBars
 	// 实验日志落点若同时能写裁决（*aistore.Store 满足），就把裁决
 	// 也接上；不满足就只记日志不记裁决。main.go 里 aiStore 在初始化失败时
 	// 进程已退出，sink 只可能是非 nil 的 *aistore.Store。
@@ -320,10 +326,49 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	}
 	lbMin, lbMax := req.LookbackMin, req.LookbackMax
 	if lbMin <= 0 {
-		lbMin = 5
+		lbMin = minLookbackDays
 	}
 	if lbMax <= lbMin {
-		lbMax = 250
+		lbMax = defaultLookbackMax
+	}
+
+	// 凭证在返回前取出：gin 的 context 在 handler 返回后会被复用，不能带进
+	// goroutine。
+	bearerToken := bearerTokenFromHeader(c.GetHeader("Authorization"))
+
+	// EXPLORE-LOOKBACK-BAR-BOUND：带显式区间时，lookback 上界按窗口实际可用的
+	// bar 数派生。窗口长度不参与派生的场景只有「不传区间」—— 那会用 YAML 的
+	// 默认区间（2020..2024，远超 250 根），沿用既有 5..250 即可。
+	windowBars := 0
+	if startDate != "" {
+		if h.windowBars == nil {
+			httpserver.Fail(c, http.StatusServiceUnavailable,
+				"探索服务未装配窗口 bar 数读面，无法按回测区间派生 lookback 上界（拒绝退回 250）")
+			return
+		}
+		bars, err := h.windowBars.WindowBars(c.Request.Context(), startDate, endDate)
+		if err != nil {
+			httpserver.Fail(c, http.StatusServiceUnavailable, fmt.Sprintf(
+				"读取回测区间 [%s, %s] 的可用 bar 数失败，拒绝启动以免生成必然零成交的搜索空间：%v",
+				startDate, endDate, err))
+			return
+		}
+		bound, ok := deriveLookbackMax(bars, lbMax)
+		if !ok {
+			httpserver.Fail(c, http.StatusBadRequest, fmt.Sprintf(
+				"回测区间 [%s, %s] 只有 %d 根 bar，少于最小 lookback %d 加默认模板余量 %d 根所需；"+
+					"信号必然为空（zero_trades），请扩大区间或显式降低 lookback_min",
+				startDate, endDate, bars, minLookbackDays, yamlgen.LookbackBarMargin))
+			return
+		}
+		if lbMin > bound {
+			httpserver.Fail(c, http.StatusBadRequest, fmt.Sprintf(
+				"lookback_min=%d 超过该窗口（%d 根 bar）能支撑的上界 %d；请降低 lookback_min 或扩大区间",
+				lbMin, bars, bound))
+			return
+		}
+		lbMax = bound
+		windowBars = bars
 	}
 
 	space := &search.SearchSpace{Params: []search.ParamDef{
@@ -356,8 +401,6 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 
 	// ⚠️ 刻意不用 c.Request.Context()：响应一返回 gin 就会取消它，异步跑的
 	// 这一轮会在第一步就被掐断。这里要的是独立于请求的生命周期。
-	// 凭证在返回前取出：gin 的 context 在 handler 返回后会被复用，不能带进 goroutine。
-	bearerToken := bearerTokenFromHeader(c.GetHeader("Authorization"))
 	ctx, cancel := context.WithCancel(context.Background())
 	// 回测改走 HTTP 后，每一轮尝试都要带上调用者的凭证（core 的
 	// /api/backtest 至少 trader）。值显式放回独立 ctx —— 不能带 gin 的
@@ -420,6 +463,9 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		"seed": seed, "proposer": proposerName,
 		"start_date": startDate, "end_date": endDate,
 		"stock_pool_size": len(pool),
+		// 实际生效的搜索区间与窗口 bar 数（0 = 未按窗口派生）。派生结果必须
+		// 可查，否则「为什么这轮最多只试到 57」在库与日志里都找不到依据。
+		"lookback_min": lbMin, "lookback_max": lbMax, "window_bars": windowBars,
 	})
 }
 

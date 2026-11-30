@@ -62,7 +62,6 @@ func TestDefaultSignalExpression_RequiredBarsCoverFormula(t *testing.T) {
 	}
 }
 
-
 // TestDefaultSignalExpression_UsesLookbackParam：各种意图类型都要用上参数，
 // 不能只有动量生效 —— 只改一处会留下「某些策略搜了没用」的坑。
 func TestDefaultSignalExpression_UsesLookbackParam(t *testing.T) {

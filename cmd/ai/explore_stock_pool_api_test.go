@@ -40,7 +40,11 @@ func (r *requestCtxRunner) Execute(ctx context.Context, _ string, _ pipeline.Bac
 
 func TestExploreStart_ExplicitPoolAndRangeReachAttempts(t *testing.T) {
 	runner := &requestCtxRunner{}
-	r := newExploreRouter(NewExploreHandler(runner, nil))
+	h := NewExploreHandler(runner, nil)
+	// 2026-10-30..2026-11-13 共 11 个交易日；显式区间会触发按窗口 bar 数
+	// 派生 lookback 上界（EXPLORE-LOOKBACK-BAR-BOUND），这里注入替身。
+	h.windowBars = &fakeWindowBars{bars: 11}
+	r := newExploreRouter(h)
 
 	runID := startRun(t, r, `{"description":"做一个动量策略","max_tries":1,
 		"stock_pool":["600519.SH","000001.SZ"],"start_date":"2026-10-30","end_date":"2026-11-13"}`)
