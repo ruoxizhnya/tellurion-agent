@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,6 +35,7 @@ type completeCall struct {
 type memSink struct {
 	inserted  []*aistore.Experiment
 	completed []completeCall
+	merged    map[int64]map[string]aistore.DegradedStep
 	insertErr error
 	nextID    int64
 }
@@ -70,6 +72,25 @@ func (m *memSink) UpdateExperiment(ctx context.Context, id int64, u aistore.Expe
 
 func (m *memSink) CompleteExperiment(ctx context.Context, id int64, metrics *aistore.ExperimentMetrics, errMsg string) error {
 	m.completed = append(m.completed, completeCall{id: id, metrics: metrics, errMsg: errMsg})
+	return nil
+}
+
+// merged 记录 MergeDegradation 合并过的降级状态（key: 实验行 ID），
+// 与 SQL 侧的 JSONB 合并语义一致：后写的键覆盖，先写的键保留。
+func (m *memSink) MergeDegradation(ctx context.Context, id int64, patch json.RawMessage) error {
+	var p map[string]aistore.DegradedStep
+	if err := json.Unmarshal(patch, &p); err != nil {
+		return err
+	}
+	if m.merged == nil {
+		m.merged = map[int64]map[string]aistore.DegradedStep{}
+	}
+	if m.merged[id] == nil {
+		m.merged[id] = map[string]aistore.DegradedStep{}
+	}
+	for k, v := range p {
+		m.merged[id][k] = v
+	}
 	return nil
 }
 

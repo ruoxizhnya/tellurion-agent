@@ -61,6 +61,14 @@ type verdictSink interface {
 	RecordVerdict(ctx context.Context, experimentID int64, verdict json.RawMessage) error
 }
 
+// degradationSink 是降级状态的落点（v2：降级与未评估必须可见）。
+//
+// 与 verdictSink 同源：pipeline 写意图/代码产物，探索收尾写因果叙述，
+// 两边都用 JSONB 合并，谁后写都不覆盖别人。
+type degradationSink interface {
+	MergeDegradation(ctx context.Context, experimentID int64, patch json.RawMessage) error
+}
+
 // exploreBias 是偏差维（P2-9d）的输入，来自**当前底座的实测状态**而不是
 // 猜的。改这两行之前先看 pkg/ai/validation/bias.go 顶部的接线状态注释。
 //
@@ -101,6 +109,9 @@ type ExploreHandler struct {
 	// counter 是一轮已落库尝试计数的来源（实验计数持久化）。nil = 只用内存
 	// seq；生产装配从 sink 上探得 *aistore.Store 后必须接上。
 	counter loop.TrialCounter
+	// degradations 是降级状态的写面。nil = 只留在内存结果里、不落库 ——
+	// 观察页仍可见，但库里查不到，属于降级可见性的缺陷而非正常态。
+	degradations degradationSink
 	// marks 是 G4 标记的落点。nil = 标记写入返回 503，而不是假装记下了。
 	marks exploreMarkSink
 	// pending 是顶栏「待审阅 N」的取数面。nil = 读面 503，由 core 聚合层
@@ -198,6 +209,10 @@ type AttemptView struct {
 	// Verdict 是验证器链对这次尝试的裁决（P2-9）。失败的尝试为 null ——
 	// 没有回测结果就没有可被证伪的东西，不给一个看起来正常的裁决。
 	Verdict *validation.Verdict `json:"verdict,omitempty"`
+
+	// Degraded 是这次尝试各环节的降级状态（intent / code_artifact / causal）。
+	// v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见。
+	Degraded aistore.Degradation `json:"degraded,omitempty"`
 }
 
 // ExploreStatusResponse 是一轮探索的实时状态。
@@ -259,6 +274,10 @@ func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, s
 	// 实验计数同样从 sink 上探：*aistore.Store 既能写日志也能按 run 计数。
 	if tc, ok := sink.(loop.TrialCounter); ok {
 		handler.counter = tc
+	}
+	// 降级状态同源：接不上就只有内存可见，库里查不到 —— 那正是要修的缺陷。
+	if ds, ok := sink.(degradationSink); ok {
+		handler.degradations = ds
 	}
 	// G4 标记同样同源：接不上就 503，不假装记下了。
 	if ms, ok := sink.(exploreMarkSink); ok {
@@ -428,12 +447,25 @@ func (h *ExploreHandler) recordVerdict(runID string, a loop.Attempt) {
 
 // reviewBestCausally 给本轮最优的候选补上因果维。
 //
-// 叙述失败（模型没配、调用超时、返回不是 JSON）时保持原样 —— 那一维仍旧是
-// 「未评估」，而不是悄悄记成通过。审查是附加价值，不该有能力毁掉一轮探索。
+// v2 口径：这一维无论做没做、成没成，都要在实验/尝试记录里留下可判定状态 ——
+// 「留空」本身就是缺陷，因为空和「讲了且没问题」在读侧分不出来。叙述失败
+// 仍旧只记状态、不中断探索：审查是附加价值，不该有能力毁掉一轮探索。
 func (h *ExploreHandler) reviewBestCausally(
 	ctx context.Context, run *exploreRun, runID, description string, out *loop.RunResult,
 ) {
-	if h.narrator == nil || out == nil || out.Best == nil || out.Best.Verdict == nil {
+	if h.narrator == nil {
+		h.markCausal(run, out, aistore.DegradedStep{
+			State: aistore.DegradedDisabled, Reason: "因果叙述者未配置（AI 未启用）"})
+		return
+	}
+	if out == nil || out.Best == nil {
+		h.markCausal(run, out, aistore.DegradedStep{
+			State: aistore.DegradedSkipped, Reason: "本轮没有可叙述的候选"})
+		return
+	}
+	if out.Best.Verdict == nil {
+		h.markCausal(run, out, aistore.DegradedStep{
+			State: aistore.DegradedSkipped, Reason: "最优候选没有裁决（未通过验证）"})
 		return
 	}
 	var br *domain.BacktestResult
@@ -453,10 +485,14 @@ func (h *ExploreHandler) reviewBestCausally(
 		Result:     br,
 	}, h.narrator)
 	if err != nil {
+		h.markCausal(run, out, aistore.DegradedStep{
+			State: aistore.DegradedFailed, Reason: err.Error()})
 		log.Printf("explore run %s: 因果维未评估（%v）", runID, err)
 		return
 	}
 	if c == nil {
+		h.markCausal(run, out, aistore.DegradedStep{
+			State: aistore.DegradedFailed, Reason: "叙述返回空"})
 		return
 	}
 
@@ -466,8 +502,38 @@ func (h *ExploreHandler) reviewBestCausally(
 	validation.AttachCausal(out.Best.Verdict, c)
 	run.mu.Unlock()
 
+	h.markCausal(run, out, aistore.DegradedStep{State: aistore.DegradedOK})
+
 	// 库里那份也要跟着更新，否则日志里的裁决永远缺因果维。
 	h.recordVerdict(runID, *out.Best)
+}
+
+// markCausal 记录因果叙述环节的状态：内存里可见（观察页），库里可查。
+//
+// 写库失败只记日志 —— 与裁决同一条取舍：评论丢了实验还在，为写评论把探索
+// 搞挂才不可接受。
+func (h *ExploreHandler) markCausal(run *exploreRun, out *loop.RunResult, step aistore.DegradedStep) {
+	if out != nil && out.Best != nil && out.Best.Result != nil {
+		run.mu.Lock()
+		if out.Best.Result.Degraded == nil {
+			out.Best.Result.Degraded = aistore.Degradation{}
+		}
+		out.Best.Result.Degraded["causal"] = step
+		run.mu.Unlock()
+	}
+	if h.degradations == nil || out == nil || out.Best == nil || out.Best.ExperimentID == 0 {
+		return
+	}
+	patch, err := json.Marshal(aistore.Degradation{"causal": step})
+	if err != nil {
+		log.Printf("因果降级状态序列化失败，未写入实验日志: %v", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.degradations.MergeDegradation(ctx, out.Best.ExperimentID, patch); err != nil {
+		log.Printf("因果降级状态未写入实验日志（exp %d）: %v", out.Best.ExperimentID, err)
+	}
 }
 
 // Status 查一轮探索的实时进度（轮询端点）。
@@ -499,6 +565,9 @@ func (h *ExploreHandler) statusOf(runID string, run *exploreRun) ExploreStatusRe
 			NumTrials:    a.NumTrials,
 			OK:           a.OK,
 			Verdict:      a.Verdict,
+		}
+		if a.Result != nil {
+			v.Degraded = a.Result.Degraded
 		}
 		if a.Result != nil && a.Result.BacktestResult != nil {
 			v.Sharpe = a.Result.BacktestResult.SharpeRatio

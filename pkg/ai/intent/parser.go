@@ -81,30 +81,55 @@ func (p *Parser) IsConfigured() bool {
 	return p.llm != nil && p.llm.IsConfigured()
 }
 
-// Parse converts natural language description into structured intent
+// Enhancement 是 LLM 增强环节的结果（v2：降级必须可见）。
+//
+// 状态取值与 aistore 的降级状态一致，调用方直接落库；规则解析结果照常可用，
+// 不因为模型挂掉就让整条链路失败 —— 但「这一轮用的其实是规则结果」必须能被
+// 查询到，而不是只躺在某条没人看的日志里。
+type Enhancement struct {
+	State  string // "ok" | "disabled" | "failed"
+	Reason string
+}
+
+// Parse converts natural language description into structured intent.
+//
+// 兼容入口：丢掉增强状态。需要把降级写进实验记录的一律用 ParseDetailed。
 func (p *Parser) Parse(ctx context.Context, description string) (*Intent, error) {
+	intent, _, err := p.ParseDetailed(ctx, description)
+	return intent, err
+}
+
+// ParseDetailed 同 Parse，但把 LLM 增强环节的状态交回调用方。
+//
+// 增强失败不是错误：规则结果仍是可执行意图。状态只有三种，且必然有值 ——
+// 没有「未记录」这一档（不可见即不通过）。
+func (p *Parser) ParseDetailed(ctx context.Context, description string) (*Intent, Enhancement, error) {
 	if description == "" {
-		return nil, fmt.Errorf("description cannot be empty")
+		return nil, Enhancement{}, fmt.Errorf("description cannot be empty")
 	}
 
 	// First, try rule-based extraction for common patterns
 	intent := p.ruleBasedExtract(description)
 
 	// If LLM is configured, use it to enhance extraction
+	enhancement := Enhancement{State: "disabled", Reason: "AI 客户端未配置（无 key 或未指定模型）"}
 	if p.IsConfigured() {
 		enhanced, err := p.llmEnhance(ctx, description, intent)
-		if err == nil {
+		if err != nil {
+			enhancement = Enhancement{State: "failed", Reason: err.Error()}
+		} else {
 			intent = enhanced
+			enhancement = Enhancement{State: "ok"}
 		}
 	}
 
 	// Set defaults and validate
 	intent.setDefaults()
 	if err := intent.validate(); err != nil {
-		return nil, err
+		return nil, enhancement, err
 	}
 
-	return intent, nil
+	return intent, enhancement, nil
 }
 
 // ruleBasedExtract performs pattern matching for common strategy descriptions

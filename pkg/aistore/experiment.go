@@ -74,6 +74,68 @@ type ExperimentUpdate struct {
 	Expression   string
 }
 
+// ── 降级状态（v2：降级与未评估必须可见）────────────────────────────────
+//
+// 落在 params.degraded 而不是新列：ai.experiments 是 core 表的逐字移植，
+// drift 测试要求列集合与 core 一致；params 本就是「这次试了什么」的 JSONB，
+// 降级（例如模型 402 后改用规则解析）正是「试了什么」的一部分。
+//
+// 状态取值刻意做成可 SQL 判定的短枚举，避免「日志里有、库里查不到」：
+//
+//	params->'degraded'->'intent'->>'state'
+const (
+	// DegradedOK 该环节正常完成。
+	DegradedOK = "ok"
+	// DegradedDisabled 该环节未启用（没配 key / 没有叙述者）。
+	DegradedDisabled = "disabled"
+	// DegradedSkipped 有配置但没有可评估的对象（例如本轮没有通过验证的候选）。
+	DegradedSkipped = "skipped"
+	// DegradedFailed 尝试了但失败（HTTP 402、返回不可解析等）。
+	DegradedFailed = "failed"
+)
+
+// DegradedStep 是一个环节的降级状态。
+//
+// State 为空等价于「没记录」——那是缺陷，不是正常值：所有经过该环节的尝试
+// 都必须显式落一个状态。
+type DegradedStep struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// Degradation 是一次尝试里各环节的降级状态（键：intent / code_artifact / causal）。
+type Degradation map[string]DegradedStep
+
+// Set 记录一个环节的状态。
+func (d Degradation) Set(key, state, reason string) {
+	if d == nil {
+		return
+	}
+	d[key] = DegradedStep{State: state, Reason: reason}
+}
+
+// MergeDegradation 把降级状态并进 params.degraded（JSONB 合并，不覆盖其他环节）。
+//
+// 用合并而不是覆盖：意图/代码产物由 pipeline 写，因果叙述由探索收尾时补写，
+// 谁后写都不该把别人的状态抹掉。id 为 0（没有日志落点）静默跳过。
+func (s *Store) MergeDegradation(ctx context.Context, id int64, patch json.RawMessage) error {
+	if id == 0 || len(patch) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE ai.experiments
+		SET params = COALESCE(params, '{}'::jsonb)
+			|| jsonb_build_object(
+				'degraded',
+				COALESCE(params->'degraded', '{}'::jsonb) || $2::jsonb)
+		WHERE id = $1
+	`, id, string(patch))
+	if err != nil {
+		return fmt.Errorf("failed to merge experiment degradation: %w", err)
+	}
+	return nil
+}
+
 // InsertExperiment 开一次尝试，返回自增 ID。初始状态恒为 running：「开始了
 // 但没结果」必须先落库，否则进程一崩，这次尝试就从未存在过。
 func (s *Store) InsertExperiment(ctx context.Context, e *Experiment) (int64, error) {

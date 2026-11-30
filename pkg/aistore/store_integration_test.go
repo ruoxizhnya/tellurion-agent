@@ -2,6 +2,7 @@ package aistore
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -117,6 +118,52 @@ func TestStore_GetMissingReturnsNilNil(t *testing.T) {
 
 	_, err = store.GetResearchProfile(ctx, "")
 	assert.Error(t, err, "空 ticker 是调用方 bug，必须报错，不能当『没记录』")
+}
+
+// TestStore_MergeDegradationMergesByKey 钉住 params.degraded 的合并语义：
+// pipeline 写 intent/code_artifact、探索收尾补写 causal，谁后写都不许把别人的
+// 状态抹掉，也不许动 params 里的其他键（回放要读的参数向量）。
+func TestStore_MergeDegradationMergesByKey(t *testing.T) {
+	store, closePool := connectTestStore(t)
+	defer closePool()
+	ctx := context.Background()
+
+	const runID = "itest_merge_degradation"
+	defer func() {
+		_, _ = store.pool.Exec(ctx, "DELETE FROM ai.experiments WHERE run_id=$1", runID)
+	}()
+
+	id, err := store.InsertExperiment(ctx, &Experiment{
+		RunID: runID, Seq: 0, Params: map[string]any{"lookback_days": 30},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, store.MergeDegradation(ctx, id,
+		json.RawMessage(`{"intent":{"state":"failed","reason":"HTTP 402"}}`)))
+	require.NoError(t, store.MergeDegradation(ctx, id,
+		json.RawMessage(`{"causal":{"state":"disabled","reason":"叙述者未配置"}}`)))
+
+	var params map[string]any
+	require.NoError(t, store.pool.QueryRow(ctx,
+		`SELECT params FROM ai.experiments WHERE id = $1`, id).Scan(&params))
+
+	assert.Equal(t, float64(30), params["lookback_days"], "合并降级状态不得覆盖其他参数")
+	degraded, ok := params["degraded"].(map[string]any)
+	require.True(t, ok, "params.degraded 必须是对象：%v", params["degraded"])
+
+	intent, ok := degraded["intent"].(map[string]any)
+	require.True(t, ok, "先写的 intent 状态被后写的抹掉了")
+	assert.Equal(t, DegradedFailed, intent["state"])
+	assert.Equal(t, "HTTP 402", intent["reason"])
+
+	causal, ok := degraded["causal"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, DegradedDisabled, causal["state"])
+	assert.Equal(t, "叙述者未配置", causal["reason"])
+
+	// id 为 0 / 空 patch 是静默跳过（没有日志落点时的约定路径）。
+	assert.NoError(t, store.MergeDegradation(ctx, 0, json.RawMessage(`{"intent":{"state":"failed"}}`)))
+	assert.NoError(t, store.MergeDegradation(ctx, id, nil))
 }
 
 // TestStore_FactorHypothesisUpsert 验证 Save 是覆盖式更新（含 updated_at）、

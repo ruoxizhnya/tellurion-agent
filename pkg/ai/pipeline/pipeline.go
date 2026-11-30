@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,6 +48,10 @@ type Result struct {
 	BuildError     string                 `json:"build_error,omitempty"`
 	BacktestResult *domain.BacktestResult `json:"backtest_result,omitempty"`
 	BacktestError  string                 `json:"backtest_error,omitempty"`
+	// Degraded 记录这次尝试里各环节的降级/未启用状态（intent / code_artifact /
+	// causal）。v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见 ——
+	// 留空等于把降级伪装成正常。
+	Degraded aistore.Degradation `json:"degraded,omitempty"`
 	// ExperimentID 是这次尝试在实验日志中的行 ID（P1-2）。调用方要靠它把
 	// 尝试串成父子链 —— 控制器知道「第 n 次」，但只有 pipeline 知道那一行
 	// 落在库里的哪个 ID。0 表示这一路没记日志（无 sink 或写入失败）。
@@ -381,10 +386,18 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 
 	// Stage 1: Parse intent
 	p.log(result, "Stage 1/5: Parsing intent...")
-	parsedIntent, err := p.intentParser.Parse(ctx, description)
+	result.Degraded = aistore.Degradation{}
+	parsedIntent, enhancement, err := p.intentParser.ParseDetailed(ctx, description)
 	if err != nil {
 		p.fail(result, StageParse, fmt.Sprintf("Intent parsing failed: %v", err))
 		return err
+	}
+	result.Degraded.Set("intent", enhancement.State, enhancement.Reason)
+	if enhancement.State != aistore.DegradedOK {
+		// 降级不阻断（规则结果仍是可执行意图），但必须留痕：真栈上模型 402 时
+		// 整轮 completed 却完全看不出「意图不是模型给的」，就是这条缺陷。
+		p.log(result, fmt.Sprintf("LLM 意图增强降级（%s）：%s（按规则解析结果继续，不阻断）",
+			enhancement.State, enhancement.Reason))
 	}
 	result.Intent = parsedIntent
 	// P1-2b：把调用方覆盖的参数并进意图 —— 搜索控制器靠这条通道让底座真的
@@ -444,6 +457,9 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	// 产物不加载、不执行，只留在结果里供人审阅，所以失败不阻断。
 	p.log(result, "Stage 4/5: Generating code artifact (optional)...")
 	p.generateCodeArtifact(ctx, parsedIntent, result)
+	// 降级状态在产物生成之后才齐（意图 + 代码产物），单独合并写一次；
+	// 因果叙述由探索收尾时再合并，彼此不覆盖。
+	p.recordDegradation(ctx, expID, result)
 
 	// Stage 5: Backtest (if runner provided)
 	if runner != nil {
@@ -485,20 +501,55 @@ func (p *Pipeline) resolveStrategy(yamlStr string) (*yamlgen.ResolvedStrategy, *
 // 整个实验跑不了，何况回测压根不用这段代码。
 func (p *Pipeline) generateCodeArtifact(ctx context.Context, i *intent.Intent, result *Result) {
 	if p.aiClient == nil || !p.aiClient.IsConfigured() {
+		result.Degraded.Set("code_artifact", aistore.DegradedDisabled, "AI 客户端未配置")
 		p.log(result, "Code artifact skipped: AI client not configured")
 		return
 	}
 	code, err := p.generateStrategyCode(ctx, i)
 	if err != nil {
+		result.Degraded.Set("code_artifact", aistore.DegradedFailed, err.Error())
 		p.log(result, fmt.Sprintf("Code artifact skipped: %v", err))
 		return
 	}
 	result.GeneratedCode = code
 	if buildErr := p.validateCompilation(code, result); buildErr != nil {
+		result.Degraded.Set("code_artifact", aistore.DegradedFailed, buildErr.Error())
 		p.log(result, fmt.Sprintf("Code artifact does not compile (not used for execution): %v", buildErr))
 		return
 	}
+	result.Degraded.Set("code_artifact", aistore.DegradedOK, "")
 	p.log(result, "Code artifact generated and compiles")
+}
+
+// DegradationWriter 是实验落点的可选能力：记录「降级/未启用」状态。
+//
+// 做成可选能力而不是塞进 ExperimentSink：老落点（或测试替身）不该因为多了
+// 一个观测字段就编译不过；生产装配的 *aistore.Store 满足它。
+type DegradationWriter interface {
+	MergeDegradation(ctx context.Context, id int64, patch json.RawMessage) error
+}
+
+// recordDegradation 把这次尝试的降级状态并进实验行（params.degraded）。
+//
+// 写失败只记日志，不阻断 —— 与实验日志本身同一个取舍：观测设施坏了不能让
+// 回测跑不了；但能写的时候必须写，否则「降级不可见」的缺陷就回来了。
+func (p *Pipeline) recordDegradation(ctx context.Context, id int64, result *Result) {
+	if id == 0 || p.expSink == nil || len(result.Degraded) == 0 {
+		return
+	}
+	w, ok := p.expSink.(DegradationWriter)
+	if !ok {
+		p.log(result, "降级状态未写入实验日志：落点不支持 MergeDegradation")
+		return
+	}
+	patch, err := json.Marshal(result.Degraded)
+	if err != nil {
+		p.log(result, fmt.Sprintf("降级状态序列化失败: %v", err))
+		return
+	}
+	if err := w.MergeDegradation(ctx, id, patch); err != nil {
+		p.log(result, fmt.Sprintf("降级状态未写入实验日志: %v", err))
+	}
 }
 
 // ExecuteAsync starts the pipeline asynchronously and returns the job ID
