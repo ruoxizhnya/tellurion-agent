@@ -51,7 +51,7 @@ func TestDefaultSignalExpressionPassesGate(t *testing.T) {
 				t.Errorf("策略类型 %q 未产出表达式（预期除 custom 外都应给出）", st)
 				continue
 			}
-			requireCoreGate(t, core, "策略类型 "+string(st)+" 默认表达式", formula)
+			requireCoreGate(t, core, "策略类型 "+string(st)+" 默认表达式", formula.Expr)
 		}
 	}
 }
@@ -62,10 +62,10 @@ func TestDefaultSignalExpressionPassesGate(t *testing.T) {
 func TestDefaultSignalExpressionCustomGivesNone(t *testing.T) {
 	formula, ok := defaultSignalExpression(&intent.Intent{StrategyType: intent.StrategyTypeCustom})
 	if ok {
-		t.Errorf("custom 类型不应产出表达式，got %q", formula)
+		t.Errorf("custom 类型不应产出表达式，got %q", formula.Expr)
 	}
-	if formula != "" {
-		t.Errorf("custom 类型应返回空字符串，got %q", formula)
+	if formula.Expr != "" {
+		t.Errorf("custom 类型应返回空字符串，got %q", formula.Expr)
 	}
 }
 
@@ -94,9 +94,9 @@ func TestDefaultSignalExpressionUsesRegisteredOperatorsOnly(t *testing.T) {
 		if !ok {
 			continue
 		}
-		for _, name := range extractCalledNames(formula) {
+		for _, name := range extractCalledNames(formula.Expr) {
 			if !registered[name] {
-				t.Errorf("策略类型 %q 的模板用了 core 目录里没有的算子 %q（表达式 %q）", st, name, formula)
+				t.Errorf("策略类型 %q 的模板用了 core 目录里没有的算子 %q（表达式 %q）", st, name, formula.Expr)
 			}
 		}
 	}

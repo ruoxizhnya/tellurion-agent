@@ -270,27 +270,60 @@ func (g *Generator) intentToConfig(i *intent.Intent) Config {
 // P2-12 把 PE / PB / ROE / ROA 接进了表达式引擎，这两类现在能给出诚实的
 // 表达式了 —— 但前提仍然是数据到位：没有财报时表达式会明确报错，绝不会
 // 静默退化成用价格糊弄。
+// signalTemplate 是一个默认信号表达式，连同它**需要多少根 bar 才算得出值**。
+//
+// RequiredBars 是硬约束而不是建议：core 的 evaluator 每根 bar 只把最近
+// `lookback` 根喂给表达式（`expression.OHLCVDataProvider.GetField` 截尾），
+// 而 `ts_pct_change(x, N)` 要 N+1 根才有非 NaN 的最后一个点
+// （`tsPctChange` 对 i < N 一律返回 NaN）。两者同值就等于最后一点恒 NaN →
+// 整列信号为空 → 回测 zero_trades，且不会有任何报错。
+//
+// 所以窗口写几个数，RequiredBars 就要按这个数算出来，不能另行维护一份
+// （两份会漂移，漂移的表现正是「策略静默不下单」）。
+type signalTemplate struct {
+	Expr         string
+	RequiredBars int
+}
+
 // defaultLookback 是意图没指定窗口时用的默认值（沿用此前写死的值）。
 const defaultLookback = 20
 
-func defaultSignalExpression(i *intent.Intent) (string, bool) {
+func defaultSignalExpression(i *intent.Intent) (signalTemplate, bool) {
 	lb := intentLookback(i, defaultLookback)
 	switch i.StrategyType {
 	case intent.StrategyTypeMomentum:
 		// lb 日涨幅的横截面排名，取最高的 20%。
-		return fmt.Sprintf("cs_rank(ts_pct_change(close, %d)) > 0.8", lb), true
+		// ts_pct_change 要多一根才能算出最后一点。
+		return signalTemplate{
+			Expr:         fmt.Sprintf("cs_rank(ts_pct_change(close, %d)) > 0.8", lb),
+			RequiredBars: lb + 1,
+		}, true
 	case intent.StrategyTypeMeanReversion:
 		// 相对 lb 日均值跌得越深分越高（反向做多）。
-		return fmt.Sprintf("cs_rank(ts_mean(close, %d) - close) > 0.8", lb), true
+		return signalTemplate{
+			Expr:         fmt.Sprintf("cs_rank(ts_mean(close, %d) - close) > 0.8", lb),
+			RequiredBars: lb,
+		}, true
 	case intent.StrategyTypeTrendFollowing:
 		// 短期均线上穿长期均线的幅度；长窗口沿用原先 3 倍的比例。
-		return fmt.Sprintf("cs_rank(ts_mean(close, %d) - ts_mean(close, %d)) > 0.8", lb, lb*3), true
+		// 长均线的窗口是 3*lb，所以最少要 3*lb 根。
+		return signalTemplate{
+			Expr:         fmt.Sprintf("cs_rank(ts_mean(close, %d) - ts_mean(close, %d)) > 0.8", lb, lb*3),
+			RequiredBars: lb * 3,
+		}, true
 	case intent.StrategyTypeBreakout:
 		// 收盘价相对 lb 日最高价的位置，越贴近/越突破分越高。
-		return fmt.Sprintf("cs_rank(close - ts_max(high, %d)) > 0.8", lb), true
+		return signalTemplate{
+			Expr:         fmt.Sprintf("cs_rank(close - ts_max(high, %d)) > 0.8", lb),
+			RequiredBars: lb,
+		}, true
 	case intent.StrategyTypeMultiFactor:
 		// 动量 + 低波，两个横截面排名各占一半，取最高的 20%。
-		return fmt.Sprintf("cs_rank(ts_pct_change(close, %d)) + cs_rank(neg(ts_std(close, %d))) > 1.6", lb, lb), true
+		// ts_std 要 lb 根、ts_pct_change 要 lb+1 根，取大的那个。
+		return signalTemplate{
+			Expr:         fmt.Sprintf("cs_rank(ts_pct_change(close, %d)) + cs_rank(neg(ts_std(close, %d))) > 1.6", lb, lb),
+			RequiredBars: lb + 1,
+		}, true
 	case intent.StrategyTypeValue:
 		// 低 PE + 低 PB：两个「越便宜分越高」的排名各占一半。
 		//
@@ -301,14 +334,14 @@ func defaultSignalExpression(i *intent.Intent) (string, bool) {
 		// PE/PB 为负（亏损 / 净资产为负）的数据在 OHLCVDataProvider 里就
 		// 被折成 NaN，cs_rank 会把它们排除掉，所以「负值 = 最便宜」这个
 		// 经典价值陷阱在这里不成立。
-		return "cs_rank(neg(pe)) + cs_rank(neg(pb)) > 1.6", true
+		return signalTemplate{Expr: "cs_rank(neg(pe)) + cs_rank(neg(pb)) > 1.6", RequiredBars: 1}, true
 	case intent.StrategyTypeQuality:
 		// 高 ROE + 高 ROA。与 value 不同，盈利率为负是**有意义**的差，
 		// 原样参与排名（会自然排到末位），不做 NaN 处理。
-		return "cs_rank(roe) + cs_rank(roa) > 1.6", true
+		return signalTemplate{Expr: "cs_rank(roe) + cs_rank(roa) > 1.6", RequiredBars: 1}, true
 	default:
 		// custom：给不出诚实的表达式，交给调用方报错。
-		return "", false
+		return signalTemplate{}, false
 	}
 }
 
@@ -350,15 +383,17 @@ func intentToExpressionConfig(i *intent.Intent) (ExpressionYAML, bool) {
 
 	// 显式指定的 signal_expr 优先；没有就用意图类型的确定性默认（P0-5）。
 	exprStr := ""
+	requiredBars := 0
 	if signalExpr, ok := params["signal_expr"]; ok {
 		exprStr, _ = signalExpr.(string)
 	}
 	if exprStr == "" {
-		def, ok := defaultSignalExpression(i)
+		tpl, ok := defaultSignalExpression(i)
 		if !ok {
 			return ExpressionYAML{}, false
 		}
-		exprStr = def
+		exprStr = tpl.Expr
+		requiredBars = tpl.RequiredBars
 	}
 
 	expr := ExpressionYAML{
@@ -379,9 +414,17 @@ func intentToExpressionConfig(i *intent.Intent) (ExpressionYAML, bool) {
 	// 声明下限是 1，缺省 0 会在 provenance 校验那一步 500。搜索控制器给的
 	// 参数名是 lookback_days（与意图参数同名），而表达式窗口也取它 ——
 	// 不在这里对齐，就会出现「表达式用 5 日窗口、lookback 传 0」的裂缝。
+	//
+	// 还要保证它**够算**：evaluator 只喂最近 lookback 根 bar，表达式要
+	// N+1 根（如 ts_pct_change）时，lookback=N 会让最后一点恒 NaN、整列信号
+	// 为空，回测静默 zero_trades。所以取「调用方给的窗口」与「模板声明的最少
+	// bar 数」的较大者 —— 上限不封顶，只是不能少于算术所需。
 	expr.Signal.Lookback = intentLookback(i, defaultLookback)
 	if v, ok := toInt(params["lookback"]); ok && v > 0 {
 		expr.Signal.Lookback = v
+	}
+	if requiredBars > expr.Signal.Lookback {
+		expr.Signal.Lookback = requiredBars
 	}
 	if v, ok := params["sizing_method"].(string); ok {
 		expr.Sizing.Method = v

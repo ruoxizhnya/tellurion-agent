@@ -22,13 +22,46 @@ func TestDefaultSignalExpression_DifferentLookbackDifferentExpr(t *testing.T) {
 			StrategyType: intent.StrategyTypeMomentum,
 			Parameters:   []intent.Parameter{{Name: "lookback_days", Value: lb}},
 		}
-		e, ok := defaultSignalExpression(i)
+		tpl, ok := defaultSignalExpression(i)
 		require.True(t, ok)
-		return e
+		return tpl.Expr
 	}
 
 	assert.NotEqual(t, mk(20), mk(45), "换一组参数，表达式必须真的变")
 }
+
+// TestDefaultSignalExpression_RequiredBarsCoverFormula：模板声明的最少 bar 数
+// 必须覆盖表达式自己的算术需求 —— `ts_pct_change(x, N)` 要 N+1 根才有非 NaN
+// 的最后一点（`tsPctChange` 对 i < N 返回 NaN），趋势模板的长均线要 3*N 根。
+// 少一根的表现是「整列信号为空 → zero_trades」，且 core 不会报错。
+func TestDefaultSignalExpression_RequiredBarsCoverFormula(t *testing.T) {
+	const lb = 5
+	cases := []struct {
+		name string
+		typ  intent.StrategyType
+		want int
+	}{
+		{"momentum", intent.StrategyTypeMomentum, lb + 1},
+		{"mean_reversion", intent.StrategyTypeMeanReversion, lb},
+		{"trend_following", intent.StrategyTypeTrendFollowing, lb * 3},
+		{"breakout", intent.StrategyTypeBreakout, lb},
+		{"multi_factor", intent.StrategyTypeMultiFactor, lb + 1},
+		{"value", intent.StrategyTypeValue, 1},
+		{"quality", intent.StrategyTypeQuality, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			i := &intent.Intent{
+				StrategyType: tc.typ,
+				Parameters:   []intent.Parameter{{Name: "lookback_days", Value: lb}},
+			}
+			tpl, ok := defaultSignalExpression(i)
+			require.True(t, ok)
+			assert.Equal(t, tc.want, tpl.RequiredBars, "表达式: %s", tpl.Expr)
+		})
+	}
+}
+
 
 // TestDefaultSignalExpression_UsesLookbackParam：各种意图类型都要用上参数，
 // 不能只有动量生效 —— 只改一处会留下「某些策略搜了没用」的坑。
@@ -52,8 +85,8 @@ func TestDefaultSignalExpression_UsesLookbackParam(t *testing.T) {
 			}
 			expr, ok := defaultSignalExpression(i)
 			require.True(t, ok)
-			assert.Contains(t, expr, fmt.Sprintf("%d", tc.lb),
-				"表达式里应出现回看窗口 %d，实际: %s", tc.lb, expr)
+			assert.Contains(t, expr.Expr, fmt.Sprintf("%d", tc.lb),
+				"表达式里应出现回看窗口 %d，实际: %s", tc.lb, expr.Expr)
 		})
 	}
 }
@@ -65,7 +98,7 @@ func TestDefaultSignalExpression_DefaultsWhenNoParam(t *testing.T) {
 
 	expr, ok := defaultSignalExpression(i)
 	require.True(t, ok)
-	assert.Contains(t, expr, "20", "没给参数时退回默认窗口 20")
+	assert.Contains(t, expr.Expr, "20", "没给参数时退回默认窗口 20")
 }
 
 // TestDefaultSignalExpression_RejectsBadLookback：非法窗口不能原样进表达式 ——
@@ -78,7 +111,7 @@ func TestDefaultSignalExpression_RejectsBadLookback(t *testing.T) {
 		}
 		expr, ok := defaultSignalExpression(i)
 		require.True(t, ok)
-		assert.NotContains(t, expr, fmt.Sprintf("(%d", bad),
-			"非法窗口 %d 不该进表达式，实际: %s", bad, expr)
+		assert.NotContains(t, expr.Expr, fmt.Sprintf("(%d", bad),
+			"非法窗口 %d 不该进表达式，实际: %s", bad, expr.Expr)
 	}
 }
