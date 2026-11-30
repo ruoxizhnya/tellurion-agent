@@ -19,6 +19,15 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 
 ## 一、未做 / 挂起 / 外部依赖
 
+### AGENT-V2-W0-INTENT-ISOLATION · 工具入参执行前拒绝可执行载荷 [P0] ✅ 2026-12-01（`b7ad3ff`）
+
+- **① 背景与依据**：`tellurion-docs:docs/design/v2-0-implementation-design.md` §2.2 W0 的 `I-V02.P6`（模型输出隔离）；口径与 contracts `domain.IntentEnvelope` 的拒绝式校验一致（控制面只承载结构化字段）。
+- **② 落点**：`pkg/ai/tools/sideeffect.go`（特征表 + `CheckToolPayload` + `PayloadViolation`）、`pkg/ai/tools/registry.go`（闸门在 `Registry.Execute`，唯一生产执行入口）、`pkg/ai/tools/errors.go`（`ErrExecutablePayload`）、`cmd/ai/handlers_tools.go`（400 `EXECUTABLE_PAYLOAD`）；`docs/api-schema.md` / `docs/dataflow.md` 同步错误码与 fail-closed 落点。
+- **③ 判据**：`go test ./pkg/ai/tools -run TestNoExecutablePayload -v`（14 子用例；「命中即不落副作用」用带调用计数的 fakeTool，**先断言计数 0 再断言错误**）。
+- **④ 裁决**：检测是**特征串拒绝式**，不做完备注入检测（base64 / 跨字段拼接 / 近义词可绕过，边界写在注释里）；闸门只覆盖经 `Registry.Execute` 的调用，直连 `Tool.Execute` 不在闸门内（已登记为残留）。
+- **实测**：`go build/vet/test ./... -count=1 -p 1` 全 0；总覆盖 65.1%（门 60%），`pkg/ai/tools` 93.8%。
+- **⑤ 证据**：`reports/v2/E-V02-1/mutation-agent.log`（把闸门改成只记日志继续执行 ⇒ exit 1，红在副作用计数断言；还原 SHA256 一致后 exit 0）。
+
 ### AGENT-COPILOT-WORKING-DIR · 容器里 `copilot.working_dir` 为空，代码生成必被沙箱拒绝 [P1] ⛔
 
 - **① 目标**：给容器形态的 copilot 一个**满足四条底线的构建沙箱**（每作业独立目录、路径不逃出沙箱根、跑完清理、命令白名单），让 `POST /api/copilot/generate` 能走到 build 腿；不是只填一个路径。
