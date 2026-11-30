@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"testing"
@@ -503,8 +504,43 @@ func TestSummarizeWalkForwardReport_L4GateDecision_NaNDegradation(t *testing.T) 
 		"NaN degradation → gap=1.0 > 0.30 → sharpe_gap_exceeded")
 }
 
-// ─── Construction ───────────────────────────────────────────────────────
+// TestSummarizeWalkForwardReport_UndefinedMetricsExplicit 钉住消费端口径（2026-12-01 裁决）：
+// core 现在把 NaN 导成 null 并在对象上附 undefined_metrics；null 解回 float64 会落 0，
+// 所以摘要**不能**拿 0 去算 gap（那等于把「未定义」伪装成「零衰减 = 最好」）。
+// 必须读显式清单、按未定义处理，并把原因带出来给 LLM 看。
+func TestSummarizeWalkForwardReport_UndefinedMetricsExplicit(t *testing.T) {
+	// 走真实的线上形状：null + undefined_metrics，而不是在进程内直接塞 NaN。
+	raw := []byte(`{
+	  "strategy_id":"momentum",
+	  "windows":[
+	    {"window_index":1,"test_sharpe":0.2,"oos_vs_train":null,
+	     "undefined_metrics":[{"metric":"oos_vs_train","reason":"train_sharpe ≈ 0 ⇒ 分母 ≈ 0"}]}
+	  ],
+	  "avg_test_sharpe":1.2,
+	  "avg_degradation":null,
+	  "undefined_metrics":[{"metric":"avg_degradation","reason":"train_sharpe ≈ 0 ⇒ 分母 ≈ 0"}]
+	}`)
+	var report domain.WalkForwardReport
+	require.NoError(t, json.Unmarshal(raw, &report))
 
+	summary := summarizeWalkForwardReport(&report)
+	require.NotNil(t, summary)
+
+	// 0 不是真实数值，不能据此判「通过」。
+	assert.False(t, summary.Passed,
+		"avg_degradation 未定义时不得用 0 算出的 gap 判通过")
+	assert.Contains(t, summary.Reason, "not enough defined metrics",
+		"理由要显式说明指标未定义，而不是伪装成 sharpe_gap_exceeded")
+
+	// 清单要透传给 LLM。
+	require.Len(t, summary.UndefinedMetrics, 1)
+	assert.Equal(t, "avg_degradation", summary.UndefinedMetrics[0].Metric)
+	require.Len(t, summary.Windows, 1)
+	require.Len(t, summary.Windows[0].UndefinedMetrics, 1)
+	assert.Equal(t, "oos_vs_train", summary.Windows[0].UndefinedMetrics[0].Metric)
+}
+
+// ─── Construction ───────────────────────────────────────────────────────
 func TestNewWalkForwardValidateTool_NilRunnerPanics(t *testing.T) {
 	assert.Panics(t, func() {
 		NewWalkForwardValidateTool(nil)

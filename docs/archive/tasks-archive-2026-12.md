@@ -11,6 +11,7 @@ period: 2026-12
 
 | ID | 标题 | 收口日期 | commit | 证据 |
 | --- | --- | --- | --- | --- |
+| `AGENT-WALKFORWARD-UNDEFINED-METRICS` | walk-forward 未定义指标显式判态（不把 `null` 当 0） | 2026-12-01 | 见 `git log --grep AGENT-WALKFORWARD-UNDEFINED-METRICS` | [core 真鉴权栈验收 §6](../../../tellurion/reports/realauth-2026-12-01/summary.md) |
 | `AGENT-DATA-SERVICE-TOKEN` | `DataSourceClient` 读 data 的服务凭证 | 2026-12-01 | 见 `git log --grep AGENT-DATA-SERVICE-TOKEN` | [core 真鉴权栈验收](../../../tellurion/reports/realauth-2026-12-01/summary.md) |
 
 ---
@@ -37,3 +38,21 @@ period: 2026-12
   - `pkg/ai/tools/builtin/datafetch_test.go`：测试桩记录 `lastAuth`；新增 `TestDataSourceClient_SendsServiceToken`（成分股 / 日历 / OHLCV 三条读面都带头）与 `TestDataSourceClient_EmptyTokenSendsNoAuthorization`（空值、纯空白都不发头）。
   - 破坏验证：把 `if c.token != "" { req.Header.Set(...) }` 临时改成 `&& false` ⇒ `TestDataSourceClient_SendsServiceToken` 红（`expected "Bearer svc-agent" actual ""`）；还原后 `go build ./...`、`go vet ./cmd/ai ./pkg/ai/tools/builtin`、相关单测全绿。
   - 真栈证据：`tellurion-realauth`（独立 project/端口/卷/库，`JWT_SECRET` 在岗）3 轮 explore（csi300，2026-10-01..11-13，`max_tries=2`）→ 6 条 attempt：4 completed、2 invalid（`type="custom"` YAML 不支持、`zero_trades`）、**0 环境失败**；`ai.ai_costs` 8 calls / prompt 3,126 / completion 13,684 / $0.016303。明细见 core 仓 `reports/realauth-2026-12-01/summary.md`。
+
+### `AGENT-WALKFORWARD-UNDEFINED-METRICS` · walk-forward 未定义指标显式判态（不把 `null` 当 0） [P1] ✅ 2026-12-01
+
+> 档 3（实现）· 来源：core `CORE-WALKFORWARD-REPORT-NONFINITE` 的消费端半边（主任 2026-12-01 裁决：`null` 必须显式映射「未定义」）· 顺序 2-3 · 依赖：contracts `2fb395f`
+
+- **① 目标**：agent 读到 walk-forward 报告里的 `null` 时，必须把它当「指标未定义」处理，不得落成 `0` 再当数值用——L4 门不得用伪造的「零衰减」或「零 OOS Sharpe」给出结论；同时把 `undefined_metrics` 透传给上层摘要，便于 UI 显示「未定义」。
+- **② 上下文**：contracts `2fb395f` 已把非有限值导出为 `null` 并在同一对象上附 `undefined_metrics`。但 `domain.WalkForwardReport` 的浮点字段在 JSON 解码时遇到 `null` 是**无操作**（保持 `0`），于是 agent 侧 `AvgDegradation=0` ⇒ `gap=1-0=1` ⇒ 被误判 `sharpe_gap_exceeded`，`OOSvsTrain=0` 也会被当成真实数值展示；这与「伪造数值」等价。原实现只有 `math.IsNaN` 兜同进程直连场景，对线上 `null` 无效。
+- **③ 要求**：① `walkForwardSummary` / `windowSummary` 增 `UndefinedMetrics []domain.UndefinedMetric` 并逐窗透传；② L4 gate 在 `avg_degradation` 或 `avg_test_sharpe` 未定义时显式 `Passed=false`，`Reason` 写成 `not enough defined metrics to judge: <metric>: <reason>`，不再输出基于 0 的数值结论；③ 保留原有 NaN 直连口径（进程内 NaN 仍走 `gap=1.0`、`reason` 不变），只让「显式清单」走新分支；④ 用例按线上形状（`null` + 清单）用 `encoding/json` 解码后断言。
+- **④ 约束与非目标**：不在本仓改写字段名或对外契约（归 contracts）；不改 L4 阈值常量；不给 `null` 补任何默认数值；不改引擎侧「什么时候产生 NaN」的语义。
+- **⑤ 验收**：① `go test ./pkg/ai/tools/builtin/ ./cmd/ai/` 全绿；② 新增 `TestSummarizeWalkForwardReport_UndefinedMetricsExplicit` 断言 `Passed=false`、`Reason` 含 `not enough defined metrics`、清单同时出现在摘要与窗口；③ 既有 `TestSummarizeWalkForwardReport_L4GateDecision_NaNDegradation` 保持绿（旧口径不被顺手改掉）。
+- **⑥ 边界**：未定义态的渲染文案（UI 显示「未定义」而非 0）归 `tellurion-ui`；对外契约归 `tellurion-contracts`；本条只做消费端判态与透传。
+
+- **施工记录（2026-12-01）**：
+  - `go.mod` / `go.sum`：`tellurion-contracts` 升到 `v0.10.1-0.20261130194245-2fb395f6acee`（拿 `MarshalJSON` 与 `UndefinedMetric`）。
+  - `pkg/ai/tools/builtin/walkforward_tool.go`：两个摘要结构加 `UndefinedMetrics`；gate 改为 `avgDegradedUndefined` / `oosUndefined` 先判清单，未定义时 `Passed=false` 且 `reason` 点名指标与成因；新增 `hasUndefinedMetric` / `undefinedReason` 两个小辅助；`math` 保留用于进程内 NaN 直连。
+  - `pkg/ai/tools/builtin/walkforward_tool_test.go`：新增 `TestSummarizeWalkForwardReport_UndefinedMetricsExplicit`（线上形状：`avg_degradation: null` + `undefined_metrics` + 窗口 `oos_vs_train: null` 带自己的清单），断言不把 `null` 当 0。
+  - 门禁：`go build ./...`、`go vet ./...`、`go test ./pkg/ai/tools/builtin/ ./cmd/ai/` 全绿。
+  - 运行时证据：core 仓 `reports/realauth-2026-12-01/summary.md` §6（三形状 `200` 且 body 非空，`avg_degradation=null` + 清单，`windows[0].oos_vs_train=null`）。

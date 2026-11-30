@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"tellurion-agent/pkg/ai/tools"
@@ -253,6 +254,10 @@ type walkForwardSummary struct {
 	PassRate       float64         `json:"pass_rate"`
 	Windows        []windowSummary `json:"windows"`
 
+	// UndefinedMetrics 是 core 显式标成「未定义」（导出为 null）的报告级指标及原因。
+	// 有了它，0 就不再需要被猜成「未定义」还是「真是 0」。
+	UndefinedMetrics []domain.UndefinedMetric `json:"undefined_metrics,omitempty"`
+
 	// GateDecision is the L4 gate result. Pass requires:
 	//   gap <= GateL4MaxSharpeGap AND AvgTestSharpe >= GateL4MinOOSSharpe
 	// where gap = 1 - AvgDegradation. May differ from OverallPass (which
@@ -271,6 +276,9 @@ type windowSummary struct {
 	TestReturn  float64 `json:"test_return"`
 	TestMaxDD   float64 `json:"test_max_drawdown"`
 	OOSvsTrain  float64 `json:"oos_vs_train"`
+
+	// UndefinedMetrics 同报告级口径，逐窗口带自己的未定义清单。
+	UndefinedMetrics []domain.UndefinedMetric `json:"undefined_metrics,omitempty"`
 }
 
 // summarizeWalkForwardReport compresses a full WalkForwardReport into
@@ -297,36 +305,78 @@ func summarizeWalkForwardReport(r *domain.WalkForwardReport) *walkForwardSummary
 			TestReturn:  w.TestReturn,
 			TestMaxDD:   w.TestMaxDrawdown,
 			OOSvsTrain:  w.OOSvsTrain,
+
+			UndefinedMetrics: w.UndefinedMetrics,
 		})
 	}
 
 	// L4 gate: convert AvgDegradation (OOS/IS ratio) to gap (1 - ratio).
-	// gap = 0 → no overfit; gap = 1 → total overfit. NaN-safe: a NaN
-	// AvgDegradation (e.g. empty report) is treated as gap = 1.0 (fail).
+	// gap = 0 → no overfit; gap = 1 → total overfit.
+	//
+	// 未定义态（2026-12-01 裁决）：core 现在把 NaN 导出成 null，并在对象上附
+	// undefined_metrics。null 解回 float64 会落 0，直接用 0 算 gap 等于把「未定义」
+	// 伪造成「零衰减 = 最好」——所以这里先查显式清单，命中即按最保守的 gap=1.0
+	// （判不通过），且把原因带进 GateDecision。
 	var gap float64
-	if math.IsNaN(r.AvgDegradation) {
+	avgDegradedUndefined := hasUndefinedMetric(r.UndefinedMetrics, "avg_degradation")
+	// NaN 只在进程内直连引擎时还可能出现（走 HTTP 时 core 已把它导成 null），保留旧口径。
+	if avgDegradedUndefined || math.IsNaN(r.AvgDegradation) {
 		gap = 1.0
 	} else {
 		gap = 1.0 - r.AvgDegradation
 	}
 	oosSharpe := r.AvgTestSharpe
-	passed := gap <= GateL4MaxSharpeGap && oosSharpe >= GateL4MinOOSSharpe
+	oosUndefined := hasUndefinedMetric(r.UndefinedMetrics, "avg_test_sharpe")
+	passed := !avgDegradedUndefined && !oosUndefined &&
+		gap <= GateL4MaxSharpeGap && oosSharpe >= GateL4MinOOSSharpe
+
+	reason := gateReasonL4(passed, gap, oosSharpe)
+	if avgDegradedUndefined || oosUndefined {
+		reason = "not enough defined metrics to judge: " + undefinedReason(r.UndefinedMetrics, "avg_degradation", "avg_test_sharpe")
+	}
 
 	return &walkForwardSummary{
-		StrategyID:     r.StrategyID,
-		NumWindows:     len(r.Windows),
-		AvgTestSharpe:  r.AvgTestSharpe,
-		AvgTestReturn:  r.AvgTestReturn,
-		AvgDegradation: r.AvgDegradation,
-		OverfitScore:   r.OverfitScore,
-		OverallPass:    r.OverallPass,
-		PassRate:       r.PassRate,
-		Windows:        windows,
+		StrategyID:       r.StrategyID,
+		NumWindows:       len(r.Windows),
+		AvgTestSharpe:    r.AvgTestSharpe,
+		AvgTestReturn:    r.AvgTestReturn,
+		AvgDegradation:   r.AvgDegradation,
+		OverfitScore:     r.OverfitScore,
+		OverallPass:      r.OverallPass,
+		PassRate:         r.PassRate,
+		Windows:          windows,
+		UndefinedMetrics: r.UndefinedMetrics,
 		GateDecision: GateDecision{
 			Level:          "L4",
 			Passed:         passed,
-			Reason:         gateReasonL4(passed, gap, oosSharpe),
+			Reason:         reason,
 			Recommendation: gateRecommendationL4(passed, gap, oosSharpe),
 		},
 	}
+}
+
+// hasUndefinedMetric 判断某个指标是否被 core 显式标成未定义。
+func hasUndefinedMetric(list []domain.UndefinedMetric, metric string) bool {
+	for _, m := range list {
+		if m.Metric == metric {
+			return true
+		}
+	}
+	return false
+}
+
+// undefinedReason 汇总指定指标中**确实**未定义的那几个的说明，供 GateDecision 的可读理由用。
+func undefinedReason(list []domain.UndefinedMetric, metrics ...string) string {
+	parts := make([]string, 0, len(metrics))
+	for _, want := range metrics {
+		for _, m := range list {
+			if m.Metric == want {
+				parts = append(parts, m.Metric+" ("+m.Reason+")")
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "metrics undefined"
+	}
+	return strings.Join(parts, "; ")
 }
