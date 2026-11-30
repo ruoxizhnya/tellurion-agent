@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -106,6 +107,32 @@ func (c *DataSourceClient) FetchOHLCV(ctx context.Context, symbol, startDate, en
 		symbol, toYYYYMMDD(startDate), toYYYYMMDD(endDate))
 	var out []map[string]interface{}
 	if err := c.doGet(ctx, path, "ohlcv", &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// IndexConstituent 是 `/index/{code}/constituents` 的一行。
+//
+// 只声明 agent 真正要用的四个字段：symbol 进票池，in_date / out_date 用来
+// 按回测区间筛时点成分（拿今天的成分当整段历史的票池就是生存偏差），
+// index_code 用于错误信息点名是哪个指数。
+type IndexConstituent struct {
+	Symbol    string    `json:"symbol"`
+	IndexCode string    `json:"index_code"`
+	InDate    time.Time `json:"in_date"`
+	OutDate   time.Time `json:"out_date"`
+}
+
+// FetchIndexConstituents 读取某个指数的成分行（含 in_date / out_date）。
+//
+// 这是 data 侧唯一的指数成分读面（tellurion-data `GET /index/{code}/constituents`）。
+// 不带 date 参数取的是**当前快照**：data 只有 Tushare index_weight 的最新一期，
+// 所以时点筛选由调用方按 in_date / out_date 自己做，不能指望服务端按历史日期返。
+func (c *DataSourceClient) FetchIndexConstituents(ctx context.Context, indexCode string) ([]IndexConstituent, error) {
+	path := "/index/" + url.PathEscape(indexCode) + "/constituents"
+	var out []IndexConstituent
+	if err := c.doGet(ctx, path, "constituents", &out); err != nil {
 		return nil, err
 	}
 	return out, nil

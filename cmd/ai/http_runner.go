@@ -12,108 +12,36 @@ package main
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"tellurion-agent/pkg/ai/client"
 )
 
-// ── universe → 回测请求的指数识别（DATA-01）────────────────────────────────
-
-// indexUniverseAliases 是「这不是股票代码，而是指数」的白名单。
+// ── universe → 显式股票池 ────────────────────────────────────────────
 //
-// 用白名单而非「形状匹配」兜底：把一只真股票误判成指数，会让回测悄悄跑在
-// 一个完全不相干的票池上（而且看起来一切正常）—— 宁可漏判（退化成原来的
-// 行为：查不到、fail-loud），也不误判。
-//
-// 这里只负责**识别**，不做代码翻译：`csi300` → `000300.SH` 的翻译在 core
-// 侧（pkg/backtest/index_alias.go）一处生效，本仓不复制第二张映射表。
-var indexUniverseAliases = map[string]bool{
-	"csi300": true, "hs300": true, "沪深300": true,
-	"csi500": true, "zz500": true, "中证500": true,
-	"csi800": true, "zz800": true, "中证800": true,
-	"sse50": true, "sz50": true, "上证50": true,
-	// 已是 Tushare 指数代码的写法（注意与 600xxx/000xxx 股票代码区分：
-	// 指数代码是 000xxx.SH 系列，000001.SZ 这类是股票，不在表内）
-	"000300.sh": true, "000905.sh": true, "000906.sh": true, "000016.sh": true,
-}
-
-// looksLikeIndexCode 判断单个字符串是否为已知的指数标识。
-func looksLikeIndexCode(s string) bool {
-	key := strings.ToLower(strings.TrimSpace(s))
-	if key == "" {
-		return false
-	}
-	if indexUniverseAliases[key] {
-		return true
-	}
-	// 通用形态兜底：csi/zz + 数字（如 csi1000、zz1000）—— 仍属「像指数的写法」；
-	// 即使 core 侧暂未登记该指数，也会走 IndexCode 分支并因此查不到而 fail-loud，
-	// 而不是被当成一只股票静默丢掉。
-	for _, prefix := range []string{"csi", "zz"} {
-		if rest, ok := strings.CutPrefix(key, prefix); ok && rest != "" && allDigits(rest) {
-			return true
-		}
-	}
-	return false
-}
-
-func allDigits(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return s != ""
-}
-
-// splitUniverseIndex 判断 universe 是否表示「指数」。
-//
-// 返回 (指数代码, 余下的股票代码, 是否指数)。判定条件刻意收紧到「只有一项、
-// 且该项是已知指数写法」—— 混合列表（指数 + 个股）语义不明，不做猜测。
-func splitUniverseIndex(pool []string) (string, []string, bool) {
-	if len(pool) != 1 {
-		return "", pool, false
-	}
-	if !looksLikeIndexCode(pool[0]) {
-		return "", pool, false
-	}
-	return strings.TrimSpace(pool[0]), nil, true
-}
-
-// buildBacktestRequest 把 universe 组装成回测请求：指数形态填 IndexCode
-// （由 core 展开真实成分股），否则照旧填 StockPool。
-//
-// 抽成纯函数是为了能被直接单测 —— 「universe: csi300 走 IndexCode」这条
-// 验收不能只靠读代码确认（DATA-01 ⑤）。
-func buildBacktestRequest(strategyName string, universe []string, startDate, endDate string) client.BacktestRequest {
-	req := client.BacktestRequest{
-		Strategy:  strategyName,
-		StartDate: startDate,
-		EndDate:   endDate,
-	}
-	if idx, rest, ok := splitUniverseIndex(universe); ok {
-		req.IndexCode = idx
-		req.StockPool = rest // 指数形态下为空
-	} else {
-		req.StockPool = universe
-	}
-	return req
-}
+// core 的 `index_code` 展开已随数据面退役（SVC-CORE-DATA-RETIRE）：本仓
+// 不再把 `csi300` 塞进 index_code，而是在出网前经 StockPoolResolver 换成
+// 显式成分股。解析失败直接返回错误 —— 不发请求，也就不会静默 400。
 
 // ── 回测 ──────────────────────────────────────────────────────────────
 
 // HTTPBacktestRunner 实现 contracts.BacktestRunner。
 type HTTPBacktestRunner struct {
 	c *client.BacktestClient
+	// pools 把 universe 解析成显式股票池。它是本进程唯一的回测出网点，
+	// 因此也是「别名解析」唯一该落的地方。
+	pools *StockPoolResolver
 }
 
-// NewHTTPBacktestRunner 构造 HTTP 回测适配器。nil client 是装配错误，fail loud。
-func NewHTTPBacktestRunner(c *client.BacktestClient) *HTTPBacktestRunner {
+// NewHTTPBacktestRunner 构造 HTTP 回测适配器。nil 依赖是装配错误，fail loud。
+func NewHTTPBacktestRunner(c *client.BacktestClient, pools *StockPoolResolver) *HTTPBacktestRunner {
 	if c == nil {
 		panic("cmd/ai: NewHTTPBacktestRunner called with nil BacktestClient")
 	}
-	return &HTTPBacktestRunner{c: c}
+	if pools == nil {
+		panic("cmd/ai: NewHTTPBacktestRunner called with nil StockPoolResolver")
+	}
+	return &HTTPBacktestRunner{c: c, pools: pools}
 }
 
 // RunBacktest 实现 contracts.BacktestRunner（无策略参数）。
@@ -146,8 +74,19 @@ func (r *HTTPBacktestRunner) run(
 	stockPool []string,
 	startDate, endDate string,
 ) (*domain.BacktestResult, error) {
-	req := buildBacktestRequest(strategyName, stockPool, startDate, endDate)
-	req.StrategyParams = strategyParams
+	// 解析失败即返回：把未解析的 universe 发出去，只会换回一个看不出根因的
+	// invalid / 400，而根因（别名解析不出来）本来可以在这里说清楚。
+	pool, err := r.pools.Resolve(ctx, stockPool, startDate, endDate)
+	if err != nil {
+		return nil, err
+	}
+	req := client.BacktestRequest{
+		Strategy:       strategyName,
+		StockPool:      pool,
+		StartDate:      startDate,
+		EndDate:        endDate,
+		StrategyParams: strategyParams,
+	}
 
 	outcome, err := r.c.RunBacktest(ctx, req)
 	if err != nil {

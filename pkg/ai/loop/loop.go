@@ -111,6 +111,13 @@ type Config struct {
 	// DatasetSplit 这批尝试用的数据划分。空则按 train 记 —— 默认必须显式
 	// 偏向训练期，而不是留空让人分不清这行用的哪份数据。
 	DatasetSplit string
+	// StartDate / EndDate 覆盖本轮的回测区间（空 = 用 YAML 的默认区间）。
+	// 时点成分按区间筛，区间直接决定票池取哪一段 —— 必须能传下去，不能只留
+	// 一个「展示用」的字段。两者必须同时给或同时留空。
+	StartDate, EndDate string
+	// StockPool 是调用方显式给的票池（空 = 由 pipeline 按 universe 解析）。
+	// 给了它就不再有别名解析：这是「配置直给票池」的通道。
+	StockPool []string
 	// Bias 是偏差维的输入（前视 / 幸存者 / 复权口径）。
 	//
 	// 它是**全局口径**而不是每次尝试的属性：行情是不是前复权、股票池按哪个
@@ -251,6 +258,9 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 	if cfg.DatasetSplit == "" {
 		cfg.DatasetSplit = aistore.DatasetSplitTrain
 	}
+	if (cfg.StartDate == "") != (cfg.EndDate == "") {
+		return nil, fmt.Errorf("回测区间必须同时给 start/end，实际 start=%q end=%q", cfg.StartDate, cfg.EndDate)
+	}
 
 	out := &RunResult{RunID: cfg.RunID, Stopped: StopExhausted}
 	// 「试了多少次」从库里重新读一遍，而不是从 0 开始数。进程重启后 seq 会
@@ -301,6 +311,14 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		// 底座跑自己的 —— 一轮下来是同一个策略重复 N 遍，搜索等于没搜。
 		if len(sug.Params) > 0 {
 			execCtx = pipeline.WithParameterOverrides(execCtx, sug.Params)
+		}
+		// 区间与票池是本轮全局口径（不是每次尝试的属性）：在循环里注入一次
+		// per-attempt 的 ctx，pipeline 据此覆盖 YAML 默认值。
+		if cfg.StartDate != "" {
+			execCtx = pipeline.WithDateRange(execCtx, cfg.StartDate, cfg.EndDate)
+		}
+		if len(cfg.StockPool) > 0 {
+			execCtx = pipeline.WithStockPool(execCtx, cfg.StockPool)
 		}
 
 		res, err := c.runner.Execute(execCtx, description, c.backtest)

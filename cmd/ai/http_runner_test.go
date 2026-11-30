@@ -3,22 +3,26 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/tools/builtin"
 )
 
 // runnerStub 记录假 core 收到的请求体，并按给定报文回包。
 type runnerStub struct {
 	body   string
 	status int
+	url    string
 	reqs   []map[string]any
 }
 
@@ -35,22 +39,28 @@ func newRunnerStub(t *testing.T, body string) (*runnerStub, *HTTPBacktestRunner)
 		_, _ = w.Write([]byte(stub.body))
 	}))
 	t.Cleanup(srv.Close)
-	return stub, NewHTTPBacktestRunner(client.NewBacktestClient(srv.URL, client.WithInsecureLoopback()))
+	stub.url = srv.URL
+	resolver := NewStockPoolResolver(&fakeConstituentSource{rows: map[string][]builtin.IndexConstituent{
+		"000300.SH": {
+			{Symbol: "600000.SH", InDate: time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC)},
+			{Symbol: "000001.SZ", InDate: time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC)},
+		},
+	}})
+	return stub, NewHTTPBacktestRunner(
+		client.NewBacktestClient(srv.URL, client.WithInsecureLoopback()), resolver)
 }
 
-const runnerCompletedBody = `{"id":"bt-1","status":"completed","strategy":"expression_template",
-	"start_date":"2024-01-01","end_date":"2024-06-01","sharpe_ratio":1.2,"total_return":0.1,"total_trades":9}`
-
-// TestHTTPBacktestRunner_SubmitsIndexAndParams 钉住两件事：
-//   - universe: csi300 走 index_code，不冒充股票代码（DATA-01）；
+// TestHTTPBacktestRunner_SubmitsResolvedPoolAndParams 钉住两件事：
+//   - universe: csi300 在出网前被换成显式成分股，请求体里没有 index_code
+//     （core 的 index_code 展开已随数据面退役）；
 //   - 表达式策略经 strategy_params 提交（QT-17 S3-c-3）。
-func TestHTTPBacktestRunner_SubmitsIndexAndParams(t *testing.T) {
+func TestHTTPBacktestRunner_SubmitsResolvedPoolAndParams(t *testing.T) {
 	stub, runner := newRunnerStub(t, runnerCompletedBody)
 
 	res, err := runner.RunBacktestWithParams(
 		context.Background(), "expression_template",
 		map[string]any{"signal_expr": "cs_rank(close) > 0.8"},
-		[]string{"csi300"}, "2024-01-01", "2024-06-01",
+		[]string{"csi300"}, "2026-10-30", "2026-11-13",
 	)
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -58,13 +68,32 @@ func TestHTTPBacktestRunner_SubmitsIndexAndParams(t *testing.T) {
 	require.Len(t, stub.reqs, 1)
 	body := stub.reqs[0]
 	assert.Equal(t, "expression_template", body["strategy"])
-	assert.Equal(t, "csi300", body["index_code"], "指数必须走 index_code")
-	_, hasPool := body["stock_pool"]
-	assert.False(t, hasPool, "指数形态下不得再提交 stock_pool")
+	_, hasIndex := body["index_code"]
+	assert.False(t, hasIndex, "index_code 已随数据面退役，不得再从本仓发出")
+	assert.Equal(t, []any{"000001.SZ", "600000.SH"}, body["stock_pool"],
+		"必须提交解析后的显式成分股")
 	params, ok := body["strategy_params"].(map[string]any)
 	require.True(t, ok, "strategy_params 必须随请求提交")
 	assert.Equal(t, "cs_rank(close) > 0.8", params["signal_expr"])
 }
+
+// TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore：解析失败必须在
+// 出网前就失败 —— 发出去只会换回一个看不出根因的 invalid。
+func TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore(t *testing.T) {
+	stub, _ := newRunnerStub(t, runnerCompletedBody)
+	runner := NewHTTPBacktestRunner(
+		client.NewBacktestClient(stub.url, client.WithInsecureLoopback()),
+		NewStockPoolResolver(&fakeConstituentSource{err: errors.New("data-service down")}),
+	)
+
+	_, err := runner.RunBacktest(context.Background(), "momentum", []string{"csi300"}, "2026-10-30", "2026-11-13")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "data-service down")
+	assert.Empty(t, stub.reqs, "解析失败时不得向 core 发任何请求")
+}
+
+const runnerCompletedBody = `{"id":"bt-1","status":"completed","strategy":"expression_template",
+	"start_date":"2024-01-01","end_date":"2024-06-01","sharpe_ratio":1.2,"total_return":0.1,"total_trades":9}`
 
 // TestHTTPBacktestRunner_InvalidKeepsResult：invalid 是结果属性不是故障，
 // 结果必须原样交给 pipeline（它据此判失败并展示 invalid_reasons）。

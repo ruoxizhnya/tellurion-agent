@@ -140,12 +140,8 @@ func NewBacktestClient(baseURL string, opts ...Option) *BacktestClient {
 type BacktestRequest struct {
 	Strategy  string   `json:"strategy"`
 	StockPool []string `json:"stock_pool,omitempty"`
-	// IndexCode 是指数票池（DATA-01）：`universe: csi300` 不是股票代码，
-	// 放进 StockPool 会被当成一只叫 "csi300" 的股票。core 负责把人类写法
-	// 翻译成 Tushare 代码并展开成分股。
-	IndexCode string `json:"index_code,omitempty"`
-	StartDate string `json:"start_date"`
-	EndDate   string `json:"end_date"`
+	StartDate string   `json:"start_date"`
+	EndDate   string   `json:"end_date"`
 	// StrategyParams 是 run 级参数覆写（QT-20）。pipeline 用它提交
 	// expression_template 的表达式与仓位/风控参数，生效值仍由 core 按
 	// 「清单默认 ⊕ 覆写」解析。

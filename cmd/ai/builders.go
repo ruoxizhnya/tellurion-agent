@@ -161,6 +161,17 @@ func BuildCopilot(v *viper.Viper, chain copilot.ChainSink, assets copilot.AssetR
 
 // ── 来自 core pkg/bootstrap/tools.go（AI 拆仓阶段 2 随迁，逐字搬运）──
 
+// dataServiceBaseURL 是 data-service 的 base URL（config/env 缺省 loopback）。
+//
+// 抽成一处：工具组的 data.* 与回测的指数成分解析读的是同一个服务，
+// 两处各写一份默认值，改端口时必漏一处。
+func dataServiceBaseURL(v *viper.Viper) string {
+	if u := v.GetString("data_service.url"); u != "" {
+		return u
+	}
+	return "http://localhost:8081"
+}
+
 // BuildToolsRegistry 构造 Tools Registry（S7-P3-3, ODR-043）并注册全部
 // 内置工具组。registry 经 ToolsHandler 暴露在 /api/tools/*，让外部 agent
 // 服务（如 Hermes）无需读 SPEC.md 即可发现与调用平台能力。
@@ -230,11 +241,7 @@ func BuildToolsRegistry(
 	}
 
 	// ── Group 3: Data fetch (S7-P3-3) ───────────────────────────────
-	dataServiceURL := v.GetString("data_service.url")
-	if dataServiceURL == "" {
-		dataServiceURL = "http://localhost:8081"
-	}
-	dataClient := builtin.NewDataSourceClient(dataServiceURL, outboundHTTPClient)
+	dataClient := builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient)
 	if err := reg.Register(builtin.NewDataOHLCVTool(dataClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register data.ohlcv tool")
 	}

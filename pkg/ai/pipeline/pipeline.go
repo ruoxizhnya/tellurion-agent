@@ -201,6 +201,39 @@ func paramTypeOf(v any) string {
 	}
 }
 
+type stockPoolKey struct{}
+
+// WithStockPool 让调用方直接指定本次执行的显式票池（V2：core 已不接受
+// index_code 展开，别名解析在出网前完成）。
+//
+// 优先级高于 YAML 的 data.universe 与意图解析出的 universe：调用方既然
+// 给了代码，就不该再被配置里的别名盖掉。
+func WithStockPool(ctx context.Context, pool []string) context.Context {
+	return context.WithValue(ctx, stockPoolKey{}, pool)
+}
+
+// StockPoolFrom 读出 ctx 里的显式票池；没有时返回 nil。
+func StockPoolFrom(ctx context.Context) []string {
+	pool, _ := ctx.Value(stockPoolKey{}).([]string)
+	return pool
+}
+
+type dateRangeKey struct{}
+
+// WithDateRange 让调用方覆盖本次执行的回测区间。
+//
+// 时点成分要按区间筛（拿今天的成分当整段历史就是生存偏差），所以区间不是
+// 纯展示字段 —— 探索请求指定区间时必须真的传到回测那一步。
+func WithDateRange(ctx context.Context, start, end string) context.Context {
+	return context.WithValue(ctx, dateRangeKey{}, [2]string{start, end})
+}
+
+// DateRangeFrom 读出 ctx 里的回测区间；没有时返回空串。
+func DateRangeFrom(ctx context.Context) (start, end string) {
+	r, _ := ctx.Value(dateRangeKey{}).([2]string)
+	return r[0], r[1]
+}
+
 // Pipeline orchestrates the full strategy generation and validation flow
 type Pipeline struct {
 	intentParser *intent.Parser
@@ -388,6 +421,9 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	// 回测区间/universe 既是回测输入，也是参数向量的一部分 —— 回放时要知道
 	// 「在哪个区间、哪批票上试的」。提到 Stage 5 之外算，日志和回测共用同一份。
 	startDate, endDate := cfg.Backtest.StartDate, cfg.Backtest.EndDate
+	if s, e := DateRangeFrom(ctx); s != "" && e != "" {
+		startDate, endDate = s, e
+	}
 	if startDate == "" {
 		startDate = "2022-01-01"
 	}
@@ -397,6 +433,10 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	universe := parseUniverse(cfg.Data.Universe)
 	if len(universe) == 0 {
 		universe = parseUniverse(parsedIntent.Universe)
+	}
+	// 调用方显式票池优先（探索请求/配置直给）：给了代码就不再看配置里的别名。
+	if pool := StockPoolFrom(ctx); len(pool) > 0 {
+		universe = pool
 	}
 	p.recordWhatWasTried(ctx, expID, result, parsedIntent, resolved.Label, cfg, startDate, endDate, universe)
 
@@ -520,8 +560,14 @@ func (p *Pipeline) ExecuteFromYAML(ctx context.Context, yamlStr string, runner B
 	if runner != nil {
 		p.log(result, "Stage 3/3: Running backtest...")
 		universe := parseUniverse(config.Data.Universe)
+		if pool := StockPoolFrom(ctx); len(pool) > 0 {
+			universe = pool
+		}
 		startDate := config.Backtest.StartDate
 		endDate := config.Backtest.EndDate
+		if s, e := DateRangeFrom(ctx); s != "" && e != "" {
+			startDate, endDate = s, e
+		}
 		if startDate == "" {
 			startDate = "2022-01-01"
 		}

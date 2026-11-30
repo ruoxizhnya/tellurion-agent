@@ -172,6 +172,14 @@ type StartExploreRequest struct {
 	// Proposer 选择候选提议器：tpe（默认）或 mcts。两者实现同一个
 	// loop.Proposer 接口，切换不改编排层。
 	Proposer string `json:"proposer" example:"tpe"`
+	// StartDate / EndDate 指定本轮的回测区间（YYYY-MM-DD）。不传则用 YAML 的
+	// 默认区间。时点成分按区间筛（避免生存偏差），所以区间必须是真参数，
+	// 不能只当展示字段。
+	StartDate string `json:"start_date" example:"2026-10-30"`
+	EndDate   string `json:"end_date" example:"2026-11-13"`
+	// StockPool 是调用方显式给的票池（个股代码）。给了它就不再解析 universe
+	// 别名 —— 用于 `all` 这类没有成分读面的 universe。
+	StockPool []string `json:"stock_pool"`
 }
 
 // AttemptView 是一次尝试的对外视图。
@@ -281,6 +289,16 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	if req.MaxTries <= 0 {
 		req.MaxTries = 20
 	}
+	startDate, endDate, err := normalizeDateRange(req.StartDate, req.EndDate)
+	if err != nil {
+		httpserver.Error(c, http.StatusBadRequest, err)
+		return
+	}
+	pool, err := normalizeStockPool(req.StockPool)
+	if err != nil {
+		httpserver.Error(c, http.StatusBadRequest, err)
+		return
+	}
 	lbMin, lbMax := req.LookbackMin, req.LookbackMax
 	if lbMin <= 0 {
 		lbMin = 5
@@ -355,6 +373,9 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 			Description: req.Description,
 			MaxTries:    req.MaxTries,
 			Bias:        h.biasInput(),
+			StartDate:   startDate,
+			EndDate:     endDate,
+			StockPool:   pool,
 			OnAttempt: func(a loop.Attempt) {
 				run.mu.Lock()
 				run.attempts = append(run.attempts, a)
@@ -378,6 +399,8 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"run_id": runID, "max_tries": req.MaxTries,
 		"seed": seed, "proposer": proposerName,
+		"start_date": startDate, "end_date": endDate,
+		"stock_pool_size": len(pool),
 	})
 }
 

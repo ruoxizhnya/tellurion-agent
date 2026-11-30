@@ -1,19 +1,19 @@
 package main
 
-// DATA-01 端到端集成测试：`universe: csi300` → IndexCode → 真票池 → 回测跑通。
+// 指数 universe 的真栈集成测试：`csi300` → data 时点成分 → 显式 stock_pool
+// → core 回测真的跑在 300 只上。
 //
-// 这条测试串起两仓的改动：
+// 串起两仓的当前分工：
 //
-//	agent 侧 HTTP 回测适配器：universe 里的 "csi300" 识别为指数 → 填 IndexCode
-//	core 侧 index_alias + resolveStockPool：csi300 → 000300.SH → 展开成分股
+//	agent 侧：universe 别名 → data `GET /index/{code}/constituents` → 按时点筛
+//	data 侧：index_constituents 的当前快照（带 in_date / out_date）
+//	core 侧：只认显式 stock_pool（index_code 展开已随数据面退役）
 //
-// QT-17 S3-c-3 之后本仓不再装配进程内引擎，因此这条腿改成**打活的
-// analysis-service**：证据从「同一个进程里跑了一遍」变成「同一条 HTTP
-// 请求在 core 里跑通了」。前置（缺任一项即 skip，跳过不是通过）：
+// 前置（缺任一项即 skip，跳过不是通过）：
+//   - DATA_SERVICE_URL 指向活的 data-service（如 http://localhost:8081）
 //   - ANALYSIS_URL 指向活的 analysis-service（如 http://localhost:8085）
-//   - analysis 侧鉴权关闭（loopback 开发）或 ANALYSIS_BEARER_TOKEN 已设
-//   - index_constituents 已灌数（POST /sync/index-constituents/000300.SH）
-//   - core 的 pkg/strategy/expression 已注册（expression_template 可执行）
+//   - index_constituents 已灌数，且区间落在快照有效期内
+//   - core 的 expression_template 可执行
 
 import (
 	"context"
@@ -22,35 +22,47 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/tools/builtin"
 )
 
-func TestData01_IndexUniverse_EndToEndBacktest(t *testing.T) {
-	baseURL := os.Getenv("ANALYSIS_URL")
-	if baseURL == "" {
-		t.Skip("需要 ANALYSIS_URL（活的 analysis-service）")
+func TestIndexUniverse_ResolvesToPITPoolAndBacktests(t *testing.T) {
+	dataURL := os.Getenv("DATA_SERVICE_URL")
+	analysisURL := os.Getenv("ANALYSIS_URL")
+	if dataURL == "" || analysisURL == "" {
+		t.Skip("需要 DATA_SERVICE_URL 与 ANALYSIS_URL（活的 data-service / analysis-service）")
 	}
+
+	// 区间必须落在 index_constituents 快照（in_date）之后：早于快照会被
+	// 解析器如实判成「没有时点成分」，那是正确行为（另有单测专测）。
+	//
+	// 区间刻意取 5 个交易日：core 的同步回测响应受服务级 WriteTimeout（60s）
+	// 约束，300 只 × 更长区间会超时（超过 60s 的批量响应是 core 已登记的
+	// 边界，异步化另立）。这里要证的是「别名 → 显式 300 只 → core 真跑」，
+	// 不是回测时长。
+	const startDate, endDate = "2026-11-09", "2026-11-13"
+
+	resolver := NewStockPoolResolver(builtin.NewDataSourceClient(dataURL, nil))
+	pool, err := resolver.Resolve(context.Background(), []string{"csi300"}, startDate, endDate)
+	require.NoError(t, err, "csi300 必须能解析成显式成分股")
+	require.NotEmpty(t, pool)
+	require.NotContains(t, pool, "csi300", "票池里不能再残留别名")
 
 	opts := []client.Option{client.WithInsecureLoopback()}
 	if token := os.Getenv("ANALYSIS_BEARER_TOKEN"); token != "" {
 		opts = append(opts, client.WithBearerToken(token))
 	}
-	runner := NewHTTPBacktestRunner(client.NewBacktestClient(baseURL, opts...))
+	runner := NewHTTPBacktestRunner(client.NewBacktestClient(analysisURL, opts...), resolver)
 
-	// 区间必须落在 index_constituents 的快照覆盖内（Tushare index_weight
-	// 实测覆盖 2024-10-31 ~ 2026-09-30）。区间外会展开为空并 fail-loud ——
-	// 那是正确行为，另有测试专测（见 core 的 universe_expand_integration_test.go）。
-	//
-	// 区间刻意取短（一个季度）：要证的是「票池能展开 + 回测能跑出有效运行」，
-	// 不是回测性能。
-	res, err := runner.RunBacktest(context.Background(), "momentum", []string{"csi300"}, "2026-01-01", "2026-03-31")
-	require.NoError(t, err, "universe:csi300 展开后不应 fail-loud（IndexCode 链路已通）")
+	res, err := runner.RunBacktestWithParams(
+		context.Background(), "expression_template",
+		map[string]any{"signal_expr": "close > 0", "lookback": 2},
+		pool, startDate, endDate,
+	)
+	require.NoError(t, err)
 	require.NotNil(t, res)
-
-	// 断言只压在**票池展开**上（DATA-01 的目标），不压在「回测有效」上：
-	// core 是否注册 momentum 策略与票池展开无关。
 	require.NotNil(t, res.UniverseMaxSize, "UniverseMaxSize 必须是测量值而不是 nil（未评估）")
-	require.Greater(t, *res.UniverseMaxSize, 0, "票池规模必须 > 0 —— universe:csi300 真的展开成了成分股")
+	require.Equal(t, len(pool), *res.UniverseMaxSize, "回测票池规模必须等于解析出来的成分数")
 
-	t.Logf("端到端（HTTP）：universe=[csi300] → 票池规模 %d，trades=%d，invalid_reasons=%v",
-		*res.UniverseMaxSize, res.TotalTrades, res.InvalidReasons)
+	t.Logf("端到端（HTTP）：csi300 → %d 只显式成分（%s..%s），trades=%d，invalid=%v",
+		len(pool), startDate, endDate, res.TotalTrades, res.InvalidReasons)
 }

@@ -36,6 +36,7 @@ import (
 	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/gene_pool"
 	"tellurion-agent/pkg/ai/pipeline"
+	"tellurion-agent/pkg/ai/tools/builtin"
 	"tellurion-agent/pkg/aistore"
 )
 
@@ -97,7 +98,13 @@ func main() {
 		client.WithTokenFromContext(),
 		client.WithInsecureLoopback(),
 	)
-	backtestRunner := NewHTTPBacktestRunner(btClient)
+	// universe 里的指数别名（csi300 等）在这里换成显式成分股：core 的
+	// index_code 展开已随数据面退役，本进程是唯一的回测出网点，别名解析
+	// 也只该落在这里（读面是 data-service 的 /index/{code}/constituents）。
+	poolResolver := NewStockPoolResolver(
+		builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient),
+	)
+	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver)
 	wfRunner := NewHTTPWalkForwardRunner(btClient)
 
 	copilotService := BuildCopilot(v, NewChainSink(aiStore), NewStrategyAssetRegistrar(v, logger), aiStore, logger)
