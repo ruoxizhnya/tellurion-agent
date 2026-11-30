@@ -256,9 +256,40 @@ JWT_SECRET=<core 的共享 secret> go run ./tools/issue_service_token.go -sub se
 # 把上一行的输出注入 ai-service 的 CORE_SERVICE_TOKEN（compose 已透传该变量）
 ```
 
-core 的 route policy 已把 `POST /api/backtest` 放进 Service 档（裁-17）：service
-与 trader/admin 并列放行，但**不能**进交易 / 管理面。token 为空时无人值守链路
-fail-closed（不静默降权）；有人调用时入站 JWT 优先，审计仍落到真人。
+core 的 route policy 已把 `POST /api/backtest` 与 `POST /api/walkforward` 放进
+Service 档（裁-17 + 2026-12-01 裁决）：service 与 trader/admin 并列放行，但
+**不能**进交易 / 管理面。token 为空时无人值守链路 fail-closed（不静默降权）；
+有人调用时入站 JWT 优先，审计仍落到真人。
+
+### 4.1 读 data-service 也是同一件事：`DATA_SERVICE_TOKEN`
+
+explore 在解参数阶段要读 data-service 的两条只读面：
+
+- `GET /index/{code}/constituents`（universe 里的 `csi300` 之类的别名 → 显式成分股）
+- `GET /api/v1/trading/calendar`（窗口交易日数 → lookback 上限，见 `AGENT-EXPLORE-LOOKBACK-BAR-BOUND`）
+
+这两条在 `tellurion-data` 的 `internal/httpapi/policy.go` 里登记为
+`service|viewer|trader|admin` 必居其一，**不是匿名可读**。data 一配
+`JWT_SECRET`，agent 侧立刻 401，探索会停在「别名 → 成分股」这一步，报错落在
+agent（`data-service: GET /index/... : status 401`），不是 core。
+
+**处置**：额外签一个 `sub=service:agent` 的 token 注入 `DATA_SERVICE_TOKEN`：
+
+```bash
+# 在 tellurion 仓执行（与 CORE_SERVICE_TOKEN 同一份 JWT_SECRET）
+JWT_SECRET=<core 的共享 secret> go run ./tools/issue_service_token.go -sub service:agent -ttl 720h
+# 注入 ai-service 的 DATA_SERVICE_TOKEN（compose 已透传该变量）
+```
+
+配置键是 `data_service.token`（`config/ai-service.yaml`，入库文件恒为空）。
+语义与 `CORE_SERVICE_TOKEN` 一致：**空值不发 `Authorization` 头**，所以没有
+`JWT_SECRET` 的开放态本地栈行为不变；真鉴权栈下则以 401 显式失败，不会静默
+降权到「少一批股票」。启动日志会留一条 WARN 点名 `DATA_SERVICE_TOKEN`。
+
+> 与 core 侧的对应关系：core 的 analysis-service 也要读 data（上市窗口种子 +
+> `/datasets/resolve` 探针），但它用的是 `service:core` 身份，变量名叫
+> `CORE_DATA_SERVICE_TOKEN`。两个容器身份不同，不要共用一个值。
+
 
 ## 5. 一次生成请求的排查顺序
 
