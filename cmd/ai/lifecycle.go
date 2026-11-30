@@ -75,6 +75,11 @@ func loadConfig(defaultPath string) (*viper.Viper, error) {
 	// 与上面的资产服务 token 同源同 secret 但**分开注入**：两个下游的权限面不同，
 	// 共用一个值会让「换一边」变成「两边一起换」）。
 	_ = v.BindEnv("core_service.token", "CORE_SERVICE_TOKEN")
+	// data-service 的读凭证（sub=service:agent，role=service）。与 core 的
+	// 服务 token 同源同 secret 但分开注入：两个下游的权限面不同，共用一个值
+	// 会让「换一边」变成「两边一起换」。空 = 不发 Authorization（开放态照旧），
+	// 真鉴权栈下会以 401 显式失败，不静默降级。
+	_ = v.BindEnv("data_service.token", "DATA_SERVICE_TOKEN")
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, err

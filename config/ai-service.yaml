@@ -62,12 +62,20 @@ database:
 #
 #   key                      env 覆盖名                宿主机默认
 #   data_service.url         DATA_SERVICE_URL          http://127.0.0.1:8081
+#   data_service.token       DATA_SERVICE_TOKEN        （空 = 不发 Authorization）
 #   ai_service.factor_api_url AI_SERVICE_FACTOR_API_URL http://127.0.0.1:8085
 #   strategy_asset.url       STRATEGY_ASSET_URL        http://127.0.0.1:8090
 #   strategy_asset.token     STRATEGY_ASSET_TOKEN      （空 = 不发 Authorization）
 #   core_service.token       CORE_SERVICE_TOKEN        （空 = 无入站 JWT 时 fail-closed）
 data_service:
   url: "http://127.0.0.1:8081"
+  # 读 data-service 的服务 token（sub=service:agent，role=service）。
+  # data 读面（/ohlcv、/stocks、/index/{code}/constituents、/api/v1/trading/calendar）
+  # 要求 service|viewer|trader|admin 之一；无人干预的 explore 没有入站 JWT 可
+  # 转发，只能用自己的服务身份。**本文件恒为空**：入库文件不放真值，部署经
+  # `DATA_SERVICE_TOKEN` 注入。空值不发 Authorization（开放态照旧），真鉴权
+  # 栈下会以 401 显式失败，不静默降级。
+  token: ""
 
 # ai-service 的 analysis 基址视图（键名为历史沿用，不再只指因子）：
 #   现用于 QT-67 日历 / 上市窗口等只读动作。

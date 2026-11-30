@@ -241,7 +241,11 @@ func BuildToolsRegistry(
 	}
 
 	// ── Group 3: Data fetch (S7-P3-3) ───────────────────────────────
-	dataClient := builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient)
+	// 与 main.go 的 DataSourceClient 用同一份凭证（data_service.token）：
+	// data 读面在真鉴权栈下要求 service|viewer|trader|admin 之一。
+	dataClient := builtin.NewDataSourceClient(
+		dataServiceBaseURL(v), outboundHTTPClient,
+		builtin.WithServiceToken(v.GetString("data_service.token")))
 	if err := reg.Register(builtin.NewDataOHLCVTool(dataClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register data.ohlcv tool")
 	}

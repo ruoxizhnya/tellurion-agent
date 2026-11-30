@@ -110,12 +110,21 @@ func main() {
 	// universe 里的指数别名（csi300 等）在这里换成显式成分股：core 的
 	// index_code 展开已随数据面退役，本进程是唯一的回测出网点，别名解析
 	// 也只该落在这里（读面是 data-service 的 /index/{code}/constituents）。
-	dataClient := builtin.NewDataSourceClient(dataServiceBaseURL(v), outboundHTTPClient)
+	//
+	// 读 data 也要凭证：data-service 的读面要求 service|viewer|trader|admin
+	// 之一，无人干预时没有入站 JWT 可转发，只能用自己的服务身份。
+	dataToken := strings.TrimSpace(v.GetString("data_service.token"))
+	dataClient := builtin.NewDataSourceClient(
+		dataServiceBaseURL(v), outboundHTTPClient, builtin.WithServiceToken(dataToken))
+	if dataToken == "" {
+		logger.Warn().
+			Msg("data_service.token is empty: index-constituent / trading-calendar reads will 401 on a stack with JWT_SECRET; set DATA_SERVICE_TOKEN")
+	}
 	poolResolver := NewStockPoolResolver(dataClient)
 	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver)
 	wfRunner := NewHTTPWalkForwardRunner(btClient)
 	// explore 的 lookback 搜索上界要按窗口可用 bar 数派生（EXPLORE-LOOKBACK-BAR-BOUND）：
-	// bar 数取自 data 的交易日历，与成分股读取同一条匿名只读通道。
+	// bar 数取自 data 的交易日历，与成分股读取同一个 DataSourceClient（同一份凭证）。
 	windowBars := newCalendarWindowBars(dataClient)
 
 	copilotService := BuildCopilot(v, NewChainSink(aiStore), NewStrategyAssetRegistrar(v, logger), aiStore, logger)

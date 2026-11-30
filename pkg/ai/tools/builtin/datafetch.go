@@ -20,21 +20,43 @@ import (
 // abstraction across packages.
 //
 // Concurrency: safe for concurrent use (the embedded *http.Client is
-// goroutine-safe; baseURL is set once at construction).
+// goroutine-safe; baseURL / token are set once at construction).
 type DataSourceClient struct {
 	baseURL string
+	token   string
 	http    *http.Client
+}
+
+// DataSourceOption 配置 DataSourceClient（目前只有服务凭证一项）。
+type DataSourceOption func(*DataSourceClient)
+
+// WithServiceToken 让客户端以 `Authorization: Bearer <token>` 读 data-service。
+//
+// 为什么需要它：data-service 自鉴权三态落地后，读面（`/ohlcv/*`、`/stocks`、
+// `/index/{code}/constituents`、`/api/v1/trading/calendar`）不再是匿名可达——
+// 它们要求 `service|viewer|trader|admin` 之一。agent 是**无人干预**的调用方，
+// 没有入站 JWT 可转发，只能用自己的服务身份（sub=service:agent）。
+//
+// 空 token = 不发 Authorization：这是本地 loopback 开放态（第 3 态）的既有
+// 行为，保持不变——不因为「配了 token 能力」就把未配置的栈判成坏栈。
+// 真鉴权栈下空 token 会以 401 显式失败（fail-closed，不静默降级）。
+func WithServiceToken(token string) DataSourceOption {
+	return func(c *DataSourceClient) { c.token = strings.TrimSpace(token) }
 }
 
 // NewDataSourceClient constructs a DataSourceClient for the given
 // data-service base URL. If hc is nil, a default *http.Client with a
 // 30s timeout is used. In production, pass the shared httpClient from
 // cmd/analysis/main.go so outbound calls get observability + X-Request-ID.
-func NewDataSourceClient(baseURL string, hc *http.Client) *DataSourceClient {
+func NewDataSourceClient(baseURL string, hc *http.Client, opts ...DataSourceOption) *DataSourceClient {
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &DataSourceClient{baseURL: strings.TrimRight(baseURL, "/"), http: hc}
+	c := &DataSourceClient{baseURL: strings.TrimRight(baseURL, "/"), http: hc}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
 }
 
 // doGet performs a GET request and decodes the JSON response into out.
@@ -45,6 +67,9 @@ func (c *DataSourceClient) doGet(ctx context.Context, path string, key string, o
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return fmt.Errorf("data-service: create request: %w", err)
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
 	resp, err := c.http.Do(req)
@@ -143,8 +168,9 @@ func (c *DataSourceClient) FetchIndexConstituents(ctx context.Context, indexCode
 
 // TradingCalendar 读取 [startDate, endDate] 内的交易日（`YYYY-MM-DD`）。
 //
-// 读面是 tellurion-data 的 `GET /api/v1/trading/calendar`，与成分股读取同一条
-// **匿名只读通道**（agent 对 data 的只读访问不带 JWT）。返回值按日期保序，
+// 读面是 tellurion-data 的 `GET /api/v1/trading/calendar`，与成分股读取走
+// **同一个 DataSourceClient 凭证通道**（配了 `data_service.token` 就带
+// Authorization；空 token 不发头，仅在开放态可用）。返回值按日期保序，
 // 长度就是该窗口内的交易 bar 数 —— 探索据此派生 lookback 上界
 // （EXPLORE-LOOKBACK-BAR-BOUND）。
 func (c *DataSourceClient) TradingCalendar(ctx context.Context, startDate, endDate string) ([]string, error) {

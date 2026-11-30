@@ -21,6 +21,7 @@ import (
 type dataTestServer struct {
 	server   *httptest.Server
 	lastPath string
+	lastAuth string
 	failWith string
 }
 
@@ -32,6 +33,7 @@ func newDataTestServer() *dataTestServer {
 
 func (s *dataTestServer) handle(w http.ResponseWriter, r *http.Request) {
 	s.lastPath = r.URL.Path + "?" + r.URL.RawQuery
+	s.lastAuth = r.Header.Get("Authorization")
 
 	if s.failWith != "" {
 		http.Error(w, s.failWith, 500)
@@ -120,6 +122,50 @@ func (s *dataTestServer) handle(w http.ResponseWriter, r *http.Request) {
 func (s *dataTestServer) close() { s.server.Close() }
 
 // ─── DataOHLCVTool tests ──────────────────────────────────────────────
+
+// TestDataSourceClient_SendsServiceToken：配了 token 就必须在**每一条**读面上
+// 带 `Authorization: Bearer`（成分股 / 交易日历 / OHLCV 共用同一个 doGet）。
+// 真鉴权栈下 data 读面要求 service|viewer|trader|admin 之一，不带头就是 401。
+func TestDataSourceClient_SendsServiceToken(t *testing.T) {
+	srv := newDataTestServer()
+	defer srv.close()
+
+	c := NewDataSourceClient(srv.server.URL, nil, WithServiceToken("svc-agent"))
+	ctx := context.Background()
+
+	_, err := c.FetchIndexConstituents(ctx, "000300.SH")
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer svc-agent", srv.lastAuth,
+		"指数成分读面必须带服务凭证，否则真鉴权栈下断在别名→成分股")
+
+	_, err = c.TradingCalendar(ctx, "2024-01-01", "2024-03-29")
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer svc-agent", srv.lastAuth,
+		"交易日历读面同样必须带服务凭证，否则断在 lookback 上界派生")
+
+	_, err = c.FetchOHLCV(ctx, "000001.SZ", "2022-01-01", "2022-01-31")
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer svc-agent", srv.lastAuth)
+}
+
+// TestDataSourceClient_EmptyTokenSendsNoAuthorization：token 缺省时行为与
+// 改动前完全一致 —— 不发头、不崩。这钉住「开放态本地栈照旧可用」，
+// 也保证本地 loopback 开发不因为「加了 token 能力」凭空多一个 401。
+func TestDataSourceClient_EmptyTokenSendsNoAuthorization(t *testing.T) {
+	srv := newDataTestServer()
+	defer srv.close()
+
+	_, err := NewDataSourceClient(srv.server.URL, nil).
+		FetchIndexConstituents(context.Background(), "000300.SH")
+	require.NoError(t, err)
+	assert.Empty(t, srv.lastAuth, "空 token 不得凭空造 Authorization 头")
+
+	// 纯空白同样视为未配置。
+	_, err = NewDataSourceClient(srv.server.URL, nil, WithServiceToken("   ")).
+		FetchIndexConstituents(context.Background(), "000300.SH")
+	require.NoError(t, err)
+	assert.Empty(t, srv.lastAuth, "空白 token 不得发 'Bearer    '")
+}
 
 func TestFetchIndexConstituents_RequestsHistoryReadFace(t *testing.T) {
 	srv := newDataTestServer()
