@@ -405,6 +405,10 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	result.Degraded = aistore.Degradation{}
 	parsedIntent, enhancement, err := p.intentParser.ParseDetailed(ctx, description)
 	if err != nil {
+		// 入口拒绝（编码不可解 / 已错误转码）也要留痕：库里那一行不能只写
+		// failed，还要能查到「为什么这条输入连解析都不该进」。
+		result.Degraded.Set("intent", aistore.DegradedFailed, err.Error())
+		p.recordDegradation(ctx, expID, result)
 		p.fail(result, StageParse, fmt.Sprintf("Intent parsing failed: %v", err))
 		return err
 	}

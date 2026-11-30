@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/ruoxizhnya/tellurion-kit/httpserver"
 	"tellurion-agent/pkg/ai/adoption"
+	"tellurion-agent/pkg/ai/intent"
 	"tellurion-agent/pkg/ai/pipeline"
 	"tellurion-agent/pkg/aistore"
 )
@@ -307,6 +308,11 @@ func (h *PipelineHandler) GetCalibration(c *gin.Context) {
 func (h *PipelineHandler) RunPipeline(c *gin.Context) {
 	var req RunPipelineRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		httpserver.Error(c, http.StatusBadRequest, err)
+		return
+	}
+	// DD-09 ①：编码不可用的输入重试无意义，直接 400 并点名问题。
+	if err := intent.ValidateDescriptionEncoding(req.Description); err != nil {
 		httpserver.Error(c, http.StatusBadRequest, err)
 		return
 	}

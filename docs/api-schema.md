@@ -74,7 +74,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 **lookback 上界派生（EXPLORE-LOOKBACK-BAR-BOUND）**：带显式区间时，`lookback_max` 取 `min(请求上界, 窗口可用 bar 数 - 1)`。`1` 是默认信号模板的最小 bar 余量（`ts_pct_change(close,N)` 需 `N+1` 根）；窗口连最小 lookback（5）都支撑不了时 400，不启动一轮注定 `zero_trades` 的探索。bar 数取自 tellurion-data 的 `GET /api/v1/trading/calendar`（与成分股读取同一条匿名只读通道）。不传区间时沿用 5..250（YAML 默认区间远超 250 根）。
 
 响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。
-错误：`400`（JSON 非法 / 未知 proposer / 窗口过短 / `lookback_min` 超过派生上界）；`503`（窗口 bar 数读面未装配或读取失败 —— 不静默退回 250）。
+错误：`400`（JSON 非法 / 未知 proposer / 窗口过短 / `lookback_min` 超过派生上界 / `description` 疑似非 UTF-8 编码或已被错误转码 —— 后者在启动前拒绝，错误信息点名编码问题并要求以 UTF-8 重发）；`503`（窗口 bar 数读面未装配或读取失败 —— 不静默退回 250）。
 
 **`GET /api/explore/runs/{runID}`** — 响应 `200` `ExploreStatusResponse`：
 
@@ -183,7 +183,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `duration_ms` | int64 | 耗时 |
 | `logs` | string[]? | 阶段日志 |
 
-错误：`400`（请求体非法）。
+错误：`400`（请求体非法 / `description` 疑似非 UTF-8 编码或已被错误转码）。
 
 **`GET /api/pipeline/jobs`** — 响应 `200`，**今天恒为 `[]`**：pipeline 任务未持久化，列表端点没有数据源（不是空指针，是明确的空数组）。
 **`GET /api/pipeline/jobs/{id}`** — 响应 `200` `PipelineJobResponse`；`404` `job not found`。

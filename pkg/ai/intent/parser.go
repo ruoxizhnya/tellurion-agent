@@ -107,6 +107,11 @@ func (p *Parser) ParseDetailed(ctx context.Context, description string) (*Intent
 	if description == "" {
 		return nil, Enhancement{}, fmt.Errorf("description cannot be empty")
 	}
+	// DD-09 ①：编码问题必须在规则匹配之前判死 —— 乱码落到 default 分支
+	// 会变成「一个叫 custom_strategy 的可执行意图」，一路拖到 Stage 3 才炸。
+	if err := ValidateDescriptionEncoding(description); err != nil {
+		return nil, Enhancement{}, err
+	}
 
 	// First, try rule-based extraction for common patterns
 	intent := p.ruleBasedExtract(description)

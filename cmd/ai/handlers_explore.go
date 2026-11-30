@@ -19,6 +19,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/httpserver"
 	aicausal "tellurion-agent/pkg/ai/causal"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/intent"
 	"tellurion-agent/pkg/ai/loop"
 	"tellurion-agent/pkg/ai/pipeline"
 	"tellurion-agent/pkg/ai/search"
@@ -308,6 +309,12 @@ func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, s
 func (h *ExploreHandler) Start(c *gin.Context) {
 	var req StartExploreRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		httpserver.Error(c, http.StatusBadRequest, err)
+		return
+	}
+	// DD-09 ①：编码问题在启动前拒绝。异步链路里才失败的话，调用方拿到的是
+	// 一个随后必然失败的 run，而不是「这段输入需要重新编码」。
+	if err := intent.ValidateDescriptionEncoding(req.Description); err != nil {
 		httpserver.Error(c, http.StatusBadRequest, err)
 		return
 	}
