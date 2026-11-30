@@ -81,6 +81,21 @@ func TestValidateDescriptionEncoding_AcceptsNonGBKExpandableText(t *testing.T) {
 	assert.NoError(t, ValidateDescriptionEncoding("动量策略 🚀"))
 }
 
+func TestValidateDescriptionEncoding_EmptyIsNotAnEncodingProblem(t *testing.T) {
+	// 空串由「description 必填」那条规则处理；这里不该越权报编码错。
+	assert.NoError(t, ValidateDescriptionEncoding(""))
+	assert.NoError(t, ValidateDescriptionEncoding("   "))
+}
+
+// TestLooksLikeChineseText 直接钉判据的边界：中文标点算正常文本，
+// 其他脚本/符号不算 —— 它是「还原结果是否像一段中文」的唯一尺子。
+func TestLooksLikeChineseText(t *testing.T) {
+	assert.True(t, looksLikeChineseText("动量策略，低波20日"))
+	assert.True(t, looksLikeChineseText("动量策略\n第二行"))
+	assert.False(t, looksLikeChineseText("动量策略🚀"), "emoji 不是正常中文文本的组成部分")
+	assert.False(t, looksLikeChineseText("abc"), "至少要有 2 个汉字才算「像中文」")
+}
+
 func TestParseDetailed_RejectsMisdecodedDescription(t *testing.T) {
 	p := NewParserWithClient(nil)
 	mojibake := gbkMisdecoded(t, "动量策略")
