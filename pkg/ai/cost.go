@@ -16,6 +16,8 @@ import (
 //   - OpenAI: https://openai.com/pricing
 //   - Anthropic: https://www.anthropic.com/pricing
 //   - DeepSeek: https://api-docs.deepseek.com/quick_start/pricing
+//   - 火山方舟（Ark）: https://docs.volcengine.com/docs/82379/1544106
+//   - MiniMax: https://platform.minimaxi.com/docs/guides/pricing-paygo
 //
 // The table is stored in an immutable value so concurrent reads are
 // safe; updates require a new CostTable (see SetCostTable).
@@ -49,6 +51,26 @@ var defaultCostTable = map[string]ModelCost{
 	// DeepSeek
 	"deepseek-chat":     {InputPer1K: 0.00014, OutputPer1K: 0.00028},
 	"deepseek-reasoner": {InputPer1K: 0.00055, OutputPer1K: 0.00219},
+	// 火山引擎 Ark（OpenAI 兼容，基址 https://ark.cn-beijing.volces.com/api/plan/v3）
+	//
+	// 键是小写连字符的 **Model Name**（AI_MODEL 实际传的值），展示名
+	// DeepSeek-V4.1-Flash 作为别名登记同一组单价 —— 键对不上会静默回落
+	// gpt-4o-mini，日闸直接少算近一半。
+	//
+	// 单价（元/百万 token，Ark 官方口径）：高峰 2 输入 / 8 输出，空闲为其
+	// 一半（1 / 4）。日闸宁可高估不可低估，按**高峰**价折算；汇率 7.1
+	// CNY/USD，向上取整到 6 位小数。
+	//   2 / 7.1 / 1000  = 0.00028169 → 0.000282
+	//   8 / 7.1 / 1000  = 0.00112676 → 0.001127
+	// 依据：https://docs.volcengine.com/docs/82379/1544106（2026-10-10 更新）
+	// 与 https://console.volcengine.com/ark/region:cn-beijing/model/detail?name=deepseek-v4-1-flash
+	// 高峰=北京时间工作日 9:00–12:00、14:00–18:00，其余为空闲。
+	"deepseek-v4.1-flash": {InputPer1K: 0.000282, OutputPer1K: 0.001127},
+	"DeepSeek-V4.1-Flash": {InputPer1K: 0.000282, OutputPer1K: 0.001127},
+	// MiniMax（**已非默认模型**，保留作历史对照）：MiniMax-M3 ≤512k 输入
+	// 永久五折，$0.30/百万输入、$1.20/百万输出。
+	// 依据：https://platform.minimaxi.com/docs/guides/pricing-paygo（2026-11-30 核对）
+	"MiniMax-M3": {InputPer1K: 0.0003, OutputPer1K: 0.0012},
 	// Qwen
 	"qwen-turbo": {InputPer1K: 0.0003, OutputPer1K: 0.0006},
 	"qwen-plus":  {InputPer1K: 0.0008, OutputPer1K: 0.002},
