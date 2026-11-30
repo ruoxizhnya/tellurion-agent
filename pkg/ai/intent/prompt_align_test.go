@@ -52,8 +52,10 @@ func TestLLMPrompt_BindsCustomToExpression(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, body, "signal_expr", "提示词必须给出承载表达式的字段")
-	assert.Contains(t, body, "MUST", "选 custom 时必须同时产出表达式，而不是「可选」")
-	assert.Contains(t, body, "custom", "custom 仍可被选中，但要看得到它的前提")
+	assert.Contains(t, body, "when you choose custom you MUST also return a non-empty signal_expr",
+		"选 custom 时必须同时产出表达式，而不是「可选」")
+	assert.Contains(t, body, "one of: momentum, mean_reversion, trend_following, breakout, multi_factor, value, quality, custom",
+		"custom 仍可被选中，但要看得到它的前提")
 }
 
 func TestLLMEnhance_CustomWithExpressionCarriesSignalExpr(t *testing.T) {

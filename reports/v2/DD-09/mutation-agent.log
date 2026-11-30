@@ -1,0 +1,187 @@
+# DD-09 / 意图契约与执行面一致性 · 破坏验证日志（tellurion-agent）
+
+- 日期：2026-12-01
+- 缺陷编号：`tellurion-docs:docs/design/v2-0-design-defect-register.md` DD-09（**未分配 E-ID**）
+- E-ID 说明：本缺陷只有 DD 编号，设计矩阵 §3 未登记对应 E-ID（`E-V02-1~3` 分属越权路径 / 控制面停机 / import 守卫，
+  与本条证明范围不同，按 DD-07「证明范围不外溢」不并入）。因此证据落在缺陷坐标目录 `reports/v2/DD-09/`，
+  未新造 `E-V02-4`（矩阵无此编号，先造再补行会让 E-ID 失去追溯性）。
+- 判据测试：
+  - ①`go test ./pkg/ai/intent -run 'TestValidateDescriptionEncoding|TestParseDetailed_Rejects' -v`
+  - ②`go test ./pkg/ai/yaml -run TestCheckExecutable -v`、`go test ./pkg/ai/pipeline -run TestExecute_Custom -v`
+  - ③`go test ./pkg/ai/intent -run 'TestLLMPrompt|TestLLMEnhance_' -v`
+- 落点：`pkg/ai/intent/encoding.go`（入口编码闸）、`pkg/ai/intent/parser.go`（闸接线 + 提示词 + `signal_expr` 合并）、
+  `pkg/ai/yaml/executable.go`（`CheckExecutable`）、`pkg/ai/yaml/resolve.go`（custom 兜底文案）、
+  `pkg/ai/pipeline/pipeline.go`（Stage 1 后前置判定 + `params.degraded.expression`）、
+  `cmd/ai/handlers_explore.go` / `cmd/ai/handlers_pipeline.go`（400）。
+
+## 1. 基线（未变异）
+
+```
+$ go build ./...                                              EXIT=0
+$ go vet ./...                                                EXIT=0
+$ go test ./... -count=1 -p 1                                 EXIT=0
+$ gofmt -l .                                                  空
+```
+
+文件 SHA256（基线，变异前后比对用）：
+
+```
+pkg/ai/intent/encoding.go  7E12F59F5CB7BAB58977EC7CB29E6D65D929751A43B48FA2062A0B978EB4379E
+pkg/ai/yaml/executable.go  0CA29665064860438C878A7F2101929217C5FAE37E0BDBE5A160329DF7B146DD
+pkg/ai/intent/parser.go    9F08DA321DDA43630E2C3F49E2BC3F25203EAA0B58C15D015253D49E3FD76073
+```
+
+## 2. 变异 1（①）：识别到 GBK 误解码后不再拒绝
+
+变异内容（`encoding.go`）：`ValidateDescriptionEncoding` 的 GBK 可逆检出分支改成静默放行
+
+```go
+// MUTATION（破坏验证）：识别到 GBK 误解码后不再拒绝，静默放行。
+return nil
+return encodingError("按 GBK 重新编码后再以 UTF-8 解码可还原出一段通顺中文，说明字节曾被按 GBK 解释")
+```
+
+### 2.1 改坏后
+
+```
+$ go test ./pkg/ai/intent -run "TestValidateDescriptionEncoding_RejectsGBKMisdecodedChinese|TestParseDetailed_RejectsMisdecodedDescription" -count=1
+--- FAIL: TestValidateDescriptionEncoding_RejectsGBKMisdecodedChinese
+    An error is expected but got nil.  Messages: GBK 误解码的产物必须被拒绝
+--- FAIL: TestParseDetailed_RejectsMisdecodedDescription
+    An error is expected but got nil.  Messages: 乱码必须在进入规则解析前被拒绝
+FAIL
+MUTANT_EXIT=1
+```
+
+结论：红在「乱码必须被拒绝」这条行为断言上，不是编译错或无关断言。
+
+### 2.2 逐字节还原后
+
+```
+$ (Get-FileHash pkg/ai/intent/encoding.go -Algorithm SHA256).Hash
+7E12F59F5CB7BAB58977EC7CB29E6D65D929751A43B48FA2062A0B978EB4379E   ← 与基线一致
+$ go test ./pkg/ai/intent -run "TestValidateDescriptionEncoding_RejectsGBKMisdecodedChinese|TestParseDetailed_RejectsMisdecodedDescription" -count=1
+ok  	tellurion-agent/pkg/ai/intent
+RESTORE_EXIT=0
+```
+
+## 3. 变异 2（②）：custom 无 expression 不再前置拒绝
+
+变异内容（`executable.go`）：`CheckExecutable` 的拒绝分支改成 `return nil`，让 custom 继续往下走
+
+```go
+// MUTATION（破坏验证）：不再拒绝，让 custom 无 expression 继续往下走。
+return nil
+```
+
+### 3.1 改坏后
+
+```
+$ go test ./pkg/ai/yaml -run "TestCheckExecutable_CustomWithoutExpressionIsRejected" -count=1
+--- FAIL: TestCheckExecutable_CustomWithoutExpressionIsRejected
+    An error is expected but got nil.
+FAIL
+MUTANT_YAML_EXIT=1
+
+$ go test ./pkg/ai/pipeline -run "TestExecute_CustomWithoutExpressionFailsBeforeYAML" -count=1
+--- FAIL: TestExecute_CustomWithoutExpressionFailsBeforeYAML
+    ... "FAILED at stage register: Strategy resolution failed: ... custom 需要 expression 段 ..."
+        does not contain "FAILED at stage generate"
+    Should be empty, but was strategy:\n  name: custom_strategy\n  type: custom ...
+FAIL
+```
+
+（注：第二条因 PowerShell 管道取 `$LASTEXITCODE` 记为 `-1`；go test 自身打印 `FAIL`，
+失败点是「判定落到了 register 阶段、YAML 已生成」，正是本条要守的「前置」语义。）
+
+结论：红在「判定必须早于生成 YAML / 回测」这条路径断言上，且失败日志正好复现了 DD-09
+原缺陷的形态（一路走到 Stage 3 才报策略不支持）。
+
+### 3.2 逐字节还原后
+
+```
+$ (Get-FileHash pkg/ai/yaml/executable.go -Algorithm SHA256).Hash
+0CA29665064860438C878A7F2101929217C5FAE37E0BDBE5A160329DF7B146DD   ← 与基线一致
+$ go test ./pkg/ai/yaml -run "TestCheckExecutable_CustomWithoutExpressionIsRejected" -count=1
+ok  	tellurion-agent/pkg/ai/yaml
+YAML_RESTORE_EXIT=0
+$ go test ./pkg/ai/pipeline -run "TestExecute_CustomWithoutExpressionFailsBeforeYAML" -count=1
+ok  	tellurion-agent/pkg/ai/pipeline
+PIPE_RESTORE_EXIT=0
+```
+
+## 4. 变异 3（③）：提示词与 `signal_expr` 合并分别退化
+
+### 4.1 M3a 提示词：`MUST` 改成 `may optionally`
+
+```
+$ go test ./pkg/ai/intent -run "TestLLMPrompt_BindsCustomToExpression" -count=1
+--- FAIL: TestLLMPrompt_BindsCustomToExpression
+    ... does not contain "when you choose custom you MUST also return a non-empty signal_expr"
+FAIL
+MUTANT_PROMPT_EXIT=1
+```
+
+> 这条变异最初**存活**（测试只断言 `MUST` / `custom` 两个词，而它们在同提示词的其它行里也出现）。
+> 按 DD-07 的口径，已将断言收紧到整句绑定规则，再跑同一变异才变红 —— 记录在此，避免把
+> 「原来的断言」当成有效守卫。
+
+### 4.2 M3b 合并：模型给的 `signal_expr` 不再交给执行面
+
+变异内容（`parser.go`）：`if baseIntent.StrategyType == StrategyTypeCustom {` → `if false {`
+
+```
+$ go test ./pkg/ai/intent -run "TestLLMEnhance_CustomWithExpressionCarriesSignalExpr" -count=1
+--- FAIL: TestLLMEnhance_CustomWithExpressionCarriesSignalExpr
+    Should be true  Messages: custom 带 expression 时必须把表达式交给执行面
+FAIL
+MUTANT_MERGE_EXIT=1
+```
+
+### 4.3 逐字节还原后
+
+```
+$ (Get-FileHash pkg/ai/intent/parser.go -Algorithm SHA256).Hash
+9F08DA321DDA43630E2C3F49E2BC3F25203EAA0B58C15D015253D49E3FD76073   ← 与基线一致（两次变异后均为同值）
+$ go test ./pkg/ai/intent -run "TestLLMPrompt_BindsCustomToExpression|TestLLMEnhance_CustomWithExpressionCarriesSignalExpr" -count=1
+ok  	tellurion-agent/pkg/ai/intent
+RESTORE_EXIT=0
+```
+
+## 5. 覆盖率实测
+
+```
+$ go test ./... -count=1 -p 1 -coverprofile=<profile>
+$ go tool cover -func=<profile>
+total: (statements) 65.6%        # 门：60%
+```
+
+改动新增/涉及函数（逐函数）：
+
+```
+pkg/ai/intent/encoding.go:39   ValidateDescriptionEncoding   93.3%
+pkg/ai/intent/encoding.go:66   encodingError                 100.0%
+pkg/ai/intent/encoding.go:71   isASCII                       100.0%
+pkg/ai/intent/encoding.go:82   looksLikeChineseText          100.0%
+pkg/ai/intent/encoding.go:98   isCJKPunctuation              100.0%
+pkg/ai/yaml/executable.go:25   CheckExecutable               90.0%
+pkg/ai/intent/parser.go:210    llmEnhance                    80.0%（新增分支：signal_expr 合并）
+```
+
+## 6. 判据覆盖面与残留（如实登记）
+
+- ① 编码闸判据：合法 UTF-8 + 无 U+FFFD + GBK 可编码 + 编码结果仍是合法 UTF-8 + 还原结果像中文（≥2 汉字）
+  ⇒ 拒绝；正常中文 / 英文 / 混排 / emoji（GBK 表外）/ 空串全部放行；GBK 原始字节与 U+FFFD 单独点名。
+- ① 残留风险：**极短输入**（约 3 个汉字）的 GBK 字节理论上可能恰好构成两段合法 UTF-8 汉字序列而被误判。
+  该路径按 fail-closed 取舍，错误文案明确要求「以 UTF-8 重发」，用户可立即自救；正常长度（≥4 字）命中概率可忽略。
+- ① 未覆盖：`/api/copilot/generate` 不经过意图解析，未接这道闸（其校验属另一条链路，本单不改）。
+- ② 异步路径语义：`POST /api/explore/runs` 立即返回 `run_id`，custom 判定发生在 pipeline Stage 1 之后
+  （此时已含 LLM 增强结果），因此该端点得到的是「首次尝试失败 + `params.degraded.expression=failed`」，
+  不是 HTTP 400；同步端点 `POST /api/pipeline/run` 才返回 400。这个差异是异步语义决定的，不是遗漏。
+- ② 不做「启动前预分类」的理由：规则预分类会抢先于 LLM 增强下结论，把模型本可正确归类的描述误杀；
+  前置判定的正确时点是「意图已定、YAML 未生成」。
+- ③ 选择「custom 必须带 expression」而不是「从提示词删掉 custom」：删掉 custom 会迫使模型把
+  「确实不属于既有类型」的描述硬归到某一类（假标签比失败更难查）；保留 custom 并在契约层绑定
+  `signal_expr`，则不可执行的 custom 一律由 ② 的前置闸显式拒绝，可执行的 custom 才放行。
+- ③ 模型现编表达式的风险：表达式只作为数据提交，语法 / 函数名由 core 的表达式引擎校验，失败是显式 400/错误，
+  不会在本仓执行；表达式类意图仍用确定性模板，不接受模型覆写（同一话术可复现）。
