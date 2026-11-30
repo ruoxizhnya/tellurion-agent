@@ -215,6 +215,7 @@ Description: "%s"
 Extract and return ONLY a JSON object with these fields:
 {
   "strategy_type": "one of: momentum, mean_reversion, trend_following, breakout, multi_factor, value, quality, custom",
+  "signal_expr": "when strategy_type is custom: REQUIRED, an executable signal expression (see rules); otherwise an empty string",
   "strategy_name": "snake_case strategy name",
   "description": "brief Chinese description",
   "indicators": ["list of technical indicators mentioned"],
@@ -236,6 +237,8 @@ Rules:
 - If a parameter is not mentioned, omit it or set to null
 - Use Chinese for description fields
 - strategy_name must be snake_case
+- custom is only for descriptions that fit none of the types above. The execution plane only runs expression strategies, so when you choose custom you MUST also return a non-empty signal_expr: an executable DSL expression using the built-in functions (ts_pct_change, ts_mean, ts_max, ts_std, cs_rank, neg, comparisons and arithmetic), e.g. "cs_rank(ts_pct_change(close, 20)) > 0.8". If the idea cannot be expressed that way, pick the closest type above instead.
+- signal_expr MUST be empty for non-custom types: typed strategies use a deterministic built-in expression, never a model-invented one
 - Return ONLY valid JSON, no markdown, no explanation`, description)
 
 	messages := []ai.ChatMessage{
@@ -253,6 +256,7 @@ Rules:
 
 	var llmResult struct {
 		StrategyType    string           `json:"strategy_type"`
+		SignalExpr      string           `json:"signal_expr"`
 		StrategyName    string           `json:"strategy_name"`
 		Description     string           `json:"description"`
 		Indicators      []string         `json:"indicators"`
@@ -287,6 +291,21 @@ Rules:
 	}
 	if len(llmResult.Parameters) > 0 {
 		baseIntent.Parameters = mergeParameters(baseIntent.Parameters, llmResult.Parameters)
+	}
+	// DD-09 ③：custom 与 expression 在契约层绑定。模型给 custom 就必须给出
+	// 表达式，否则不落任何东西 —— 由 yaml.CheckExecutable 在前置闸上显式拒绝，
+	// 绝不在这里替它编一个「看起来能跑」的默认值。
+	// 表达式类意图不接受模型现编的表达式：它们有确定性模板（ADR-023），
+	// 让模型覆写会让同一句话术得到不可复现的起点。
+	if baseIntent.StrategyType == StrategyTypeCustom {
+		if expr := strings.TrimSpace(llmResult.SignalExpr); expr != "" {
+			baseIntent.Parameters = mergeParameters(baseIntent.Parameters, []Parameter{{
+				Name:        "signal_expr",
+				Type:        "string",
+				Value:       expr,
+				Description: "模型为 custom 意图给出的执行表达式",
+			}})
+		}
 	}
 	if llmResult.RiskConstraints != nil {
 		baseIntent.RiskConstraints = llmResult.RiskConstraints
