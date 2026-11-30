@@ -375,7 +375,12 @@ func intentToExpressionConfig(i *intent.Intent) (ExpressionYAML, bool) {
 	if v, ok := toFloat64(params["min_strength"]); ok {
 		expr.Signal.MinStrength = v
 	}
-	if v, ok := toInt(params["lookback"]); ok {
+	// lookback 必须跟着表达式窗口走：core 对 strategy_params["lookback"] 的
+	// 声明下限是 1，缺省 0 会在 provenance 校验那一步 500。搜索控制器给的
+	// 参数名是 lookback_days（与意图参数同名），而表达式窗口也取它 ——
+	// 不在这里对齐，就会出现「表达式用 5 日窗口、lookback 传 0」的裂缝。
+	expr.Signal.Lookback = intentLookback(i, defaultLookback)
+	if v, ok := toInt(params["lookback"]); ok && v > 0 {
 		expr.Signal.Lookback = v
 	}
 	if v, ok := params["sizing_method"].(string); ok {
