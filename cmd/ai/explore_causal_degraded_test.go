@@ -138,12 +138,12 @@ func TestReviewBestCausally_NoCandidateStillPersists(t *testing.T) {
 	h.reviewBestCausally(context.Background(), &exploreRun{}, "run-1", "动量策略", out)
 
 	require.Nil(t, out.Best)
-	assert.Equal(t, aistore.DegradedSkipped, out.Tries[1].Result.Degraded["causal"].State,
-		"没有候选时观察页也要看到状态")
-	assert.Equal(t, aistore.DegradedSkipped, rec.patches[6]["causal"].State,
-		"状态要落在最后一次尝试那一行")
-	_, wroteFirst := rec.patches[5]
-	assert.False(t, wroteFirst, "只写一次，不重复污染更早的行")
+	for _, attempt := range out.Tries {
+		assert.Equal(t, aistore.DegradedSkipped, attempt.Result.Degraded["causal"].State,
+			"没有候选时每一行观察数据都要看到状态，不能有 null")
+	}
+	assert.Equal(t, aistore.DegradedSkipped, rec.patches[5]["causal"].State)
+	assert.Equal(t, aistore.DegradedSkipped, rec.patches[6]["causal"].State)
 }
 
 // 叙述者未配置 + 没有候选：走 disabled 分支，同样要落到库里的最后一行。

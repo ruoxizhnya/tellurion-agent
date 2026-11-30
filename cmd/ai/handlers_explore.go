@@ -513,16 +513,22 @@ func (h *ExploreHandler) reviewBestCausally(
 // 写库失败只记日志 —— 与裁决同一条取舍：评论丢了实验还在，为写评论把探索
 // 搞挂才不可接受。
 func (h *ExploreHandler) markCausal(run *exploreRun, out *loop.RunResult, step aistore.DegradedStep) {
-	target := causalTarget(out)
-	if target != nil && target.Result != nil {
-		run.mu.Lock()
-		if target.Result.Degraded == nil {
-			target.Result.Degraded = aistore.Degradation{}
-		}
-		target.Result.Degraded["causal"] = step
-		run.mu.Unlock()
+	targets := causalTargets(out)
+	if len(targets) == 0 {
+		return
 	}
-	if h.degradations == nil || target == nil || target.ExperimentID == 0 {
+	run.mu.Lock()
+	for _, t := range targets {
+		if t.Result == nil {
+			continue
+		}
+		if t.Result.Degraded == nil {
+			t.Result.Degraded = aistore.Degradation{}
+		}
+		t.Result.Degraded["causal"] = step
+	}
+	run.mu.Unlock()
+	if h.degradations == nil {
 		return
 	}
 	patch, err := json.Marshal(aistore.Degradation{"causal": step})
@@ -530,35 +536,39 @@ func (h *ExploreHandler) markCausal(run *exploreRun, out *loop.RunResult, step a
 		log.Printf("因果降级状态序列化失败，未写入实验日志: %v", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := h.degradations.MergeDegradation(ctx, target.ExperimentID, patch); err != nil {
-		log.Printf("因果降级状态未写入实验日志（exp %d）: %v", target.ExperimentID, err)
+	seen := make(map[int64]bool, len(targets))
+	for _, t := range targets {
+		if t.ExperimentID == 0 || seen[t.ExperimentID] {
+			continue
+		}
+		seen[t.ExperimentID] = true
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := h.degradations.MergeDegradation(ctx, t.ExperimentID, patch)
+		cancel()
+		if err != nil {
+			log.Printf("因果降级状态未写入实验日志（exp %d）: %v", t.ExperimentID, err)
+		}
 	}
 }
 
-// causalTarget 选因果状态的落点：优先本轮最优候选；没有最优候选时退回本轮
-// 最后一次**已落库**的尝试。
+// causalTargets 选因果状态的落点：有最优候选就只写它；没有候选（整轮尝试都
+// 失败）就写本轮**所有已落库的尝试**。
 //
-// 没有候选是常态（整轮尝试都失败），但「这一维做没做」仍必须留下状态 ——
-// 只在 Best 上写会让 params.degraded 里连键都不存在，读侧无法区分「没评估」
-// 与「评估了且没问题」，正是 v2 口径要消灭的留空。
-func causalTarget(out *loop.RunResult) *loop.Attempt {
+// 没有候选是常态，但「这一维做没做」仍必须留在每一行的 params.degraded 里 ——
+// 只写某一处会让读侧看到 null，无法区分「没评估」与「评估了且没问题」，
+// 正是 v2 口径要消灭的留空。
+func causalTargets(out *loop.RunResult) []*loop.Attempt {
 	if out == nil {
 		return nil
 	}
 	if out.Best != nil {
-		return out.Best
+		return []*loop.Attempt{out.Best}
 	}
-	for i := len(out.Tries) - 1; i >= 0; i-- {
-		if out.Tries[i].ExperimentID != 0 {
-			return &out.Tries[i]
-		}
+	targets := make([]*loop.Attempt, 0, len(out.Tries))
+	for i := range out.Tries {
+		targets = append(targets, &out.Tries[i])
 	}
-	if n := len(out.Tries); n > 0 {
-		return &out.Tries[n-1]
-	}
-	return nil
+	return targets
 }
 
 // Status 查一轮探索的实时进度（轮询端点）。
