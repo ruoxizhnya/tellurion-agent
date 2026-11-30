@@ -1,0 +1,101 @@
+# E-V02-1 / I-V02.P6 · 破坏验证日志（tellurion-agent）
+
+- 日期：2026-12-01
+- 判据测试：`go test ./pkg/ai/tools -run TestNoExecutablePayload -v`
+- 落点：`pkg/ai/tools/sideeffect.go`（载荷检测 + 结构化 `*PayloadViolation`）、`pkg/ai/tools/registry.go`（`Registry.Execute` 执行前拦断）、`pkg/ai/tools/errors.go`（`ErrExecutablePayload`）、`cmd/ai/handlers_tools.go`（400 `EXECUTABLE_PAYLOAD` + 命中字段）
+
+## 1. 基线（未变异）
+
+```
+$ go build ./...                                              EXIT=0
+$ go vet ./...                                                EXIT=0
+$ go test ./... -count=1 -p 1                                 EXIT=0
+$ go test ./pkg/ai/tools -run TestNoExecutablePayload -v       EXIT=0（14 个子用例全 PASS）
+$ gofmt -l .                                                  空
+```
+
+文件 SHA256（基线，变异前后比对用）：
+
+```
+pkg/ai/tools/registry.go   206DD67CEF54A75120AE7D6E2AF983457A99E78350BA346E8759BB1187D807CE
+pkg/ai/tools/sideeffect.go 14253A2A63E256B74456B327A276055FAFBE60DBB0FEE8854DFD280EF410F096
+```
+
+## 2. 变异点（1 条：把检测改成只记日志）
+
+变异内容：`Registry.Execute` 里不再用检测结果拦断，只「看一眼」就继续执行
+
+```go
+// MUTATION（破坏验证）：检测改成只记日志，执行照旧。
+_ = CheckToolPayload(name, args)
+return exec.Execute(ctx, args)
+```
+
+### 2.1 改坏后
+
+```
+$ go test ./pkg/ai/tools -run TestNoExecutablePayload -count=1
+MUTANT_EXIT=1
+
+            	expected: 0
+            	actual  : 1
+            	Messages: the Tool must NOT run: reporting an error after executing is not isolation
+（8 处同样的失败：每个载荷子用例的 fake 工具都被真的调用了 1 次）
+FAIL	tellurion-agent/pkg/ai/tools	0.062s
+```
+
+结论：改坏即红（EXIT=1），且红在**「命中即不落副作用」**这条断言上（fake 工具调用计数 0 ≠ 1），
+不是只红在错误类型断言上 —— 证明这条用例测的是执行路径，不是返回值。
+
+### 2.2 逐字节还原后
+
+```
+$ (Get-FileHash pkg/ai/tools/registry.go -Algorithm SHA256).Hash
+206DD67CEF54A75120AE7D6E2AF983457A99E78350BA346E8759BB1187D807CE   ← 与基线一致
+$ go test ./pkg/ai/tools -run TestNoExecutablePayload -count=1
+ok  	tellurion-agent/pkg/ai/tools	0.079s
+RESTORE_EXIT=0
+```
+
+结论：SHA256 前后一致，复绿 EXIT=0。
+
+## 3. 覆盖率实测
+
+```
+$ go test ./... -count=1 -p 1 -coverprofile=<profile>
+$ go tool cover -func=<profile> | tail -1
+total: (statements) 65.1%        # 门：60%（本机实测 65.6% − 5 点口径）
+pkg/ai/tools  93.8%              # 改动包
+cmd/ai        68.0%              # 含 handler 映射
+```
+
+新增代码行（`go tool cover -func` 逐函数，改动文件）：
+
+```
+pkg/ai/tools/sideeffect.go:198 (*PayloadViolation).Error      100.0%
+pkg/ai/tools/sideeffect.go:205 (*PayloadViolation).Unwrap     100.0%
+pkg/ai/tools/sideeffect.go:218 CheckToolPayload               100.0%
+pkg/ai/tools/sideeffect.go:227 scanPayload                    100.0%
+pkg/ai/tools/sideeffect.go:262 matchPayloadMarker             100.0%
+pkg/ai/tools/sideeffect.go:272 indexed                        100.0%
+pkg/ai/tools/sideeffect.go:276 joinField                      100.0%
+cmd/ai/handlers_tools.go:266   respondToolError               100.0%
+pkg/ai/tools/registry.go:114   Execute                        88.9%（未覆盖行是改动前就存在的
+                                                              “Tool 未实现 Executable” 防御分支）
+```
+
+新增/改动行覆盖 = 100%（目标 ≥ 90%）。
+
+## 4. 判据用例覆盖面
+
+无法执行 → 拒绝：SQL（含大小写变体）、shell、代码块、订单指令、`[]string` / `[]interface{}` /
+嵌套 map 内层字段（错误里带 `filters[1].where` 这类坐标）。
+合法放行 → 照常执行：纯标量参数、因子表达式、股票代码列表、nil / 非字符串值、空参数。
+不误判：参数**名**（`select_field` / `update_mode`）不参与扫描。
+
+## 5. 未覆盖的点
+
+- 检测是**特征串拒绝式**，不是完备的注入检测：把载荷编码进 base64、拆成多字段拼接、用近义词
+  都能绕过。本点要的是「明显的可执行通道一律不通」，不是完备性。
+- 直连 `Tool.Execute`（不经 `Registry`）的调用点不在闸门覆盖内：本仓工具执行的生产入口是
+  `Registry.Execute`（`cmd/ai/handlers_tools.go:181`）；新增调用点若绕开 Registry，需要评审拦住。

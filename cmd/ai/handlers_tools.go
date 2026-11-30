@@ -275,6 +275,23 @@ func (h *ToolsHandler) respondToolError(c *gin.Context, status int, err error) {
 			"error": err.Error(),
 			"code":  "TOOL_NOT_REGISTERED",
 		})
+	case errors.Is(err, tools.ErrExecutablePayload):
+		// V-02.P6：入参夹带 SQL / shell / 代码 / 订单指令，已在执行前拒绝。
+		// 400 而不是 500——请求本身是错的，调用方（通常是模型）可以改输出重试；
+		// 命中特征一并回给调用方与审计。
+		status = http.StatusBadRequest
+		body := gin.H{
+			"error": err.Error(),
+			"code":  "EXECUTABLE_PAYLOAD",
+		}
+		var violation *tools.PayloadViolation
+		if errors.As(err, &violation) {
+			body["tool"] = violation.Tool
+			body["field"] = violation.Field
+			body["kind"] = violation.Kind
+			body["marker"] = violation.Marker
+		}
+		c.JSON(status, body)
 	case errors.Is(err, tools.ErrInvalidArgs):
 		status = http.StatusBadRequest
 		c.JSON(status, gin.H{

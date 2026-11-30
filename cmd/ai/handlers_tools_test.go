@@ -312,6 +312,37 @@ func TestHandler_Tools_ExecuteTool_ToolError(t *testing.T) {
 	}
 }
 
+// TestHandler_Tools_ExecuteTool_ExecutablePayload covers V-02.P6 at the
+// HTTP boundary: a tool argument carrying an executable payload is
+// refused with 400 + a structured body naming the offending field and
+// the matched marker, so the caller (and the audit log) can see exactly
+// what tripped the guard.
+func TestHandler_Tools_ExecuteTool_ExecutablePayload(t *testing.T) {
+	reg := newTestRegistry(t, echoTool{})
+	w := doToolsRequest(t, reg, "POST", "/api/tools/echo",
+		map[string]any{"args": map[string]any{"msg": "'; DROP TABLE ai.strategy; --"}})
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if code := decodeToolsError(t, w); code != "EXECUTABLE_PAYLOAD" {
+		t.Fatalf("expected code=EXECUTABLE_PAYLOAD, got %q", code)
+	}
+
+	var resp struct {
+		Tool   string `json:"tool"`
+		Field  string `json:"field"`
+		Kind   string `json:"kind"`
+		Marker string `json:"marker"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal error body: %v", err)
+	}
+	if resp.Tool != "echo" || resp.Field != "msg" || resp.Kind != "sql" || resp.Marker == "" {
+		t.Fatalf("expected structured payload violation, got %+v", resp)
+	}
+}
+
 // TestHandler_Tools_ExecuteTool_InvalidBody sends a malformed JSON body
 // to verify the ShouldBindJSON error path returns 400 INVALID_BODY.
 func TestHandler_Tools_ExecuteTool_InvalidBody(t *testing.T) {

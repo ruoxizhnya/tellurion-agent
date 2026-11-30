@@ -106,6 +106,11 @@ func (r *Registry) List() []ToolInfo {
 // Returns ErrToolNotRegistered (wrapped) if name is unknown. Otherwise
 // the Tool's own error is returned verbatim — callers use errors.Is to
 // distinguish the two cases.
+//
+// V-02.P6（模型输出隔离）：调用 Tool **之前**先做一次入参载荷检测。命中
+// SQL / shell / 代码块 / 订单指令特征 ⇒ 返回 *PayloadViolation 并且**不执行**。
+// 这道闸放在 Registry（唯一的执行入口）而不是各 Tool 内部：加一个新 Tool
+// 不需要记得写检测，也无法「忘记」。
 func (r *Registry) Execute(ctx context.Context, name string, args map[string]interface{}) (interface{}, error) {
 	t, err := r.Get(name)
 	if err != nil {
@@ -118,6 +123,9 @@ func (r *Registry) Execute(ctx context.Context, name string, args map[string]int
 		// the composite Tool interface, but guard against it so we
 		// return a typed error rather than panicking on a nil call.
 		return nil, fmt.Errorf("tools: %q is not Executable", name)
+	}
+	if err := CheckToolPayload(name, args); err != nil {
+		return nil, err
 	}
 	return exec.Execute(ctx, args)
 }

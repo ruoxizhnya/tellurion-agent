@@ -44,4 +44,15 @@ var (
 	// from a downstream failure (nothing broke, there is simply no
 	// record). ToolsHandler maps it to HTTP 404.
 	ErrNotFound = errors.New("tools: not found")
+
+	// ErrExecutablePayload is returned by Registry.Execute when a tool
+	// argument carries an executable payload (SQL / shell / code /
+	// order directive) instead of a parameter value. V-02.P6 模型输出隔离：
+	// 控制面只能输出结构化参数，检出载荷就在**执行前**拒绝。
+	//
+	// The concrete error is a *PayloadViolation, which names the tool,
+	// the offending field, the marker kind and the matched marker —
+	// callers use errors.As to write that to the audit log, and
+	// errors.Is(err, ErrExecutablePayload) to classify it.
+	ErrExecutablePayload = errors.New("tools: executable payload in tool arguments")
 )

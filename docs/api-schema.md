@@ -250,12 +250,17 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 |---|---|---|
 | 400 | `INVALID_BODY` | 请求体不是合法 JSON / 缺 `args` 结构 |
 | 400 | `INVALID_ARGS` | 工具参数校验失败（`tools.ErrInvalidArgs`） |
+| 400 | `EXECUTABLE_PAYLOAD` | 入参携带可执行载荷（SQL / shell / 代码块 / 订单指令），**已在执行前拒绝**，工具未运行；另带 `tool` / `field` / `kind` / `marker`（V-02.P6） |
 | 401 | `UNAUTHENTICATED` | 鉴权开启但上下文无身份 |
 | 403 | `INSUFFICIENT_ROLE` | 角色不足（另带 `tool` / `effect` / `have` / `need`） |
 | 404 | `TOOL_NOT_REGISTERED` | 工具名未注册 |
 | 404 | `NOT_FOUND` | 请求合法但记录不存在（如 `research.profile` 无档案） |
 | 503 | `auth_unavailable` | 未配置鉴权（无 `JWT_SECRET` 且未显式声明放开，见 §1.0）；工具执行 fail-closed |
 | 500 | `TOOL_EXECUTION_FAILED` | 下游 / 执行错误 |
+
+> `EXECUTABLE_PAYLOAD` 判定发生在 `Registry.Execute` 里、调用 Tool **之前**（`tools.CheckToolPayload`）：
+> 命中即不执行，不是只记日志。判定只看**参数值**（字符串 / `[]string` / 嵌套 map 与数组），
+> 不看参数名（参数名由工具 schema 控制）。
 
 > 鉴权第 3 态（显式声明放开）不做 RBAC；第 2 态（`auth_unavailable`）不放行任何执行；
 > 第 1 态按上表 RBAC。任何形态都不允许「没装配鉴权 ⇒ 默认放行」。

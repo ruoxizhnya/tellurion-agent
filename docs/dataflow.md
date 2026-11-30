@@ -94,6 +94,7 @@ POST /api/copilot/generate
 | SSE 断线 | ui 看不到进度 | 只停推、不取消探索；客户端重连拿快照 |
 | 双写不一致 | 切读后数据缺 | 双写期已结束；停写前已做一次全量回填 + 行级对拍（0 差异），此后旧表零增长 |
 | 工具执行超时 | 卡住 pipeline | 每工具独立超时 + 归类为失败 |
+| **工具入参夹带可执行载荷**（SQL / shell / 代码块 / 订单指令） | `Registry.Execute` 在调用工具**之前**拒绝，工具不运行（V-02.P6） | **不执行、不降级成「先跑再说」**：返回 400 `EXECUTABLE_PAYLOAD` + `tool`/`field`/`kind`/`marker`，命中特征进审计 |
 | **AI 产物编译通过但没过 promote 闸门** | 链停在 `blocked_reason=promote_gate`，job 终态 `sandbox_rejected` | **不猜策略名、不本地兜底**：坐标由资产服务签发（QT-32-B）后仍不自动放行 —— promote 是人的闸门。资产服务那侧的 resolve/promote 才是判据来源 |
 | **资产服务不可达 / 登记被拒 / 编译作业 failed** | job 终态 `sandbox_rejected`；`build_state` 保留 `passed`（编译确实过了），`blocked_reason` 留空，`build_error` 点名「资产登记失败」+ 上游诊断 | **没有坐标就不算登记成功**：不静默降级成「先跑起来再说」，也不把登记失败伪造成闸门拦下 |
 | **留痕落点没装 / 写不进去** | job 终态 `sandbox_rejected`，错误点名 `chain sink not configured` 或 `ai.generation_chain` | LLM **一次都不调**：宁可这次不做，也不产出一份事后查不到的生成 |
