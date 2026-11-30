@@ -119,6 +119,46 @@ func TestReviewBestCausally_NoVerdictIsSkipped(t *testing.T) {
 	step := out.Best.Result.Degraded["causal"]
 	assert.Equal(t, aistore.DegradedSkipped, step.State)
 	assert.NotEmpty(t, step.Reason)
+	assert.Equal(t, aistore.DegradedSkipped, rec.patches[9]["causal"].State,
+		"没有可叙述的对象时库里也要有可判定状态")
+}
+
+// 整轮尝试都失败时 out.Best 为 nil —— 因果状态仍必须落库，落在最后一次
+// 已落库的尝试上，而不是让 params.degraded 里连 causal 键都不存在。
+func TestReviewBestCausally_NoCandidateStillPersists(t *testing.T) {
+	rec := &degradedRecorder{}
+	h := NewExploreHandler(nil, nil)
+	h.degradations = rec
+	h.narrator = okNarrator{}
+	out := &loop.RunResult{Tries: []loop.Attempt{
+		{Seq: 1, ExperimentID: 5, Result: &pipeline.Result{}},
+		{Seq: 2, ExperimentID: 6, Result: &pipeline.Result{}},
+	}}
+
+	h.reviewBestCausally(context.Background(), &exploreRun{}, "run-1", "动量策略", out)
+
+	require.Nil(t, out.Best)
+	assert.Equal(t, aistore.DegradedSkipped, out.Tries[1].Result.Degraded["causal"].State,
+		"没有候选时观察页也要看到状态")
+	assert.Equal(t, aistore.DegradedSkipped, rec.patches[6]["causal"].State,
+		"状态要落在最后一次尝试那一行")
+	_, wroteFirst := rec.patches[5]
+	assert.False(t, wroteFirst, "只写一次，不重复污染更早的行")
+}
+
+// 叙述者未配置 + 没有候选：走 disabled 分支，同样要落到库里的最后一行。
+func TestReviewBestCausally_NoCandidateAndNoNarratorIsDisabledOnLastAttempt(t *testing.T) {
+	rec := &degradedRecorder{}
+	h := NewExploreHandler(nil, nil)
+	h.degradations = rec
+	out := &loop.RunResult{Tries: []loop.Attempt{
+		{Seq: 3, ExperimentID: 12, Result: &pipeline.Result{}},
+	}}
+
+	h.reviewBestCausally(context.Background(), &exploreRun{}, "run-1", "动量策略", out)
+
+	assert.Equal(t, aistore.DegradedDisabled, out.Tries[0].Result.Degraded["causal"].State)
+	assert.Equal(t, aistore.DegradedDisabled, rec.patches[12]["causal"].State)
 }
 
 func TestReviewBestCausally_SuccessIsOK(t *testing.T) {

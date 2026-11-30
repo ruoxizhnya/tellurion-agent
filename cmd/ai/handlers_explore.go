@@ -513,15 +513,16 @@ func (h *ExploreHandler) reviewBestCausally(
 // 写库失败只记日志 —— 与裁决同一条取舍：评论丢了实验还在，为写评论把探索
 // 搞挂才不可接受。
 func (h *ExploreHandler) markCausal(run *exploreRun, out *loop.RunResult, step aistore.DegradedStep) {
-	if out != nil && out.Best != nil && out.Best.Result != nil {
+	target := causalTarget(out)
+	if target != nil && target.Result != nil {
 		run.mu.Lock()
-		if out.Best.Result.Degraded == nil {
-			out.Best.Result.Degraded = aistore.Degradation{}
+		if target.Result.Degraded == nil {
+			target.Result.Degraded = aistore.Degradation{}
 		}
-		out.Best.Result.Degraded["causal"] = step
+		target.Result.Degraded["causal"] = step
 		run.mu.Unlock()
 	}
-	if h.degradations == nil || out == nil || out.Best == nil || out.Best.ExperimentID == 0 {
+	if h.degradations == nil || target == nil || target.ExperimentID == 0 {
 		return
 	}
 	patch, err := json.Marshal(aistore.Degradation{"causal": step})
@@ -531,9 +532,33 @@ func (h *ExploreHandler) markCausal(run *exploreRun, out *loop.RunResult, step a
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := h.degradations.MergeDegradation(ctx, out.Best.ExperimentID, patch); err != nil {
-		log.Printf("因果降级状态未写入实验日志（exp %d）: %v", out.Best.ExperimentID, err)
+	if err := h.degradations.MergeDegradation(ctx, target.ExperimentID, patch); err != nil {
+		log.Printf("因果降级状态未写入实验日志（exp %d）: %v", target.ExperimentID, err)
 	}
+}
+
+// causalTarget 选因果状态的落点：优先本轮最优候选；没有最优候选时退回本轮
+// 最后一次**已落库**的尝试。
+//
+// 没有候选是常态（整轮尝试都失败），但「这一维做没做」仍必须留下状态 ——
+// 只在 Best 上写会让 params.degraded 里连键都不存在，读侧无法区分「没评估」
+// 与「评估了且没问题」，正是 v2 口径要消灭的留空。
+func causalTarget(out *loop.RunResult) *loop.Attempt {
+	if out == nil {
+		return nil
+	}
+	if out.Best != nil {
+		return out.Best
+	}
+	for i := len(out.Tries) - 1; i >= 0; i-- {
+		if out.Tries[i].ExperimentID != 0 {
+			return &out.Tries[i]
+		}
+	}
+	if n := len(out.Tries); n > 0 {
+		return &out.Tries[n-1]
+	}
+	return nil
 }
 
 // Status 查一轮探索的实时进度（轮询端点）。
