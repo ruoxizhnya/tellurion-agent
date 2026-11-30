@@ -42,6 +42,7 @@
 | AGENT-README-DEPENDENCY-WORDING | README 依赖口径澄清（无 Go 编译依赖 vs 运行期 HTTP 单向依赖） | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-README-DEPENDENCY-WORDING) |
 | AGENT-CI-GATES | CI 起 PG + gofmt 门 + 覆盖率门（库侧 21 条 SKIP→PASS；实测 65.6% → 门 60%） | 2026-11-13 | 见本条 | [原文与施工记录](#AGENT-CI-GATES) |
 | AGENT-V2-P1B-REDUNDANCY-EXISTING | 冗余维喂 `Existing` 输入，避免整维「未评估」 | 2026-11-30 | 见本条 | [原文与施工记录](#AGENT-V2-P1B-REDUNDANCY-EXISTING) |
+| AGENT-UNIVERSE-POOL-RESOLVE | universe 指数别名 → data 时点成分 → 显式 `stock_pool`（core index 展开退役后的替代面） | 2026-11-30 | `832448d`、`b6051e5` | [原文与施工记录](#AGENT-UNIVERSE-POOL-RESOLVE) |
 
 ---
 
@@ -1019,3 +1020,35 @@
 - **⑥ 破坏验证（真做真还原）**：**A. 移除 `Existing` 注入**（删 `loop.go` 的 `Existing: existing,` 一行）⇒ `pkg/ai/loop` 红（`前 3 次成功尝试应成为冗余维的已有输入，实际未评估：[bias redundancy causal]`）+ `cmd/ai` 接口用例红（`…实际未评估：[redundancy causal]`），`pkg/ai/validation` 两条仍绿（它们自己直接喂输入，与任务 ③ 描述的一致）；**B. 移除读数 note**（`redundancyChallenges` 首条换回 `[]Challenge{}`）⇒ `TestRedundancy_WithExistingInput` 红（`冗余维已评估却没有读数说明`）。两次均逐字节还原：`loop.go` SHA256 `85A04E15…B2286`、`redundancy.go` SHA256 `8FADBEC1…7D48C` 与改坏前一致，还原后复绿。
 - **⑦ 未覆盖（如实登记，不是通过）**：真栈端到端一轮（起 ai-service + core 回测、verdict 落 `ai.experiments` 行后回读）**未执行** —— 本机 Docker engine 未运行（`docker ps` → `open //./pipe/dockerDesktopLinuxEngine` 失败），core 回测服务未监听 8080/8081（只有本机 PG 5432 在听），起不了完整栈。替代证据是同一份 payload：落盘走 `cmd/ai` 的 `recordVerdict` = `json.Marshal(a.Verdict)`，与 ④ 中被断言的 JSON 是同一对象、同一序列化路径；接口支路已由 `TestExploreStatus_RedundancyAssessedWithPriorAttempts` 真跑 httptest 路由验证。严格栈级复跑待环境可用时补。
 - **⑧ 未改**：不改 ADR-041 语义（概率/阈值/blocking 判据）；不引入粗筛（ADR-042 触发条件仍未满足，见 TASKS.md「不立项」）；不改六维权重；UI 展示与 verdict 资产登记不在本仓。
+
+---
+
+## 2026-11-30 收口（core 数据面退役后的 universe 解析 · 真栈 e2e）
+
+<a id="AGENT-UNIVERSE-POOL-RESOLVE"></a>
+### AGENT-UNIVERSE-POOL-RESOLVE · universe 指数别名 → data 时点成分 → 显式 `stock_pool` [P1] ✅ 2026-11-30
+
+> 来源：主任裁决（2026-11-30）。路线 = **agent 侧显式 `stock_pool`**，不恢复 core 的 index 展开（那是随数据面退役的决策，不为调用方便推翻）；追加修正：`in_date` / `out_date` 必须用上，按回测区间取时点成分，**不能拿今天的 300 只当整段历史的票池**（生存偏差）。落点：别名解析在本仓，成分数据与时点覆盖归 data，core 同步写超时另立单归 core。
+
+- **① 目标**：core 只接受显式 `stock_pool` 之后，explore / pipeline / tools 里的人类写法（`csi300` 等）在出网前被解析成真实成分股，且解析失败必须响亮失败——不回落到 `index_code` 静默 400，也不伪造票池。
+- **② 上下文（实测）**：core 400 原文 `[INVALID_INPUT] index_code expansion is retired with the data plane; provide stock_pool explicitly (op=RunBacktest)`；data 读面 `GET /index/{code}/constituents` 存在且返回 300 条真实成分（字段 `symbol` / `in_date` / `out_date` / `weight`），但**只有 2026-10-30 一期快照**、无历史期；agent 原先在 `buildBacktestRequest` 把 `csi300` 塞进 `index_code`，于是每轮探索必 400（exp 18-21）。
+- **③ 要求**：① 解析落点收敛到唯一回测出网点；② 按回测区间用 `in_date`/`out_date` 筛时点成分；③ 解析不出来（`all` / 未知别名 / 空成分 / 区间无交集 / 读面报错 / 指数+个股混合）一律点名报错且**不发请求**；④ 结构上删除回落路径（`client.BacktestRequest.IndexCode` 字段移除）；⑤ 提供「请求/配置直给票池」的过渡通道（探索请求可选 `stock_pool`）与区间覆盖（`start_date`/`end_date`）。
+- **④ 约束与非目标**：不恢复 core 的 index 展开；不把 `all` 摊成「当前上市全表」冒充票池；不改 core；不改 ADR-041 的验证器语义（概率/阈值/blocking 判据不动）。
+- **⑤ 验收（可机械执行）**：① 单测覆盖别名展开、时点筛选、五类失败路径与「失败不出网」；② 真栈一轮 explore 的 verdict 落 `ai.experiments`，冗余维 `compared` 与真实历史成功尝试数一致；③ 负向：`universe=all` 的尝试以点名错误失败、core 零请求；④ `go build` / `go vet` / `gofmt` / `go test ./...` 全绿，改动文件覆盖不低于既有 floor（60%）。
+- **⑥ 边界**：别名表与解析在本仓；成分数据、时点覆盖与回溯历史归 `tellurion-data`；core 的 60s 同步写超时归 core（`CORE-BACKTEST-ASYNC-WRITETIMEOUT` 已立单）。
+
+**施工记录（2026-11-30）**：
+
+- **⓪ 提交**：`832448d`（别名→显式票池解析，含删除已失效的 `cmd/ai/builders_universe_test.go`）、`b6051e5`（`lookback_days` → `strategy_params["lookback"]` 的 bug 修复 + 3 条用例）。
+- **① 解析落点（唯一出网点）**：`cmd/ai/http_runner.go` 的 `run()` 在组装 `BacktestRequest` **之前**调 `StockPoolResolver.Resolve(ctx, universe, startDate, endDate)`，失败即返回、不发请求。解析器在 `cmd/ai/stock_pool.go`，读面客户端 `pkg/ai/tools/builtin/datafetch.go` 的 `FetchIndexConstituents`。别名表：`csi300/hs300/沪深300/000300.SH→000300.SH`、`csi500→000905.SH`、`csi800→000906.SH`、`csi1000→000852.SH`、`sse50→000016.SH`。
+- **② 时点筛选（修正主任追加要求）**：`constituentsWithin` 判据 = `in_date <= endDate` 且（`out_date` 为空或 `out_date >= startDate`），去重排序后提交；区间无交集时报错点名区间与 data 快照起点（2026-10-30），不静默缩表。实测 data 只有一期快照 ⇒ 早于快照的区间（如 YAML 默认 2020-2024）**如实失败**，这是正确行为而非缺陷。
+- **③ 过渡通道**：`StartExploreRequest` 新增可选 `stock_pool`（显式优先、绕过别名解析）与 `start_date`/`end_date`；经 `loop.Config` 注入 per-attempt ctx（`pipeline.WithStockPool` / `WithDateRange`），pipeline 的优先级 = ctx 显式票池 > YAML `data.universe` > 意图 universe。
+- **④ 报错矩阵（单测）**：`all`（无成分读面）、未知别名 `csi2000`、空票池、data 读面返回空、区间无交集（报错带快照起点）、读面传输错误（保留底层原因）、指数+个股混合列表 —— 七条全部点名报错；另有「显式个股列表原样透传且不查读面」与「解析失败时 core 收到 0 个请求」（httptest 计数）。
+- **⑤ 真栈 e2e（正向，走别名路径）**：隔离栈 `tellurion-next-*`（pg 15432 / data 8081 / analysis 8085）+ 宿主 ai-service 8086。run `da22e609-d024-48d3-b87e-544b96d56ae9`：请求**不带** `stock_pool`，`description=均值回归策略`（意图 universe=csi300），`lookback_min/max=2/3`，区间 `2026-11-09..2026-11-13`。结果 4/4 completed，`ai.experiments` id 34-37 全部落 verdict：`redundancy.compared = 1 / 2 / 3`（与真实历史成功尝试数逐一相等）、`max_abs_corr = 0.160 / 0.591 / 0.716`、首轮无历史 ⇒ 冗余维如实未评估。core 日志 `run_universe=300`，证明收到的是解析后的 300 只。
+- **⑥ 真栈 e2e（负向）**：run `b2bbd1da-3515-4b52-8571-57b006eef238`（`universe=all`）exp 22 `failed`，`error_message = 票池为空：universe=all（或未指定）没有对应的指数成分读面，请显式给 stock_pool，或改用 csi300/csi500/csi800/csi1000/sse50`；core 侧无任何请求。
+- **⑦ 活体集成测试**：`TestIndexUniverse_ResolvesToPITPoolAndBacktests`（`DATA_SERVICE_URL` + `ANALYSIS_URL`）真跑：csi300 → 300 只显式成分 → core `UniverseMaxSize=300`、69 trades、26s。
+- **⑧ 顺带修掉的真 bug（commit `b6051e5`）**：搜索参数 `lookback_days` 只改了表达式窗口、没写 `strategy_params["lookback"]`，core provenance 校验报 `strategy_params["lookback"] = 0 is below the declared minimum 1` ⇒ 修复前真栈 4/4 500（run `e1b4e6d0-…` exp 23-26）；`pkg/ai/yaml/generator.go` 以 `intentLookback(i, defaultLookback)` 兜底（显式 `lookback` 仍优先），补 3 条用例；修复后同一请求 4/4 completed（exp 34-37）。
+- **⑨ 镜像重建**：`docker compose -p tellurion-next -f docker-compose.yml -f deploy/compose/isolated-test.override.yml build analysis-service` → 重建 `tellurion-core:head` 并 recreate 容器；`/healthz` 200、`/health` 200 且带 `Deprecation: true`（旧镜像缺 `/healthz` 的 404 已消失）。
+- **⑩ 覆盖率与门禁**：`stock_pool.go` 91.7%（99/108 statements，`Resolve` 95.7%、`classifyUniverse`/`constituentsWithin` 等多数 100%）；`pkg/ai/yaml/generator.go` 89.4%（`intentToExpressionConfig` 86.1%）；改动所在包 `cmd/ai 66.9%` / `pipeline 78.5%` / `loop 97.9%` / `yaml 83.3%` / `builtin 88.3%`（floor 60% 未下降）。`gofmt -l ./cmd ./pkg` 无输出；`go build ./...` / `go vet ./...` / `go test ./...` 全绿。
+- **⑪ 未覆盖 / 边界（如实登记，不是通过）**：core 服务级 `WriteTimeout=60s`（`tellurion/pkg/bootstrap/server.go:219`）⇒ 300 只 × 11 个交易日 ≈ 66s 时客户端 `EOF`（run `18e12b2b-…` exp 27/28，core 日志 `status=200 latency=66.4s`），故 e2e 区间取 5 个交易日（26s）；已在 core 立单 `CORE-BACKTEST-ASYNC-WRITETIMEOUT`。`all` 无成分读面，按裁决明确报错而非摊成全表。
+- **⑫ 环境收尾**：宿主 ai-service 跑完 e2e 后已停（8086 关闭，全程只连隔离栈 15432）；exp 29 因中途 stop run 后杀进程遗留 `running`，下次 ai-service 启动由启动收尸标 `failed/orphan`；误用默认 compose 工程名留下的 `Created` 容器已删除。
