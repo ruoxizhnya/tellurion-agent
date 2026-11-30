@@ -66,6 +66,8 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 > `AGENT-V2-P1B-REDUNDANCY-EXISTING` 已 ✅（2026-11-30）——原文与施工记录在归档「2026-11-30 收口」节，索引见归档顶部检索表。
 >
 > 另：`AGENT-UNIVERSE-POOL-RESOLVE` 已 ✅（2026-11-30，core 数据面退役后的 universe 解析：别名 → data 时点成分 → 显式 `stock_pool`）——原文与施工记录在归档「2026-11-30 收口（core 数据面退役后的 universe 解析）」节。
+>
+> **跨仓依赖已解除（回指 core）**：`tellurion:CORE-BACKTEST-ASYNC-WRITETIMEOUT` ✅ 2026-11-30（core `cd02b6c`：长任务载体选异步，同步腿单请求写截止时间放宽到 10min 预算；真栈 300 只 × 20 日 200/144.7s）—— 本仓同步回测 300 只 × 11 日实测 66.4s 撞 core 服务级 `WriteTimeout=60s` 收到 `EOF`（run `18e12b2b-…` exp 27/28），该轮 e2e 区间因此收窄到 5 个交易日。依赖解除后本仓可恢复长区间用例，本仓不另立单。
 
 > **不立项**：① **可选 Python / 向量粗筛** —— `ADR-042` 已生效（2026-11-30 授权代裁），边界已定（只读、只有淘汰权、5% 对照组、淘汰率闸），但**启用触发条件未满足**：D11 要求「单轮候选数 × 单候选精验成本 > 预算 50% 且连续 3 轮」或「同一 `dataset_snapshot_hash` 被 ≥2 run / ≥2 研究任务引用」，今天两条都没有实测证据。满足任一条件时**另立单**（不得以"补充说明"挂在本节）。② **旁路 challenger（P2b）** —— 未触发（需 P2a 通过 + 动态选包 ADR Accepted）。
 
