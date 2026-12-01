@@ -19,7 +19,23 @@
 - **代价 / 后果**：
   - **只覆盖 HTTP(S)**：`NetworkTarget` 的协议字段就是 http/https，裸 TCP / UDP 不在模型内；工具若自建 `net.Dial` 需另立模型。
   - **一次运行期拒绝可能有两行审计**：闸门写一行 `denied`（保证「拒了必留痕」，即使工具把错误吞掉），`AuditGate.Call` 再记一行调用结果（错误传播出来时也是 `denied`）。两行语义不同（出网拒绝 vs 调用结果），不合并；统计「拒绝次数」时应按闸门行或按调用去重。
-  - **非 MCP 调用面留痕不完整（显式缺口）**：`ai.mcp_tool_calls.capability` 是必填的主体坐标，而 `POST /api/tools/:name` 这类调用没有 capability。此时拒绝仍然发生（fail-closed），但 `RecordNetworkDenial` 返回 `ErrMCPAuditUnavailable`，错误里明说「这次没记下来」——不写一行 `capability="unknown"` 的假证据。补齐需要调用面提供主体标识，或把表拆出「无主体」通道，另立单。
-  - **接线只到 data 三工具（显式缺口）**：`data.ohlcv / data.stocks / data.fundamentals` 的客户端已挂在闸门上；`pkg/ai/client` 系列（backtest / factor / strategy / expression / risk）各自 `new http.Client`，本轮未接线，它们今天属于「有声明接口、未接到闸门」。补齐要给这些 client 增加 transport 选项并在 builders 里分「工具用」与「流水线用」两个实例，另立单。
+  - **非 MCP 调用面主体**：已收口（见「补充裁决 1」）：`POST /api/tools/:name` 不再有无主体的执行路径。
+  - **工具侧 client 接线**：已收口（见「补充裁决 2」）：backtest / factor / expression / strategy / risk 与 data 三工具的工具侧实例全部挂闸门。
   - **只读 MCP Server 仍未在生产装配**：本 ADR 交付的是可装配、可判据的机制，不声称「生产已启用」。
-- **替代关系**：不替代本仓既有 ADR；不改 V-39 的 kit/core 腿——`AGENT-V2-W5-MCP-SANDBOX-NETWORK-DECLARATION`（`I-V39.P4` / `E-V39-3`）仍 ⏸，本条不声称 `E-V39-3` 通过。
+## 补充裁决（2026-12-01，收口两半）
+
+### 1. `POST /api/tools/:name` 的主体：补可靠身份，而不是关掉路由
+
+- **决策**：该入口不再存在「没有主体也执行工具」的路径。`enforced` 形态下主体取自鉴权中间件解析出的 JWT claims（`http-tools:user=<username>#<id>`，无用户名时退 `http-tools:role=<role>`）；`open` 形态下主体是 `http-tools:open`——它不是某个人，但它是**进程启动时显式声明的匿名开放态**，不来自任何请求头，调用方改不了，因此是可靠（不可伪造）的事实；`authModeUnavailable` 在 `authorizeTool` 就 503，到不了执行；万一仍取不到主体，handler 直接 503 `TOOL_CALLER_UNAVAILABLE` 并说明「no auditable caller identity」，**不执行**。
+- **为什么选「补身份」**：这条路由是 enforced 部署下合法的工具调用面（viewer/trader/admin 都能按副作用等级调用），关掉它等于用「功能消失」换「留痕完整」；而 open 形态本来就是本地/测试的显式声明，把它的主体记成 `open` 是诚实的——它说明这次调用没有具体的人，但说清了「是谁允许的」。
+- **为什么不选另两条**：**关掉路由**会让 enforced 下的合法调用一起消失，且现有 RBAC/前端契约要跟着改；**限制成内部路径**需要引入进程内调用凭证（新机制），比用已有 claims 更重，而且 open 形态下仍然回到「没有主体」的老问题。
+- **判据**：`TestToolCallerIdentity`（open / enforced 无 claims / enforced 有 claims 三态）、`TestToolCallerIdentity_NoIdentityRefused`（无身份 ⇒ 401，不执行）、`TestToolNetworkDenialIsAudited`（denied 行 `capability=http-tools:open`，工具零真实连接）。改坏即红：把无主体分支改成返回一个编造的主体（如 `http-tools:unknown`）、或 handler 不把主体绑进 ctx，前两组/审计断言立即失败。
+
+### 2. `pkg/ai/client` 系列：在范围内，接上去
+
+- **判定**：在范围内。这些 client 是工具真正取数/回测/校验的出口——`backtest.run`、`walk_forward_validate`、`factor.compute`、`validate_factor`、`strategy.list`、`get_market_regime` 都经它们发 HTTP。把它们排除在外，等于只护住了 data 旁路、没护住主路。
+- **做法**：6 个面向工具的 client 增加 `WithTransport(http.RoundTripper)` 构造选项（`BacktestClient / FactorClient / ExpressionClient / StrategyClient / RiskClient / ReferenceDataClient`）；`cmd/ai/builders.go` 用同一份闸门装配工具侧实例；`BacktestClient.CloneWithTransport` 把「工具用」与「流水线/explore 用」分成两个实例——同一个 core 端点，两种调用面，按实例而不是按调用点切换。`WithTransport(nil)` 保持标准库默认（审计面不可用时的降级，与「整套 MCP 审计关闭」同态）。
+- **范围边界（写清由谁管）**：本条只管**工具执行期间的出网**。不在范围内的：Copilot 资产登记（`asset_registrar.go` 的 `StrategyAssetClient`，非工具调用）、LLM 供应商调用、pipeline/explore 对 core 的调用——它们没有「哪个工具」这个坐标，归各自的 client 凭证与部署网络策略管；若要把「进程内所有出网」都声明化，需要另立模型（不属于 V-39）。
+- **判据**：`TestWithTransport_AllToolFacingClients`（六个 client 都接受注入、不注入保持默认）、`TestTransportGuardDeniesUndeclared`（无许可拒绝 + 留痕 + 零连接）、`TestCloneWithTransport`（副本挂闸门、原实例不受影响）。改坏即红：任一 client 构造器不应用 transport、或 `CloneWithTransport` 把闸门挂回原实例，对应用例失败。
+
+**替代关系**：不替代本仓既有 ADR；不改 V-39 的 kit/core 腿——`AGENT-V2-W5-MCP-SANDBOX-NETWORK-DECLARATION`（`I-V39.P4` / `E-V39-3`）仍 ⏸，本条不声称 `E-V39-3` 通过。

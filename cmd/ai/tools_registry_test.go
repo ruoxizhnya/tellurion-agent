@@ -57,7 +57,7 @@ func TestBuildToolsRegistry_RegistersAll21Tools(t *testing.T) {
 	factorPool := gene_pool.NewFactorPool(nil)
 	strategyPool := gene_pool.NewStrategyPool(nil)
 
-	reg := BuildToolsRegistry(v, "http://test-analysis:8085", &stubBacktestRunner{}, stubWFRunner{}, factorPool, strategyPool, stubResearchProfile{}, nil, zerolog.Nop())
+	reg := BuildToolsRegistry(v, "http://test-analysis:8085", &stubBacktestRunner{}, stubWFRunner{}, factorPool, strategyPool, stubResearchProfile{}, nil, nil, zerolog.Nop())
 	require.NotNil(t, reg)
 
 	tools := reg.List()
@@ -108,7 +108,7 @@ func TestBuildToolsRegistry_NoDuplicateNames(t *testing.T) {
 	factorPool := gene_pool.NewFactorPool(nil)
 	strategyPool := gene_pool.NewStrategyPool(nil)
 
-	reg := BuildToolsRegistry(v, "http://test-analysis:8085", &stubBacktestRunner{}, stubWFRunner{}, factorPool, strategyPool, stubResearchProfile{}, nil, zerolog.Nop())
+	reg := BuildToolsRegistry(v, "http://test-analysis:8085", &stubBacktestRunner{}, stubWFRunner{}, factorPool, strategyPool, stubResearchProfile{}, nil, nil, zerolog.Nop())
 	require.NotNil(t, reg)
 
 	tools := reg.List()

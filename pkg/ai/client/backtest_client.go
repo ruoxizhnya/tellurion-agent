@@ -28,6 +28,10 @@ type authSettings struct {
 	serviceToken          string
 	tokenFromContext      bool
 	allowInsecureLoopback bool
+	// transport 是装配方注入的 HTTP transport（出网闸门，见 ADR-0004）。
+	// nil = 用标准库默认 transport。它不是凭证，只是与凭证一样在构造期
+	// 固定、运行期不改。
+	transport http.RoundTripper
 }
 
 // authorize 给请求挂上凭证；无凭证且未显式允许 loopback 开发时**不发请求**。
@@ -149,7 +153,35 @@ func NewBacktestClient(baseURL string, opts ...Option) *BacktestClient {
 	for _, opt := range opts {
 		opt(&c.auth)
 	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
 	return c
+}
+
+// CloneWithTransport 返回一个共享凭证配置、但出站走给定 transport 的副本。
+//
+// 用途：同一个 core 端点会同时服务「工具调用」与「流水线/explore」。工具侧
+// 必须挂出网闸门（默认拒绝），流水线侧没有工具身份可言（挂上去会把整轮
+// 探索打哑），因此按**实例**分成两个 client，而不是按调用点临时切换。
+func (c *BacktestClient) CloneWithTransport(rt http.RoundTripper) *BacktestClient {
+	if c == nil || rt == nil {
+		return c
+	}
+	clone := *c
+	httpClone := *c.httpClient
+	httpClone.Transport = rt
+	clone.httpClient = &httpClone
+	return &clone
+}
+
+// WithTransport 让客户端的所有出站请求走给定 transport（生产为
+// tools.NetworkGuard：按工具声明放行、声明外拒绝并留痕）。
+//
+// nil 合法且等于「不注入」：装配方在审计面不可用时保持默认 transport，
+// 而不是注入一个永远拒绝的闸门把整条工具链打哑。
+func WithTransport(rt http.RoundTripper) Option {
+	return func(a *authSettings) { a.transport = rt }
 }
 
 // LockedParams 是 core 回测入口的**参数锁定块**（V-40.P2 / E-V40-1 的 wire 形状）。

@@ -25,19 +25,27 @@ var ErrReferenceDataNoCredentials = errors.New("reference-data request has no be
 type ReferenceDataClient struct {
 	baseURL    string
 	httpClient *http.Client
+	auth       authSettings
 }
 
 // NewReferenceDataClient creates a client for tellurion-data's read-only reference-data API.
 //
 // 10s 超时：这是探索启动前的一次小读，data 不可达时不该让偏差维把整轮
 // 探索拖住；超时/失败由调用方降级成最保守口径。
-func NewReferenceDataClient(baseURL string) *ReferenceDataClient {
-	return &ReferenceDataClient{
+func NewReferenceDataClient(baseURL string, opts ...Option) *ReferenceDataClient {
+	c := &ReferenceDataClient{
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
 	}
+	for _, opt := range opts {
+		opt(&c.auth)
+	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
+	return c
 }
 
 type tradingCalendarResponse struct {

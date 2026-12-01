@@ -14,6 +14,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -169,6 +170,18 @@ func (h *ToolsHandler) handleExecute(c *gin.Context) {
 		return
 	}
 
+	// ADR-0004：出网拒绝要留痕到能回答「谁」。工具执行因此必须带一个
+	// 可审计主体；说不清是谁就**不执行**，并说清为什么（不是静默放行）。
+	caller, ok := h.toolCaller(c)
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+			"error": "tool execution requires an auditable caller identity: " +
+				"no JWT claims on the request and auth mode is not open",
+			"code": "TOOL_CALLER_UNAVAILABLE",
+		})
+		return
+	}
+
 	var req executeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -178,7 +191,8 @@ func (h *ToolsHandler) handleExecute(c *gin.Context) {
 		return
 	}
 
-	result, err := h.registry.Execute(c.Request.Context(), name, req.Args)
+	result, err := h.registry.Execute(
+		tools.WithNetworkCaller(c.Request.Context(), caller), name, req.Args)
 	if err != nil {
 		h.respondToolError(c, http.StatusInternalServerError, err)
 		return
@@ -258,6 +272,34 @@ func (h *ToolsHandler) authorizeTool(c *gin.Context, name string) bool {
 		"need":   allowed,
 	})
 	return false
+}
+
+// toolCaller 给这次工具执行确定一个**可审计的调用主体**（ADR-0004：出网
+// 拒绝留痕要回答「谁」）。
+//
+// 身份来源只有两处，都不取自请求头里的自由字段：
+//   - enforced：鉴权中间件解析出的 JWT claims —— 有 user id/name 用 user，
+//     退而用 role；两者都没有就是「说不清是谁」；
+//   - open：进程启动时**显式声明**的匿名开放态（authModeOpen），主体记 open。
+//     它不是某个人，但它是这次部署的声明事实，且请求方改不了它——比编一个
+//     看起来像人的名字诚实。
+//
+// 返回 false 表示无法说明是谁：调用方必须拒绝执行并说明原因，不得把匿名
+// 请求塞给工具——那会留下「拒了但记不下主体」的路。
+func (h *ToolsHandler) toolCaller(c *gin.Context) (string, bool) {
+	if h.authMode == authModeOpen {
+		return "http-tools:open", true
+	}
+	if uid, name, ok := kitauth.UserFromContext(c); ok {
+		if name != "" {
+			return fmt.Sprintf("http-tools:user=%s#%d", name, uid), true
+		}
+		return fmt.Sprintf("http-tools:user#%d", uid), true
+	}
+	if role, ok := kitauth.RoleFromContext(c); ok && role != "" {
+		return "http-tools:role=" + role, true
+	}
+	return "", false
 }
 
 // respondToolError maps a tools error to an appropriate HTTP status

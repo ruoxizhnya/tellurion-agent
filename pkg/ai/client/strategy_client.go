@@ -23,19 +23,27 @@ import (
 type StrategyClient struct {
 	baseURL    string
 	httpClient *http.Client
+	auth       authSettings
 }
 
 // NewStrategyClient creates a client for core's strategy listing API.
 //
 // 30s 与其它 analysis-service 客户端同档：这是一次只读查询，超时即失败，
 // 不重试。
-func NewStrategyClient(baseURL string) *StrategyClient {
-	return &StrategyClient{
+func NewStrategyClient(baseURL string, opts ...Option) *StrategyClient {
+	c := &StrategyClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
 	}
+	for _, opt := range opts {
+		opt(&c.auth)
+	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
+	return c
 }
 
 // StrategyInfo mirrors the JSON emitted by core for a strategy catalog entry

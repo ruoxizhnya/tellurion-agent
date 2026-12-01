@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 
@@ -204,9 +205,18 @@ func BuildToolsRegistry(
 	strategyPool builtin.StrategyPoolClient,
 	researchProfile builtin.ResearchProfileClient,
 	aiStore *aistore.Store,
+	netGuard *tools.NetworkGuard,
 	logger zerolog.Logger,
 ) *tools.Registry {
 	reg := tools.NewRegistry()
+
+	// 工具侧出网一律挂闸门（ADR-0004）：工具自己声明能连哪里，声明外/未声明
+	// 在连接前拒。流水线/explore 用另外一套不带闸门的 client —— 那里没有
+	// 「哪个工具」可言，挂上去只会把整轮探索打哑。
+	var toolTransport http.RoundTripper
+	if netGuard != nil {
+		toolTransport = netGuard
+	}
 
 	// ── Group 1: Backtest (S7-P3-3) ──────────────────────────────────
 	// 回测也是一次实验：接上 store 后每次调用都落 ai.experiments 行，
@@ -220,7 +230,7 @@ func BuildToolsRegistry(
 	}
 
 	// ── Group 2: Factor — HTTP + expression-based (S7-P3-3 + Hermes 1.1/1.2) ─
-	factorClient := client.NewFactorClient(factorAPIURL)
+	factorClient := client.NewFactorClient(factorAPIURL, client.WithTransport(toolTransport))
 	if err := reg.Register(builtin.NewFactorComputeTool(factorClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register factor.compute tool")
 	}
@@ -231,7 +241,8 @@ func BuildToolsRegistry(
 	// gate to core's POST /api/expression/validate (QT-17 S3-c-4：本仓不再
 	// import tellurion/pkg/expression).
 	expressionClient := client.NewExpressionClient(factorAPIURL,
-		client.WithTokenFromContext(), client.WithInsecureLoopback())
+		client.WithTokenFromContext(), client.WithInsecureLoopback(),
+		client.WithTransport(toolTransport))
 	if err := reg.Register(builtin.NewValidateFactorTool(expressionClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register validate_factor tool")
 	}
@@ -250,13 +261,8 @@ func BuildToolsRegistry(
 	// main.go 的 dataClient（成分股别名、交易日历）不挂闸门：那两条不是工具
 	// 调用，没有「哪个工具」可言，闸门在那里没有判定依据。
 	dataHTTPClient := outboundHTTPClient
-	if aiStore != nil {
-		gate, gateErr := ai.NewAuditGate(aiStore, nil)
-		if gateErr != nil {
-			logger.Fatal().Err(gateErr).Msg("failed to build mcp audit gate for data tools")
-		}
-		dataHTTPClient = tools.NewNetworkGuard(outboundHTTPClient.Transport, gate).
-			HTTPClient(outboundHTTPClient.Timeout)
+	if netGuard != nil {
+		dataHTTPClient = netGuard.HTTPClient(outboundHTTPClient.Timeout)
 	}
 	dataClient := builtin.NewDataSourceClient(
 		dataServiceBaseURL(v), dataHTTPClient,
@@ -275,7 +281,7 @@ func BuildToolsRegistry(
 	// strategy.list / strategy.get 改走 core 的 `GET /api/strategies`
 	// （默认分支合并「注册表 ∪ DB 活跃项」），本仓不再读包级注册表、
 	// 不再 import tellurion/pkg/strategy。base URL 与因子工具同源。
-	strategyClient := client.NewStrategyClient(factorAPIURL)
+	strategyClient := client.NewStrategyClient(factorAPIURL, client.WithTransport(toolTransport))
 	if err := reg.Register(builtin.NewStrategyListTool(strategyClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register strategy.list tool")
 	}
@@ -322,7 +328,8 @@ func BuildToolsRegistry(
 	// （POST /api/risk/detect_regime 的 symbol + 日期区间形状），本仓不再
 	// 持有 risk.RiskManager、不再自己取 OHLCV 算指标。base URL 与因子工具
 	// 同源（analysis-service）。
-	if err := reg.Register(builtin.NewGetMarketRegimeTool(client.NewRiskClient(factorAPIURL))); err != nil {
+	if err := reg.Register(builtin.NewGetMarketRegimeTool(
+		client.NewRiskClient(factorAPIURL, client.WithTransport(toolTransport)))); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register get_market_regime tool")
 	}
 

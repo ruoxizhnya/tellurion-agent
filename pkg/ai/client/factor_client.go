@@ -28,16 +28,24 @@ var ErrFactorCapabilityUnavailable = errors.New(
 type FactorClient struct {
 	baseURL    string
 	httpClient *http.Client
+	auth       authSettings
 }
 
 // NewFactorClient creates a new factor client
-func NewFactorClient(baseURL string) *FactorClient {
-	return &FactorClient{
+func NewFactorClient(baseURL string, opts ...Option) *FactorClient {
+	c := &FactorClient{
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
 	}
+	for _, opt := range opts {
+		opt(&c.auth)
+	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
+	return c
 }
 
 // ComputeFactorRequest represents a factor computation request

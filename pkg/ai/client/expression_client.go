@@ -41,6 +41,9 @@ func NewExpressionClient(baseURL string, opts ...Option) *ExpressionClient {
 	for _, opt := range opts {
 		opt(&c.auth)
 	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
 	return c
 }
 

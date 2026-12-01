@@ -34,9 +34,11 @@ import (
 	kitlogging "github.com/ruoxizhnya/tellurion-kit/logging"
 	kitobservability "github.com/ruoxizhnya/tellurion-kit/observability"
 	"github.com/spf13/viper"
+	"tellurion-agent/pkg/ai"
 	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/gene_pool"
 	"tellurion-agent/pkg/ai/pipeline"
+	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/ai/tools/builtin"
 	"tellurion-agent/pkg/aistore"
 )
@@ -123,6 +125,25 @@ func main() {
 	poolResolver := NewStockPoolResolver(dataClient)
 	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver)
 	wfRunner := NewHTTPWalkForwardRunner(btClient)
+
+	// 工具出网闸门（ADR-0004）：工具侧 client 挂闸门（默认拒绝、声明外拒绝、
+	// 拒绝留痕），流水线/explore 继续用不带闸门的实例 —— 同一个 core 端点，
+	// 两种调用面，按**实例**分开而不是按调用点临时切换。
+	var netGuard *tools.NetworkGuard
+	if aiStore != nil {
+		gate, gateErr := ai.NewAuditGate(aiStore, nil)
+		if gateErr != nil {
+			logger.Fatal().Err(gateErr).Msg("failed to build mcp audit gate for tools")
+		}
+		netGuard = tools.NewNetworkGuard(outboundHTTPClient.Transport, gate)
+	}
+	toolBacktestRunner := backtestRunner
+	toolWfRunner := wfRunner
+	if netGuard != nil {
+		toolBtClient := btClient.CloneWithTransport(netGuard)
+		toolBacktestRunner = NewHTTPBacktestRunner(toolBtClient, poolResolver)
+		toolWfRunner = NewHTTPWalkForwardRunner(toolBtClient)
+	}
 	// explore 的 lookback 搜索上界要按窗口可用 bar 数派生（EXPLORE-LOOKBACK-BAR-BOUND）：
 	// bar 数取自 data 的交易日历，与成分股读取同一个 DataSourceClient（同一份凭证）。
 	windowBars := newCalendarWindowBars(dataClient)
@@ -139,12 +160,13 @@ func main() {
 	toolsRegistry := BuildToolsRegistry(
 		v,
 		analysisURL,
-		backtestRunner,
-		wfRunner,
+		toolBacktestRunner,
+		toolWfRunner,
 		factorPool,
 		strategyPool,
 		aiStore,
 		aiStore,
+		netGuard,
 		logger,
 	)
 

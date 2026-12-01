@@ -27,6 +27,7 @@ import (
 type RiskClient struct {
 	baseURL    string
 	httpClient *http.Client
+	auth       authSettings
 }
 
 // NewRiskClient creates a client for core's risk API.
@@ -34,13 +35,20 @@ type RiskClient struct {
 // 30s 与 core 该端点的服务端预算一致（`cmd/analysis/handlers_risk.go` 的
 // `context.WithTimeout(c.Request.Context(), 30*time.Second)`）：取数 + 判定是
 // 一次纯计算，超时就是失败，不重试（重试只会把超时叠成更长的超时）。
-func NewRiskClient(baseURL string) *RiskClient {
-	return &RiskClient{
+func NewRiskClient(baseURL string, opts ...Option) *RiskClient {
+	c := &RiskClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
 	}
+	for _, opt := range opts {
+		opt(&c.auth)
+	}
+	if c.auth.transport != nil {
+		c.httpClient.Transport = c.auth.transport
+	}
+	return c
 }
 
 // detectRegimeCoarseRequest 是 `POST /api/risk/detect_regime` 的粗粒度请求体。
