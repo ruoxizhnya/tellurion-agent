@@ -29,6 +29,7 @@ period: 2026-12
 | contracts `v0.17.0` 三态迁移 | 窗口 `int→*int`、`Sentiment`/`MaxDrawdownDate` 转指针，nil 不折成 0 | 2026-12-01 | 见提交 | [mutation.log](../../reports/v2/v017-contracts-migration.log) |
 | `V-41` 记忆持久化腿 | `ai.experience` + `ai.experience_decisions`；重启后过期/矛盾/归因仍成立 | 2026-12-01 | 见提交 | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
 | `V-41` 委员会生产接线 | 委员会按本轮真实产物开会；`Admission` 三态；未装配即报错 | 2026-12-01 | 见提交 | [E-V41-2](../../reports/v2/E-V41-2/mutation.log) |
+| `V-29 · I-V29.P3/P6`（E-V29-2 agent 腿） | 面向使用者的错误统一「owner / 点名 / 修法」，笼统文案构造期即拒 | 2026-12-01 | 见提交 | [E-V29-2](../../reports/v2/E-V29-2/mutation.log) |
 
 ---
 
@@ -53,6 +54,26 @@ period: 2026-12
   - `pkg/ai/loop/loop.go`：`NewController` 默认装配 `debate.Committee{}`、`WithCommittee` 可换/清空；`Run` 先查装配，跑完循环后开会并写 `Admission`；0 次尝试（开跑前被叫停）记 `not_convened` 而不是通过。
   - `cmd/ai/handlers_explore.go`：默认装配委员会、未装配 `Start` 503、状态响应带 `admission`、被拒时跳过因果叙述。
   - `docs/db-schema.md` §4：补记上一单两个判断（`createIndexRE` 放宽 `USING <method>` 的边界；`entry_ids TEXT[] + GIN` 不建子表的理由与代价）。
+
+### V-29 错误三要素 agent 腿（`I-V29.P3/P6`）✅ 2026-12-01
+
+> 档 3（实现）· 来源：设计 `v2-0-implementation-design.md` §V-29 与 §3 `E-V29-2` · 依赖：无（本轮只改错误出口）
+
+- **① 目标**：agent 侧所有面向使用者的错误出口（意图解析、工具入参、技能声明、回测拒绝、委员会拒绝）统一答出三件事：① 谁的问题（用户输入 / 策略定义 / 平台配置 / 上游服务）② 具体缺什么或错在哪（点名字段或文件）③ 怎么修（下一步动作）。笼统的「参数错误」「执行失败」不算合格。
+- **② 上下文**：改造前这些出口各写各的：工具入参的 `SchemaViolation` 文案不错但归属不明；`SkillSpec.Validate` 是一串 `fmt.Errorf("%w：…")`；回测拒绝把 core 的 code 原样带出却不区分责任方（`params_unlocked` 与 `locked_params_drift` 都被读成「参数错误」）；委员会拒绝是一句自由文本；意图解析还有英文 `description cannot be empty`。自由文本没法被断言，也没法被机器区分「参数错误」与「locked_params 里的 commission_rate 声明值被部署配置改掉」。
+- **③ 要求**：① 三要素是结构而不是「写长一点的中文」——新增 `pkg/ai/diag.Error`，字段不导出，唯一构造入口 `New`/`WithCause` 在构造期拒绝缺要素与笼统文案；② `Validate(err)` 作为判据，裸 `fmt.Errorf` 与直接透传的上游错误同样不合格；③ 既有 `errors.Is` 分类哨兵全部保留（`Unwrap` 链上三要素与哨兵并存）；④ 破坏验证：把某一处改回「参数错误」必须红。
+- **④ 约束与非目标**：不改 contracts；不新增门禁；`cmd/ai` 的 handler 级字符串错误（`direction is required` 等）不在本轮（改它要连带改 `httpserver` 响应形状）；不把「错误文案更友好」当成验收——验收只看结构断言与破坏验证。
+- **⑤ 验收**：`go test ./pkg/... -run TestErrorOwnership -v` 五个出口各一条（全部走生产入口真跑：`intent.Parser.Parse` / `tools.ValidateArgs` / `SkillSpec.Validate` / `client.RunBacktest` 真 HTTP 400 / `loop.Controller.Run` 真委员会拒绝），每条断言 `diag.Validate(err)==nil` 且 owner 指向正确责任方；`pkg/ai/diag/diag_internal_test.go` 钉「三要素缺任一并笼统文案 ⇒ `Validate` 必拒」；全量 `go test ./... -count=1` 退出 0；两条破坏验证（M1 工具入参 problem 改回「参数错误」；M2 回测拒绝 problem 改回「参数错误」）在临时副本先红、逐字节还原复绿，见 `reports/v2/E-V29-2/mutation.log`。
+- **⑥ 边界**：设计 §3 的 `E-V29-2` 行落点在 core `pkg/strategy`（`TestFailFast`/`TestReadableError` 仍未建），本条只交付 agent 侧腿，**该编号整体不声称通过**；`owner` 只有四类，新增类别须先改 `diag` 与判据；笼统判定是**整句精确匹配**而非包含匹配，合格文案里出现「失败」不会被误伤。
+
+- **施工记录（2026-12-01）**：
+  - `pkg/ai/diag/diag.go`（新）：`Owner` 四类 + `Error`（字段不导出）+ `New`/`WithCause`（构造期校验）+ `Validate(err)` + `vagueTexts`。
+  - `pkg/ai/tools/schema.go`：`SchemaViolation` 改为 `diagnose()` 生成三要素；「工具声明的类型本包不认识」owner 改判平台配置（让调用方改入参永远改不好）。
+  - `pkg/ai/intent/{parser,encoding}.go`：空描述 / 乱码 / `validate()` 内部不变量全部三要素化，编码错误保留 `ErrDescriptionEncoding` 哨兵。
+  - `pkg/ai/skill/{spec,host}.go`：`SkillSpec.Validate` 十处声明期拒绝、`LockedParamError`、产物 schema 校验、`enforceToolLock`（未注册 ⇒ 平台配置；缺锁 ⇒ 策略定义）全部三要素化，哨兵不变。
+  - `pkg/ai/client/backtest_rejected.go`：三个锁定码按责任方分开（`params_unlocked`/`drift` ⇒ 平台配置、`locked_params_invalid` ⇒ 策略定义）、5xx ⇒ 上游服务、其余 4xx ⇒ 用户输入；`Unwrap` 同时带三要素与分类哨兵。
+  - `pkg/ai/loop/{gate,committee}.go`：`GateRejection`（策略定义 + 逐条理由 + 补证路径）、`CommitteeNotWiredError`（平台配置 + 装配动作）三要素化。
+  - `docs/TASKS.md` frontmatter 与本文档索引/归档同步。
 
 ### V-41 记忆持久化腿（`I-V41.P4/P5`）✅ 2026-12-01
 

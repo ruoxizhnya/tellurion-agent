@@ -1,0 +1,37 @@
+# E-V29-2 · 错误点名 owner 与修法 · 破坏验证
+
+判据：`go test ./pkg/... -run TestErrorOwnership -v`（用例在 `pkg/ai/diag/ownership_test.go`：
+五个出口各一条，全部用**生产入口**真跑；`pkg/ai/diag/diag_internal_test.go` 另钉「三要素缺一 /
+笼统文案 ⇒ Validate 必拒」，否则「五条都过」可能只是验证器不挑）。
+
+以下破坏在 `%TEMP%\tellurion-agent-mut-ev292` 的临时副本里做（robocopy `/MIR` 排除 `.git`），
+工作区未被改写；每条都是「先红 → 逐字节还原 → 复绿」。
+
+### [E-V29-2 · M1] 工具入参出口的 problem 改回「参数错误」
+
+- 文件：`pkg/ai/tools/schema.go`
+- 改动：`case violationMissing` 分支的 `fmt.Sprintf("缺少必填字段（期望类型 %s）", v.Expected)` →
+  `"\u53c2\u6570\u9519\u8bef"`（Go 转义即「参数错误」），remedy 保持原样（只破坏「问题」一要素）。
+- 破坏后：`go test ./pkg/ai/diag -run TestErrorOwnership -count=1` EXIT=1；
+  FAIL 行：`--- FAIL: TestErrorOwnership/工具入参：缺必填字段点名并给补法 (0.00s)`；
+  `panic: diag: 构造了不合格的使用者错误（problem 必须点明具体缺什么或错在哪，实际 "参数错误"）`。
+- 还原：SHA256 `68D9D8D39E228733723FF1DE06320304E4277C2F36CA61D4880C3A24903C4311`（改动前）
+  == `68D9D8D39E228733723FF1DE06320304E4277C2F36CA61D4880C3A24903C4311`（还原后），逐字节一致；
+  破坏期间为 `17CAC97FBE11C4C6AB6928C725478AC12B0F22B4F84FD32F7F6B94229F6069DC`。
+- 还原后：同用例 EXIT=0（PASS）。
+
+### [E-V29-2 · M2] 回测拒绝出口的 problem 改回「参数错误」
+
+- 文件：`pkg/ai/client/backtest_rejected.go`
+- 改动：`LockCodeLockedParamsDrift` 分支的 `"core 以 400 locked_params_drift 拒绝："+e.Message` →
+  `"\u53c2\u6570\u9519\u8bef"`（丢掉 core 点名的键与实际值，只留一句笼统话），remedy 保持原样。
+- 破坏后：`go test ./pkg/ai/diag -run TestErrorOwnership -count=1` EXIT=1；
+  FAIL 行：`--- FAIL: TestErrorOwnership/回测拒绝：drift_是平台配置问题且不可重试 (0.00s)`；
+  `panic: diag: 构造了不合格的使用者错误（problem 必须点明具体缺什么或错在哪，实际 "参数错误"）`。
+- 还原：SHA256 `0B2A4261FD2AF185E7BB8783985A87E8B616D58D25E80D2D0D2392E8A982ACDE`（改动前）
+  == `0B2A4261FD2AF185E7BB8783985A87E8B616D58D25E80D2D0D2392E8A982ACDE`（还原后），逐字节一致；
+  破坏期间为 `3B387867691278623CD07C3E2941ACE01784625D8A0A864C5F69FD99D80ED687`。
+- 还原后：同用例 EXIT=0（PASS）。
+
+> 两条破坏都停在**构造期**（`diag.New` 拒绝笼统文案并 panic），所以红的形式是 FAIL + panic，
+> 而不是断言里的字段缺失 —— 这正是设计意图：笼统错误在能被发出去之前就构造不出来。
