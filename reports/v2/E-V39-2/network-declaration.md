@@ -22,6 +22,7 @@
 ```
 go test ./pkg/ai/tools -run TestNetwork -count=1
 go test ./pkg/ai/mcp -run TestNetworkDeclaration -count=1
+go test ./pkg/ai/tools/builtin -run 'TestDataToolsNetworkDeclaration|TestDataSourceClientUnparseableBaseURLDeclaresNothing' -v
 go test ./pkg/ai/... ./cmd/ai/... -count=1
 go test ./... -count=1
 ```
@@ -52,3 +53,4 @@ go test ./... -count=1
 2. **非 MCP 调用面留痕不完整**：`POST /api/tools/:name` 没有 capability，运行期拒绝仍发生（fail-closed），但 `RecordNetworkDenial` 返回 `ErrMCPAuditUnavailable`（错误里明说没记下来），**不写 `capability="unknown"` 的假证据**。补齐需要调用面主体标识，或给表加「无主体」通道。
 3. **只覆盖 HTTP(S)**：裸 TCP/UDP 不在 `NetworkTarget` 模型内。
 4. **只读 MCP Server 仍未在生产装配**（现状），本条交付机制与判据，不声称生产已启用。
+5. **装配侧条件**：`cmd/ai/builders.go` 只在 audit store 非 nil 时给 data 工具挂闸门；store 为 nil 属于「整套 MCP 审计关闭」的降级装配（`NewAuditGate` 也构造不出来），此时不单独声称出网受限。
