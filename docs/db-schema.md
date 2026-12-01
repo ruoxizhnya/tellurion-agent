@@ -33,6 +33,7 @@ verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience
 | `ai.experience` | **经验记忆（V-41 P4 持久化腿）** | **V-41 P4/P5 新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一条经验记忆；列：`claim_key`（「这条记忆在讲哪件事」的对齐键，矛盾检出靠它）/ `regime`（空 = 未分状态）/ `outcome`（`success｜failure`，DDL CHECK 闭合）/ `explanation`（说清为什么）/ `prov_source`·`prov_ref_id`（provenance：**说不清来源的不入库**）/ `prov_run_id`·`prov_at`·`prov_note` / `recorded_at` / `valid_until`（NULL = 不过期；**过期不删**，召回时进 `Expired` 且不参与矛盾判定）。索引 `(claim_key, recorded_at DESC)` 与 `(regime, recorded_at DESC)`。唯一写入口 `pkg/aistore.ExperienceStore.Put`；准入、ID 派生与矛盾检出**复用** `pkg/ai/memory` 的 `ValidateEntry`/`EntryID`/`DetectConflicts`，持久化实现不另写一套规则 |
 | `ai.experience_decisions` | **决策 → 记忆引用归因账本** | **V-41 P5 新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一个决策坐标（`run_id#seq`），回答「哪条记忆影响了哪个决策」；列：`decision_id`（主键，**归属不可改写**：同一 ID 换一组引用即判冲突）/ `run_id`·`seq` / `summary`（当时的理由摘要）/ `entry_ids`（`TEXT[]`，必须指向已存在的经验行，写面同事务校验）/ `created_at`。索引 `(run_id, seq)` 与 `GIN(entry_ids)`（反向查「这条记忆影响了哪些决策」；为什么用 `TEXT[]` 而不建子表、代价是什么，见 §4.2）。唯一写入口 `pkg/aistore.ExperienceStore.RecordDecision` |
 | `ai.skill_runs` | **技能调用审计流水** | **V-40.P6（E-V40-4）新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一次技能调用尝试，**成败都记**（`outcome` 词表 `ok｜error｜rejected｜spec_invalid｜output_invalid`，DDL CHECK 闭合；`rejected` 含「覆盖锁定参数」与「调用不合契约」）；列：`skill_name` / `skill_version` / `run_id` / `fingerprint`（版本指纹 = skill/版本/工具/模型/参数摘要）/ `inputs_digest`·`output_digest`（SHA-256，**不落原文**；无产物则空）/ `tool`（技能**绑定**的执行体，被拒绝时也记，不是成功调用流水）/ `data_version`（空 = 未登记）/ `model_version` / `error_text` / `duration_ms` / `started_at`；索引 `(skill_name, started_at)` 与 `(run_id)`。唯一写入口 `pkg/aistore.RecordSkillRun`，闸门在 `pkg/ai/skill.Host`（每次调用都留证，审计写不进去则本次结果不算交付）。摘要列用 `VARCHAR(64)` 而非 `CHAR(64)`：`CHAR` 会把空串补成 64 个空格，读面看到的就是「有摘要但没有内容」的假证据 |
+| `ai.lock_bindings` | **跨进程锁绑定台账（V-40 候选 A 持久化腿）** | **2026-12-01 新增，本仓自持、core 无对应表**。一行 = 一个策略版本**唯一**的锁定口径；主键 `strategy_version`（同版本不能有第二行）；列：`fingerprint`（= H(策略版本 ⊕ 三值)）/ `fill_timing` / `slippage_rate` / `commission_rate` / `run_id`（只溯源，不参与唯一性）/ `created_at`。**只增不改**：写面是 `INSERT … ON CONFLICT DO NOTHING` 后回读比对（`pkg/aistore.BindLock`），全仓没有 UPDATE / DELETE 该表的路径；冲突返回 `ErrLockBindingConflict`，调用方在**出网前**拒跑。为什么落本仓而不是 core、为什么读不到就拒，见 §4.3 |
 
 > **`ai.generation_chain` 的三条边界**（决策全文见 [`docs/adr/0002`](adr/0002-AI-生成链留痕归本仓-闸门结论不归本仓.md)）：
 > 1. `source_sha256` **不是** `version_hash` 也不是 `artifact_hash`。前者按 `tellurion-contracts:engine/provenance.go:65` 需要资产服务签发的 `strategy_id`，后者按 `:39` 只覆盖编译产物字节。**QT-32-B 起坐标列存的是资产服务返回的原值**（`pkg/ai/client` 取回、本仓不计算），但 `source_sha256` 仍只是同字节的指纹，别拿它当执行真相。
@@ -99,6 +100,28 @@ verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience
   免得被当成疏漏。
 - 过期条目**不删行**（召回时进 `Expired`），所以引用它的决策不会因为过期而失去
   可解释性 —— 「当时为什么这么判」的证据必须留着。
+
+### 4.3 `ai.lock_bindings` 落本仓、只增不改、读不到就拒
+
+**为什么落本仓**：锁的身份是**策略产物的身份**（`strategy_version` = H(strategy +
+strategy_params)，指纹 = H(版本 ⊕ 三值)），产物由本仓生成与声明；core 的锁闸门只
+校验「这一次请求的声明值是否等于引擎实际值」，它没有、也不该有「这个策略版本历史
+上声明过哪份锁」的知识。放进 core 等于让 core 保存别人的产物身份，而且写面会跨仓
+（本仓每次跑探索都要写 core 的表）。放在 `aistore` 则与本仓已有的实验日志、
+技能审计同一归属、同一连接池、同一迁移机制（§5）。
+
+**为什么只增不改**：覆盖写会把「同版本第二份锁」这个事实直接抹掉 —— 那正是这张
+表唯一要保留的东西。所以写面固定为 `INSERT … ON CONFLICT (strategy_version) DO
+NOTHING` 后**回读比对**：并发/重试下先到者胜出，后到者读到别人的指纹并按冲突拒绝。
+没有任何 UPDATE / DELETE 路径；要换口径，只能让产物变成新的策略版本（新的
+`strategy_version` 行）。
+
+**为什么读不到就拒**：读不到台账（连不上、表缺、权限）时，我们**无法确认**这个
+策略版本是否已有别的锁。此时放行等于「台账在故障时静默失效」，而那恰好是它要防
+的事故面；所以 `pipeline.persistLock` 对存储层错误与冲突错误一视同仁地拒跑，且拒绝
+发生在**出网之前**（`runBacktest` 之前），代价是一轮探索失败而不是一轮结果不可比。
+台账未装配（`lockStore == nil`）不由运行期兜底：`cmd/ai` 注册探索路由时强制断言
+落点实现了 `pipeline.LockBindingStore`，漏接在启动期就暴露。
 
 ## 5. 建表与迁移
 

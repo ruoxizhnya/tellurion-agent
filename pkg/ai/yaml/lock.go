@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
+	yamlv3 "gopkg.in/yaml.v3"
 
 	"tellurion-agent/pkg/ai/diag"
 )
@@ -167,6 +168,55 @@ func DeriveLock(resolved *ResolvedStrategy) (*LockDeclaration, error) {
 		StrategyVersion: version,
 		Fingerprint:     fingerprint,
 	}, nil
+}
+
+// LockDeclarationValues 是一份锁声明（三键）的可传入形状。
+//
+// 用途只有一个：把调用方显式给的口径**写进策略产物**（见 ApplyLockDeclaration），
+// 之后照常解析、派生、验指纹、过绑定台账 —— 它不是「绕开锁的快捷方式」。
+// 探索请求用它做口径对照 / 漂移演练：改的仍然是 YAML 里的声明。
+type LockDeclarationValues struct {
+	FillTiming     string  `json:"fill_timing" yaml:"fill_timing"`
+	SlippageRate   float64 `json:"slippage_rate" yaml:"slippage_rate"`
+	CommissionRate float64 `json:"commission_rate" yaml:"commission_rate"`
+}
+
+// Validate 与 DeriveLock 的检查同口径：未知成交口径、非有限费率都不收。
+func (v LockDeclarationValues) Validate() error {
+	if !contracts.FillTiming(v.FillTiming).Valid() {
+		return lockDeclarationError("锁定口径字段 fill_timing",
+			fmt.Sprintf("取值 %q 不是已知成交口径", v.FillTiming),
+			fmt.Sprintf("改成 %q 或 %q 后重试", contracts.FillTimingNextOpen, contracts.FillTimingSameClose))
+	}
+	if !isFinite(v.SlippageRate) || !isFinite(v.CommissionRate) {
+		return lockDeclarationError("锁定口径费率",
+			"slippage_rate / commission_rate 必须是有限数值",
+			"给出有限的费率声明后重试；本仓不接受 NaN / Inf")
+	}
+	return nil
+}
+
+// ApplyLockDeclaration 把一份显式声明写进策略 YAML 的 backtest 段。
+//
+// 声明写的是**产物本身**（返回的 YAML 就是新的策略产物），下游仍然走
+// ParseConfig → DeriveLock → 指纹 → 绑定台账。因此「显式覆盖」不会让锁失效，
+// 反而会正常触发 drift —— 这正是漂移演练需要的入口。
+func ApplyLockDeclaration(yamlStr string, v LockDeclarationValues) (string, error) {
+	if err := v.Validate(); err != nil {
+		return "", err
+	}
+	cfg, err := ParseConfig(yamlStr)
+	if err != nil {
+		return "", err
+	}
+	cfg.Backtest.FillTiming = v.FillTiming
+	cfg.Backtest.SlippageRate = v.SlippageRate
+	cfg.Backtest.CommissionRate = v.CommissionRate
+	out, err := yamlv3.Marshal(cfg)
+	if err != nil {
+		return "", fmt.Errorf("yaml: ApplyLockDeclaration: 重新序列化策略产物失败: %w", err)
+	}
+	return string(out), nil
 }
 
 // Verify 复算指纹：声明一旦被记录，就不能再被「补一笔」。

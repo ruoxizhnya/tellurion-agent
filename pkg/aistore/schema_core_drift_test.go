@@ -51,6 +51,7 @@ var agentOwnedTables = map[string]string{
 	"ai.skill_runs":           "V-40.P6（E-V40-4）：技能调用审计流水（成败都记、只落摘要与版本坐标）。core 无 Skill 契约面，从未有过该表，无 core 列可对拍。",
 	"ai.experience":           "V-41 P4/P5 持久化腿：经验记忆（provenance / claim_key / 解释准入；过期与矛盾召回时报出）。core 从未有过经验库，无 core 列可对拍。",
 	"ai.experience_decisions": "V-41 P4/P5 持久化腿：决策 → 记忆引用归因账本（哪条记忆影响了哪个决策）。core 从未有过该表，无 core 列可对拍。",
+	"ai.lock_bindings":        "V-40 候选 A 持久化腿：策略版本 → 锁指纹的跨进程绑定（只增不改，冲突即拒）。core 的锁闸门只校验单次请求，从未有过绑定台账，无 core 列可对拍。",
 }
 
 var columnNameRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)

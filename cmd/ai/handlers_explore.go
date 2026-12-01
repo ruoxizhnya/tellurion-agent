@@ -204,6 +204,12 @@ type StartExploreRequest struct {
 	// StockPool 是调用方显式给的票池（个股代码）。给了它就不再解析 universe
 	// 别名 —— 用于 `all` 这类没有成分读面的 universe。
 	StockPool []string `json:"stock_pool"`
+	// LockDeclaration 显式指定本轮生成策略的锁定口径（三键）。
+	//
+	// 它**写进策略产物**（YAML 的 backtest 段）后再派生锁，不走旁路：指纹、
+	// 绑定台账、创建期闸门照常生效。用途是口径对照与漂移演练 —— 对同一策略
+	// 版本换一份锁值，必须在出网之前被拒。
+	LockDeclaration *yamlgen.LockDeclarationValues `json:"lock_declaration"`
 }
 
 // AttemptView 是一次尝试的对外视图。
@@ -292,6 +298,15 @@ func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, s
 	if sink != nil {
 		opts = append(opts, pipeline.WithExperimentSink(sink))
 	}
+	// 跨进程锁绑定台账（V-40 · 候选 A 的持久化腿）：探索**必须**接上它。
+	// 漏接不会报错，只会让「同策略版本、不同锁值」在换进程后无人发现 —— 那是
+	// 启动期就该暴露的装配缺陷，不是运行期可接受的行为，所以这里直接拒绝启动。
+	lockBindings, ok := sink.(pipeline.LockBindingStore)
+	if !ok {
+		panic("explore: 实验日志落点未实现 pipeline.LockBindingStore —— 锁绑定台账缺失，" +
+			"拒绝以「锁只在本进程内校验」的方式启动")
+	}
+	opts = append(opts, pipeline.WithLockBindingStore(lockBindings))
 	handler := NewExploreHandler(buildPipeline(sink, opts...), runner)
 	handler.windowBars = windowBars
 	// 实验日志落点若同时能写裁决（*aistore.Store 满足），就把裁决
@@ -407,6 +422,15 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		windowBars = bars
 	}
 
+	// 显式锁声明（口径对照 / 漂移演练）：写进策略产物，后续指纹与台账照常生效。
+	// 在启动前校验取值，避免为一份必然被拒的口径起一轮 run。
+	if req.LockDeclaration != nil {
+		if err := req.LockDeclaration.Validate(); err != nil {
+			httpserver.Error(c, http.StatusBadRequest, err)
+			return
+		}
+	}
+
 	space := &search.SearchSpace{Params: []search.ParamDef{
 		// 参数名必须与意图参数同名，否则覆盖静默失效（见 P1-2b）。
 		{Name: "lookback_days", Type: "int", Min: float64(lbMin), Max: float64(lbMax)},
@@ -442,6 +466,10 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	// /api/backtest 至少 trader）。值显式放回独立 ctx —— 不能带 gin 的
 	// 请求 ctx（响应一返回就被取消）。
 	ctx = client.WithBearerTokenInContext(ctx, bearerToken)
+	// 显式锁声明已在启动前校验过；这里只把它带进运行期 ctx。
+	if req.LockDeclaration != nil {
+		ctx = pipeline.WithLockDeclaration(ctx, *req.LockDeclaration)
+	}
 
 	runID := uuid.New().String()
 	ctrl := loop.NewController(h.tryRunner, proposer, h.runner).WithCommittee(h.committee)

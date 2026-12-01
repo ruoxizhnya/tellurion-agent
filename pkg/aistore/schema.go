@@ -52,6 +52,7 @@ var Tables = []string{
 	"ai.skill_runs",
 	"ai.experience",
 	"ai.experience_decisions",
+	"ai.lock_bindings",
 }
 
 // statements is the execution truth: idempotent DDL, executed in order by
@@ -403,6 +404,25 @@ var statements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_experience_decisions_run ON ai.experience_decisions(run_id, seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_experience_decisions_refs ON ai.experience_decisions USING GIN (entry_ids)`,
+
+	// lock_bindings — 跨进程的锁绑定台账（V-40 候选 A 的持久化腿）。
+	//
+	// 一行 = 一个策略版本**唯一**的锁定口径。三条口径写死在这里：
+	//   - `strategy_version` 是主键：同版本不能有第二行，冲突只能被拒；
+	//   - 只增不改：全仓没有 UPDATE / DELETE 该表的路径（写面是
+	//     INSERT ... ON CONFLICT DO NOTHING 后回读比对，见 lock_bindings.go）；
+	//   - 读不到表（连不上 / 表缺）= 不知道有没有冲突 ⇒ 调用方必须拒跑，
+	//     不能把「读失败」当成「没有冲突」。
+	`CREATE TABLE IF NOT EXISTS ai.lock_bindings (
+		strategy_version TEXT PRIMARY KEY,
+		fingerprint      TEXT NOT NULL,
+		fill_timing      TEXT NOT NULL,
+		slippage_rate    DOUBLE PRECISION NOT NULL,
+		commission_rate  DOUBLE PRECISION NOT NULL,
+		run_id           VARCHAR(64) NOT NULL DEFAULT '',
+		created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_lock_bindings_fingerprint ON ai.lock_bindings(fingerprint)`,
 }
 
 // Statements returns a copy of the DDL in execution order. Mutating the result

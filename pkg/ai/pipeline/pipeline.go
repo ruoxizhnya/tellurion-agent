@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -124,6 +125,44 @@ func WithExperimentSink(s ExperimentSink) PipelineOption {
 	return func(p *Pipeline) {
 		p.expSink = s
 	}
+}
+
+// LockBindingStore 是跨进程的锁绑定台账（V-40 · 候选 A 的持久化腿）。
+//
+// 语义由实现保证：同一策略版本只能有一份指纹；冲突返回
+// aistore.ErrLockBindingConflict；读不到台账返回**错误**而不是 nil。
+// pipeline 对后者 fail-closed —— 无法确认唯一性就不开跑。
+type LockBindingStore interface {
+	BindLock(ctx context.Context, b aistore.LockBinding) error
+}
+
+// WithLockBindingStore 注入跨进程锁绑定台账。
+//
+// 探索装配必须接上它（cmd/ai 注册路由时强制），否则「同版本异锁」只能在
+// 单个 pipeline 实例内被发现，换进程就没了。
+func WithLockBindingStore(s LockBindingStore) PipelineOption {
+	return func(p *Pipeline) { p.lockStore = s }
+}
+
+type lockDeclarationContextKey struct{}
+
+// WithLockDeclaration 让调用方显式给本轮锁声明（口径对照 / 漂移演练）。
+//
+// 它不会绕开任何闸门：声明被写进策略产物（yaml.ApplyLockDeclaration），之后
+// 照常派生指纹、过绑定台账。因此「改了锁值」在这条入口上同样会被 drift 拦住。
+func WithLockDeclaration(ctx context.Context, v yamlgen.LockDeclarationValues) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, lockDeclarationContextKey{}, v)
+}
+
+func lockDeclarationFrom(ctx context.Context) (yamlgen.LockDeclarationValues, bool) {
+	if ctx == nil {
+		return yamlgen.LockDeclarationValues{}, false
+	}
+	v, ok := ctx.Value(lockDeclarationContextKey{}).(yamlgen.LockDeclarationValues)
+	return v, ok
 }
 
 // ExperimentContext 描述一次尝试在一轮探索中的位置。
@@ -262,6 +301,9 @@ type Pipeline struct {
 	// 说明有人改了 YAML 的 backtest 段 —— 那是 drift，必须在出网之前拒掉。
 	// 用 sync.Map 而不是普通 map：pipeline 实例在探索循环里被复用，且可能并发。
 	lockBindings sync.Map
+	// lockStore 是跨进程的锁绑定台账（见 persistLock）。装配了就按「只增不改 +
+	// 冲突即拒」的口径写；读不到台账 ⇒ 拒跑，不把「读失败」当成「没有冲突」。
+	lockStore LockBindingStore
 	// buildDir is the working directory passed to `go build` when
 	// validating AI-generated strategy code. It must point at the
 	// project root (the directory containing go.mod) so that imports
@@ -455,6 +497,15 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	if yamlConfig == "" {
 		p.fail(result, StageGenerate, "YAML generation failed: empty output")
 		return fmt.Errorf("yaml generation failed")
+	}
+	// 显式锁声明（若有）写进产物本身：之后的解析、指纹、台账与普通产物同路。
+	if decl, ok := lockDeclarationFrom(ctx); ok {
+		applied, err := yamlgen.ApplyLockDeclaration(yamlConfig, decl)
+		if err != nil {
+			p.fail(result, StageGenerate, fmt.Sprintf("Lock declaration override failed: %v", err))
+			return err
+		}
+		yamlConfig = applied
 	}
 	result.YAMLConfig = yamlConfig
 	p.log(result, "YAML configuration generated successfully")
@@ -656,6 +707,15 @@ func (p *Pipeline) ExecuteFromYAML(ctx context.Context, yamlStr string, runner B
 	if _, err := yamlgen.ParseConfig(yamlStr); err != nil {
 		p.fail(result, StageParse, fmt.Sprintf("YAML parse failed: %v", err))
 		return result, err
+	}
+	// 显式锁声明同样写进产物（与 Execute 一致）：覆盖不等于绕过闸门。
+	if decl, ok := lockDeclarationFrom(ctx); ok {
+		applied, err := yamlgen.ApplyLockDeclaration(yamlStr, decl)
+		if err != nil {
+			p.fail(result, StageParse, fmt.Sprintf("Lock declaration override failed: %v", err))
+			return result, err
+		}
+		yamlStr = applied
 	}
 	result.YAMLConfig = yamlStr
 
@@ -925,11 +985,53 @@ func (p *Pipeline) declareLock(ctx context.Context, resolved *yamlgen.ResolvedSt
 	if err := p.bindLock(ctx, lock); err != nil {
 		return err
 	}
+	if err := p.persistLock(ctx, lock); err != nil {
+		return err
+	}
 	result.Lock = lock
 	p.log(result, fmt.Sprintf(
 		"Lock declared from strategy artifact: fill_timing=%s slippage_rate=%g commission_rate=%g strategy_version=%s fingerprint=%s",
 		lock.FillTiming, lock.SlippageRate, lock.CommissionRate, lock.StrategyVersion, lock.Fingerprint))
 	return nil
+}
+
+// persistLock 把锁绑定写进跨进程台账，并把两类失败分开：
+//
+//   - 同版本已绑定另一份指纹 ⇒ drift（client.ErrLockedParamsDrift），拒跑；
+//   - 台账读不到 / 写不进 ⇒ **同样拒跑**。理由：读不到绑定表时我们无法确认
+//     这个策略版本是否已经有别的锁，把「读失败」当成「没有冲突」等于让台账在
+//     故障时静默失效，而这正是它唯一要防的事。
+//
+// 未装配台账（lockStore == nil）不在这里补一份假实现 —— 探索装配在启动期强制
+// 接上（见 cmd/ai 的 registerExploreRoutes），漏接在启动时暴露，而不是运行期放行。
+func (p *Pipeline) persistLock(ctx context.Context, lock *yamlgen.LockDeclaration) error {
+	if p.lockStore == nil {
+		return nil
+	}
+	err := p.lockStore.BindLock(ctx, aistore.LockBinding{
+		StrategyVersion: lock.StrategyVersion,
+		Fingerprint:     lock.Fingerprint,
+		FillTiming:      lock.FillTiming,
+		SlippageRate:    lock.SlippageRate,
+		CommissionRate:  lock.CommissionRate,
+		RunID:           ExperimentContextFrom(ctx).RunID,
+	})
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, aistore.ErrLockBindingConflict) {
+		return diag.WithCause(diag.OwnerPlatform, "pipeline.persistLock",
+			fmt.Sprintf("策略版本 %s 的锁定口径（台账）", lock.StrategyVersion),
+			fmt.Sprintf("同一策略版本已绑定过另一份锁：%v —— 有人改了策略 YAML 的 backtest 段，"+
+				"或另一次运行先声明了不同口径", err),
+			"把口径改回去；要换口径就让它成为新的策略版本（先改策略内容/参数）再跑",
+			client.ErrLockedParamsDrift)
+	}
+	return diag.WithCause(diag.OwnerPlatform, "pipeline.persistLock",
+		"锁绑定台账 ai.lock_bindings",
+		fmt.Sprintf("读不到 / 写不进绑定台账（%v）—— 无法确认这个策略版本是否已有别的锁，拒绝开跑", err),
+		"恢复数据库与 ai.lock_bindings（迁移）后重跑；本仓不把「读失败」当成「没有冲突」",
+		err)
 }
 
 // bindLock 记录「(本轮 run, 策略版本) → 锁指纹」的绑定，并在冲突时按 drift 拒绝。
