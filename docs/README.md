@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-30
-verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节与本次治理修复；仅文档复核，未重验代码现状）；此前：功能边界固化（三份契约：db / api / dataflow）+ A4 import 全替清单（B4 已执行并归档）+ S3 拆解清单（B6）
+last-verified: 2026-12-01
+verified-by: 2026-12-01 文档地图新增 `requests/`（对其它仓的最小需求单；首单 `CONTRACTS-REQ-01` 为 wire 结构体 json tag 守卫，关联缺陷 `AGENT-DEFECT-WIRE-JSON-TAG`）；此前：2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节与本次治理修复；仅文档复核，未重验代码现状）；此前：功能边界固化（三份契约：db / api / dataflow）+ A4 import 全替清单（B4 已执行并归档）+ S3 拆解清单（B6）
 ---
 
 # 文档导航 — tellurion-agent
@@ -38,6 +38,7 @@ verified-by: 2026-11-30 文档复核（新增 v2 目标指针 / 目标增量节�
 | [`TASKS.md`](TASKS.md) | 可执行任务（六字段） | 每个人 |
 | [`adr/`](adr/README.md) | 架构决策（只增不删） | 提变更的人 |
 | [`odr/`](odr/README.md) | 运行 / 治理决策（删档、审计、迁移、工具） | 做事的人 |
+| [`requests/`](requests/CONTRACTS-REQ-01-wire-json-tags.md) | 对其它仓的**最小需求单**（本仓只提要求与反判据，不代改对方仓） | 提需求的人 |
 | [`archive/`](archive/README.md) | 已完成任务与历史文档 | 收尾的人 |
 
 ## 3. 变更触发（代码动了，文档必须跟着动）
