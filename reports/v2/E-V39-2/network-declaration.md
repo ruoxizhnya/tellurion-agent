@@ -29,7 +29,7 @@ go test ./... -count=1
 
 覆盖：声明形状与精确匹配（协议/主机/端口三项任一不同即拒）、坏声明不参与匹配、未实现接口 ≠ 不受限、入参目标越界/相对地址拒绝、Registry 执行前拒绝且工具零执行、无许可/未声明/声明外三类拒绝、命中放行、留痕四要素（capability / tool / 目标 / 时刻）、工具吞掉错误仍留痕、留痕失败不把拒绝变成放行。
 
-## 3. 破坏验证（独立 worktree `%TEMP%\wt-netdecl`，HEAD=8662244）
+## 3. 破坏验证（独立 worktree，HEAD=8662244〔M1–M3〕/ 72b67d9〔M4〕）
 
 每条：改坏 → 复跑 → 复红退出码 → `git checkout -- .` 还原 → SHA256 与主工作树逐字节对照 → 复绿。
 
@@ -38,6 +38,9 @@ go test ./... -count=1
 | M1 | `netguard.go`：没有许可时改成 `return g.base.RoundTrip(req)`（未声明即放行） | `TestNetworkGuard/没有许可一律拒绝`、`HTTPClient 走同一道闸门` | 1 | `3775C390…101270` | 0 |
 | M2 | `netpolicy.go`：`Matches` 只比主机，忽略协议与端口（声明外访问放过去） | `TestNetworkGuard/声明外目标拒绝`、`TestNetworkDeclaration/目标按协议主机端口精确匹配`、`端口0等价于协议默认口` | 1 | `0A2BD936…52AB3E` | 0 |
 | M3 | `registry.go`：`Execute` 不再绑定出网许可（声明形同虚设） | `TestNetworkDeclaration/Registry 为工具绑定声明许可`、`未声明工具拿到的是未声明许可`；mcp 侧三条 | 1 | `0A7DB16A…1B1A94` | 0 |
+| M4 | `netguard.go`：`deny` 不再调用 `RecordNetworkDenial`（拒绝不留痕） | `TestNetworkGuard/没有许可一律拒绝`、`工具未声明时拒绝`、`声明外目标拒绝`、`拒绝留痕带调用主体`、`留痕失败不把拒绝变成放行`；mcp `工具吞掉出网错误也必须留痕` | 1 | `3775C390…101270` | 0 |
+
+M1/M4 分别对应交代单的两条反例：「未声明即放行」与「拒绝不留痕」；M2 对应「声明外的访问放过去」；M3 证明声明真的接在链路上（不绑许可 = 声明失效）。
 
 ## 4. 交付与接线
 
