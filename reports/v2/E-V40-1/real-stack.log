@@ -48,7 +48,11 @@ E-V40-1 · 真栈一轮（锁声明面 · 候选 A）
     ⇒ 同一条链路，14 号因为**根本没带锁**被 core 拒，15 号带上了由 YAML 派生的锁
       并跑完到终态；两者的差别就是本次改动。
 
-未覆盖
-    - 真栈上的 drift 拒绝（改 YAML 锁值）只在单测里验证：真栈要复现得在同一
-      pipeline 实例里连跑两次同策略同版本、只改 YAML 的 backtest 段，探索请求
-      没有这条入口（每次请求重新构造 pipeline）。跨进程绑定表尚未建。
+未覆盖 → 已由后续两轮补上（本文件保留当时的如实登记）
+    - 真栈上的 drift 拒绝（改 YAML 锁值）：2026-12-01 后续补了探索请求入口
+      `lock_declaration` 与跨进程台账 `ai.lock_bindings`，演练见
+      `reports/v2/E-V40-1/real-stack-lock-bindings.log`（镜像按 agent `847171a`）：
+      exp 16 绑定 `18d06bc1→deea2461`；exp 17/18 只改锁值即在创建期被 drift 拒，
+      core 的 `run.backtest_results` 计数 14→14（零执行）。
+    - 跨进程绑定表：已落（`ai.lock_bindings`，只增不改，冲突与读不到都 fail-closed；
+      理由见 `docs/db-schema.md` §4.3）。
