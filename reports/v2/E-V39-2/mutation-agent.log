@@ -1,0 +1,25 @@
+E-V39-2 · schema 入参校验（V-39.P2）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/tools -run TestSchemaValidation -v
+
+实测（2026-12-01，commit c643e46）
+    TestSchemaValidation  10 子用例全绿：合法入参照常执行 / 缺必填点名字段与类型 /
+    null 等同缺失 / 类型不符说出期望与收到 / int 接受 JSON float64 但拒小数 /
+    float 接受进程内 int / []string 接受 JSON 数组并拒非字符串元素 /
+    未知字段拒绝并列出允许集合 / 无契约不接受任何入参 / Tool 声明未知类型即拒绝。
+    每条拒绝都断言「工具调用计数 = 0」：非法入参不落到副作用上。
+
+破坏验证（独立工作树；改坏 → 复跑 → 还原）
+
+  A · ValidateArgs 首行 return nil（等于关掉校验）
+      go test ./pkg/ai/tools -run TestSchemaValidation -count=1
+      ⇒ FAIL（缺必填/类型不符/未知字段三条子用例红：An error is expected but got nil）
+      MUTATION_A_EXIT=1
+      还原后 RESTORED_A_EXIT=0
+
+旁证（同一次校验接线带来的存量夹具调整）
+    载荷用例（TestNoExecutablePayload）与 Registry 用例原先用「必填 x」的 fake 工具
+    跑任意入参；schema 校验上线后夹具按入参铺开（payload_test.go: probeSchema），
+    断言未放宽；tools_test.go 两条 Execute 用例补上契约内的入参。

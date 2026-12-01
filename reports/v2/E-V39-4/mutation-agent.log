@@ -1,0 +1,29 @@
+E-V39-4 · 工具调用审计与限额（V-39.P5）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai -run TestMCPAudit -v
+    TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable \
+      go test ./pkg/aistore -run TestStore_RecordMCPToolCall_Integration -v
+
+实测（2026-12-01，commit fabed94）
+    TestMCPAudit  8 子用例全绿：成功与失败都留一条审计 / 超限阻断且照样留证 /
+    审计写不进去则结果不算交付 / 拒绝路径也留证 / 入参摘要稳定且不暴露原文 /
+    outcome 枚举与 aistore 校验一致 / 无审计面不装配 / 审计时刻取注入时钟。
+    真库腿（隔离栈 tellurion-next-pg-1，127.0.0.1:15432）：
+    TestStore_RecordMCPToolCall_Integration PASS —— 成功与失败的调用各一行落进
+    ai.mcp_tool_calls，called_at 按调用方给的时刻，枚举外取值写库前被拒。
+    表结构实测：\d ai.mcp_tool_calls 见 CHECK 闭合词表
+    (ok / error / denied / unsupported / quota_rejected) 与索引 (capability, called_at)。
+
+破坏验证（独立工作树；改坏 → 复跑 → 还原）
+
+  D · 调用失败时提前 return（跳过审计写入）
+      go test ./pkg/ai -run TestMCPAudit -count=1
+      ⇒ FAIL（records 应为 2 实为 1：失败的调用丢了审计）
+      MUTATION_D_EXIT=1
+      还原后 RESTORED_D_EXIT=0
+
+结论
+    「审计不能因为调用失败就丢」「超限阻断也要留证」两条由测试直接钉住；
+    改坏即红、还原即绿。

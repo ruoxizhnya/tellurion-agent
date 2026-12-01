@@ -1,0 +1,32 @@
+E-V39-1 · 只读 Server 与越权矩阵（V-39.P1 / I-V39.P3）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/mcp -run TestReadOnlyServer -v
+    go test ./pkg/ai/mcp -run TestCapability -v
+
+实测（2026-12-01，commit f201362）
+    TestReadOnlyServer  12 子用例全绿（只列读工具 / 写工具拒绝且不执行 /
+                        声明与运行时一致 / 越权 / 未知主体 / 路径越权 /
+                        合法调用留证 / schema 违规 / 未知工具 / 超限 /
+                        审计故障 / 装配错误）
+    TestCapability       9 子用例全绿（工具 / 路径边界与穿越 / 数据域 / 入参字段）
+
+破坏验证（独立工作树 C:\Users\ruoxi\AppData\Local\Temp\tellurion-agent-mut，
+共享工作树只保留终态；每轮改坏 → 复跑 → git checkout 还原 → 复绿）
+
+  B · 去掉写能力闸门（server.go：sideEffect != read 改为 false && …）
+      go test ./pkg/ai/mcp -run TestReadOnlyServer -count=1
+      ⇒ FAIL（TestReadOnlyServer 红：写工具被放行，ErrWriteUnsupported 不再出现）
+      MUTATION_B_EXIT=1
+      还原后 RESTORED_B_EXIT=0
+
+  C · 白名单恒放行（capability.go：CheckTool 首行 return nil）
+      go test ./pkg/ai/mcp -run TestCapability -count=1
+      ⇒ FAIL（TestCapability 红：越权工具未被拒绝）
+      MUTATION_C_EXIT=1
+      还原后 RESTORED_C_EXIT=0
+
+结论
+    只读 Server 的暴露面（ListTools 只出 read）与拒绝面（写工具 / 越权 / 超限）
+    由测试钉住；改坏任一条即红，还原即绿。

@@ -13,6 +13,10 @@ period: 2026-12
 | --- | --- | --- | --- | --- |
 | `AGENT-WALKFORWARD-UNDEFINED-METRICS` | walk-forward 未定义指标显式判态（不把 `null` 当 0） | 2026-12-01 | 见 `git log --grep AGENT-WALKFORWARD-UNDEFINED-METRICS` | [core 真鉴权栈验收 §6](../../../tellurion/reports/realauth-2026-12-01/summary.md) |
 | `AGENT-DATA-SERVICE-TOKEN` | `DataSourceClient` 读 data 的服务凭证 | 2026-12-01 | 见 `git log --grep AGENT-DATA-SERVICE-TOKEN` | [core 真鉴权栈验收](../../../tellurion/reports/realauth-2026-12-01/summary.md) |
+| `V-39 · I-V39.P1`（E-V39-1） | 只读 MCP Server 先行，写能力拒绝而非降级 | 2026-12-01 | `f201362` | [E-V39-1](../../reports/v2/E-V39-1/mutation-agent.log) |
+| `V-39 · I-V39.P2`（E-V39-2） | 工具入参 schema 校验，点名字段/期望/收到 | 2026-12-01 | `c643e46` | [E-V39-2](../../reports/v2/E-V39-2/mutation-agent.log) |
+| `V-39 · I-V39.P3`（E-V39-1） | capability：工具/路径/数据域/限额，越权一律拒绝 | 2026-12-01 | `ca88929` | [E-V39-1](../../reports/v2/E-V39-1/mutation-agent.log) |
+| `V-39 · I-V39.P5`（E-V39-4） | 调用审计闸门 + `ai.mcp_tool_calls` 落库 | 2026-12-01 | `fabed94` | [E-V39-4](../../reports/v2/E-V39-4/mutation-agent.log) |
 
 ---
 
@@ -56,3 +60,42 @@ period: 2026-12
   - `pkg/ai/tools/builtin/walkforward_tool_test.go`：新增 `TestSummarizeWalkForwardReport_UndefinedMetricsExplicit`（线上形状：`avg_degradation: null` + `undefined_metrics` + 窗口 `oos_vs_train: null` 带自己的清单），断言不把 `null` 当 0。
   - 门禁：`go build ./...`、`go vet ./...`、`go test ./pkg/ai/tools/builtin/ ./cmd/ai/` 全绿。
   - 运行时证据：core 仓 `reports/realauth-2026-12-01/summary.md` §6（三形状 `200` 且 body 非空，`avg_degradation=null` + 清单，`windows[0].oos_vs_train=null`）。
+
+
+---
+
+## 2026-12-01 收口 · V-39 MCP 面（I-V39.P1/P2/P3/P5）
+
+> 来源：v2.0 施工设计 `tellurion-docs:docs/design/v2-0-implementation-design.md` §V-39（`I-V39.P1~P6`）；本轮按矩阵排查补 `E-V39-1` / `E-V39-2` / `E-V39-4` 三条门禁。此前实测本仓**没有** `pkg/ai/mcp`，四条都是「门禁未建、不得声称通过」。`I-V39.P4`（`E-V39-3`）落点在 kit/core，按 `AGENT-V2-W5-MCP-SANDBOX-NETWORK-DECLARATION` ⏸ 挂起（见活跃层）。
+
+### `V-39 · I-V39.P1` · 只读 MCP Server 先行 [P1] ✅ 2026-12-01（`f201362`）
+
+- **① 目标**：协议栈未选型前，先定「暴露面 + 拒绝语义 + 留证」三件不随协议变的事，写 Server 不启用。
+- **② 落点**：`pkg/ai/mcp/server.go`（`NewReadOnlyServer` / `ListTools` / `CallTool` / `Declaration`），`pkg/ai/mcp/server_test.go`；`docs/ARCHITECTURE.md` 组件表与 `docs/dataflow.md` 补 MCP 只读链路。
+- **③ 判据**：`go test ./pkg/ai/mcp -run TestReadOnlyServer -v`（12 子用例全绿）。
+- **④ 裁决与约束**：判定顺序为「主体存在 → 工具注册 → 副作用等级 → 白名单 → 路径/数据域 → 限额+执行+审计」，每步拒绝都落一行审计；写工具返回 `ErrWriteUnsupported`（**拒绝，不降级成只读执行**），越权返回 `ErrCapabilityDenied`，两者可区分；`Declaration{Read:true,Write:false}` 与运行时一致（同一条判据的两半）。传输层、JSON-RPC 帧、写 Server 均不在本轮范围。
+- **⑤ 证据**：`reports/v2/E-V39-1/mutation-agent.log`（去掉写闸门 ⇒ `TestReadOnlyServer` 红，`MUTATION_B_EXIT=1`；还原 `RESTORED_B_EXIT=0`）。
+
+### `V-39 · I-V39.P2` · 工具入参 schema 校验 [P1] ✅ 2026-12-01（`c643e46`）
+
+- **① 目标**：让「非法入参」在 `Registry.Execute`（唯一执行入口）里被结构性拒绝，并且错误能说出是哪一字段、期望什么、收到什么。
+- **② 落点**：`pkg/ai/tools/schema.go`（`ValidateArgs` + `*SchemaViolation`，`Unwrap → ErrInvalidArgs`）、`pkg/ai/tools/registry.go`（载荷检测之后、`Execute` 之前接线）、`pkg/ai/tools/schema_test.go`；存量夹具按契约补入参（`payload_test.go: probeSchema`、`tools_test.go` 两条 Execute 用例），断言未放宽。
+- **③ 判据**：`go test ./pkg/ai/tools -run TestSchemaValidation -v`（10 子用例全绿；每条拒绝都断言工具调用计数 0）。
+- **④ 裁决与约束**：拒绝式——必填缺失 / 类型不符 / 未知字段 / Tool 声明了不支持的 schema 类型，四种都拒；数字按值判型（JSON 的 `float64` 与进程内 `int` 互认，`int` 额外要求无小数），避免「HTTP 传 20 与进程内传 20 结论不同」；不做完备语义校验（那是各 Tool 的事）。
+- **⑤ 证据**：`reports/v2/E-V39-2/mutation-agent.log`（`ValidateArgs` 首行 `return nil` ⇒ 红，`MUTATION_A_EXIT=1`；还原 `RESTORED_A_EXIT=0`）。
+
+### `V-39 · I-V39.P3` · capability（新增模型）✅ 2026-12-01（`ca88929`）
+
+- **① 目标**：回答「主体进来之后能动哪些工具 / 路径 / 数据域」，与 kit `authz`（主体鉴权）正交，不改造 `kit/authz`。
+- **② 落点**：`pkg/ai/mcp/capability.go`（`Capability{Name,Tools,Paths,DataScopes,MaxCallsPerMin}` / `Denial` / `CheckTool` / `CheckPath` / `CheckDataScope` / `CheckArgs`），`pkg/ai/mcp/capability_test.go`。
+- **③ 判据**：`go test ./pkg/ai/mcp -run TestCapability -v`（9 子用例全绿）。
+- **④ 裁决与约束**：fail-closed——空白名单等于全拒；路径先 `Clean` 再做**目录边界**前缀比较（`/srv/data-evil` 不算在 `/srv/data` 内），相对路径一律拒；越权的正确结果是拒绝，不退化成「按只读放行」；拒绝记录带 `Kind/Field/Subject/Allowed`，排障不需要翻配置。
+- **⑤ 证据**：`reports/v2/E-V39-1/mutation-agent.log`（`CheckTool` 恒放行 ⇒ 红，`MUTATION_C_EXIT=1`；还原 `RESTORED_C_EXIT=0`）。
+
+### `V-39 · I-V39.P5` · 审计与限额 [P1] ✅ 2026-12-01（`fabed94`）
+
+- **① 目标**：每次 MCP 调用尝试都留一条审计，**调用失败不丢审计**；超限阻断同样留证；审计写不进去时本次结果不算交付。
+- **② 落点**：`pkg/ai/mcp_audit.go`（`AuditGate.Call/Record`、`DigestArgs`、`ErrMCPAuditUnavailable` / `ErrMCPQuotaExceeded`）、`pkg/ai/mcp_audit_test.go`；`pkg/aistore/mcp_audit.go` + `schema.go` 新增自持表 `ai.mcp_tool_calls`（登记 `agentOwnedTables`）、真库腿 `mcp_audit_integration_test.go`；`docs/db-schema.md` 同步。
+- **③ 判据**：`go test ./pkg/ai -run TestMCPAudit -v`（8 子用例全绿）；真库腿 `TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable go test ./pkg/aistore -run TestStore_RecordMCPToolCall_Integration -v`（隔离栈 `tellurion-next-pg-1` 实跑 PASS）。
+- **④ 裁决与约束**：`outcome` 是闭合词表（`ok｜error｜denied｜unsupported｜quota_rejected`），Go 侧先判再写库，不把 CHECK 违例丢给调用方；只落入参 SHA-256 摘要（不可 JSON 化的值标 `<unhashable>`，不伪造哈希）；限额用 `pkg/ai.Limiter` 的 token bucket（burst = 每分钟配额），超限在到达工具前阻断。
+- **⑤ 证据**：`reports/v2/E-V39-4/mutation-agent.log`（调用失败时提前 return 跳过审计 ⇒ 红，`MUTATION_D_EXIT=1`；还原 `RESTORED_D_EXIT=0`）；真库表结构实测见同文件。
