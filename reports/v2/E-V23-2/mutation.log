@@ -1,0 +1,66 @@
+# E-V23-2 · 前视访问静态守卫的破坏验证（agent）
+
+- 守卫：`internal/repoguard/no_future_access_test.go`（`TestNoFutureAccess` + 自检腿 `TestNoFutureAccessSelfTest`）
+- 判据命令：`go test ./internal/repoguard -run TestNoFutureAccess -v`
+- 本仓判的前视类别：**评分/回放路径的 FA-2 未来窗口切片与 FA-1 未来元素下标**（另有 FA-3 墙钟判定），
+  扫描范围 `pkg/ai/evolution` + `pkg/ai/factor` + `pkg/ai/gene_pool`（进化评分、因子池与基因池选择）。
+  本仓 1 处命中、1 条白名单（见 §5）。
+
+## 1. 破坏方式（独立 worktree，不动共享工作树）
+
+```
+git worktree add --detach C:\Users\ruoxi\AppData\Local\Temp\wt-ev232-agent HEAD   # HEAD=51eac33
+```
+
+在 worktree 的 `pkg/ai/evolution/population.go` 末尾追加一段**真前视**（评分吃到评测窗之后的个体，
+等于用未来代际的表现选当前代）：
+
+```go
+// mutation probe：模拟「评分吃到评测窗之后的个体」——用未来代际的表现选当前代
+func futureGeneProbeMutation(genes []*gene_pool.StrategyGene, i int) []*gene_pool.StrategyGene {
+	return genes[i+1:]
+}
+```
+
+## 2. 改坏后的失败证据
+
+```
+$ go test ./internal/repoguard -run TestNoFutureAccess -v
+=== RUN   TestNoFutureAccess
+    no_future_access_test.go:154: 前视静态守卫：扫描 10 个文件 / 90 个函数/方法/闭包，命中 2 处
+    no_future_access_test.go:172: FA-2 前视命中：pkg/ai/evolution/population.go:314（函数 futureGeneProbeMutation）
+            FA-2 genes[i+1:]
+--- FAIL: TestNoFutureAccess (0.01s)
+FAIL	tellurion-agent/internal/repoguard	0.069s
+FAIL
+exit code: 1（非 0，守卫真的红了）
+```
+
+## 3. 还原与哈希
+
+| 时点 | 文件 | SHA256 |
+|---|---|---|
+| 改动前 | `pkg/ai/evolution/population.go` | `5CDEC5AC856204060767D70BBF92387AE3C1B3EC4E4DBA36077F343D6130BB13` |
+| `git checkout --` 还原后 | `pkg/ai/evolution/population.go` | `5CDEC5AC856204060767D70BBF92387AE3C1B3EC4E4DBA36077F343D6130BB13` |
+
+两处 SHA256 **逐字节一致**（byte-identical）：还原是 `git checkout -- pkg/ai/evolution/population.go`。
+
+## 4. 复绿
+
+```
+$ go test ./internal/repoguard -run TestNoFutureAccess
+ok  	tellurion-agent/internal/repoguard	0.090s
+exit code: 0（复绿）
+```
+
+## 5. 白名单裁决（1 条）
+
+- `pkg/ai/evolution/population.go:Remove` —— `append(xs[:i], xs[i+1:]...)` 是从切片里摘掉第 i 个
+  元素的标准写法，i 是待删元素的位置而非时间下标，两侧都是同一时刻的同一批个体。
+  复核条件：Remove 改为按时间窗截断，或在取未来区间做评分。
+
+## 6. 登记说明
+
+本仓的 W1-00 证据门禁（`internal/repoguard/v2_evidence_test.go` + `reports/v2/COVERAGE.md`
++ `COVERAGE.d/`）尚未安装，故本条暂无 `COVERAGE.d/` 登记文件。门禁落到 agent 时，
+`E-V23-2` 必须在同一批里补上登记，否则 R-D 会把本目录报成「有目录没登记」。
