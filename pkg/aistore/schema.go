@@ -48,6 +48,7 @@ var Tables = []string{
 	"ai.adoption_ledger",
 	"ai.ai_costs",
 	"ai.explore_marks",
+	"ai.mcp_tool_calls",
 }
 
 // statements is the execution truth: idempotent DDL, executed in order by
@@ -304,6 +305,26 @@ var statements = []string{
 		created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_explore_marks_run ON ai.explore_marks(run_id, attempt_seq)`,
+
+	// mcp_tool_calls — V-39.P5（E-V39-4）：MCP 工具调用的审计流水。
+	//
+	// 口径：一行 = 一次调用尝试，**成败都记**（ok / error / denied /
+	// unsupported / quota_rejected）。失败的调用正是最需要留证的那一类，
+	// 所以它不随成功路径一起被跳过。
+	//
+	// 只落入参摘要（args_digest），不落原始入参：审计要能追溯，不承担回放。
+	// called_at 由调用方给（可注入时钟），零值走当前 UTC 时间。
+	`CREATE TABLE IF NOT EXISTS ai.mcp_tool_calls (
+		id          BIGSERIAL PRIMARY KEY,
+		capability  VARCHAR(100) NOT NULL,
+		tool        VARCHAR(100) NOT NULL,
+		args_digest CHAR(64)     NOT NULL DEFAULT '',
+		outcome     VARCHAR(24)  NOT NULL CHECK (outcome IN ('ok','error','denied','unsupported','quota_rejected')),
+		error_text  TEXT         NOT NULL DEFAULT '',
+		duration_ms BIGINT       NOT NULL DEFAULT 0,
+		called_at   TIMESTAMPTZ  NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_mcp_tool_calls_caller ON ai.mcp_tool_calls(capability, called_at)`,
 }
 
 // Statements returns a copy of the DDL in execution order. Mutating the result
