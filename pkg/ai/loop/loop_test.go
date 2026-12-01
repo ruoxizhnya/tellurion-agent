@@ -8,6 +8,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"tellurion-agent/pkg/ai/debate"
 	"tellurion-agent/pkg/ai/pipeline"
 )
 
@@ -69,6 +70,16 @@ func (p *scriptedProposer) Suggest(observed []Observation) Suggestion {
 
 func newController(r *fakeTryRunner, p Proposer) *Controller {
 	return NewController(r, p, nil)
+}
+
+// approvingCommittee 是节奏 / 注入 / 计数类用例的替身：这些用例不测门槛，
+// 给一条带证据的固定结论让链路照常跑完。门槛本身的行为由 TestDebateGate
+// 与「产物被删掉后判不了」钉住 —— 那里用的是真委员会。
+type approvingCommittee struct{}
+
+func (approvingCommittee) Convene(debate.Docket) *debate.Conclusion {
+	c := conclusionWith(evidencedSupport())
+	return &c
 }
 
 // TestRun_ExhaustsMaxTries：跑满配置次数，seq 从 0 连续递增。

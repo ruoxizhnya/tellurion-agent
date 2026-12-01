@@ -19,6 +19,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-kit/httpserver"
 	aicausal "tellurion-agent/pkg/ai/causal"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/debate"
 	"tellurion-agent/pkg/ai/intent"
 	"tellurion-agent/pkg/ai/loop"
 	"tellurion-agent/pkg/ai/pipeline"
@@ -123,6 +124,12 @@ type ExploreHandler struct {
 	// 带显式区间的探索请求一律 503，不静默退回 250（那正是必然零成交的原始
 	// 形态），见 explore_window_bars.go。
 	windowBars windowBarsSource
+	// committee 是本轮跑完后开会的交易委员会（V-41 P3 生产接线）。
+	//
+	// 默认装配 `debate.Committee`：它按本轮真实产物（回测引用 / 验证裁决 /
+	// 因子证据）投票。nil = 未装配 —— Start 直接 503「未装配」，绝不静默开跑，
+	// 因为「没有委员会」不等于「没有意见」。
+	committee loop.Committee
 
 	mu   sync.Mutex
 	runs map[string]*exploreRun
@@ -228,18 +235,33 @@ type ExploreStatusResponse struct {
 	Stopped  string        `json:"stopped,omitempty"`
 	Attempts []AttemptView `json:"attempts"`
 	BestSeq  *int          `json:"best_seq,omitempty"`
+	// Admission 是交易委员会的准入结果（三态：passed / rejected / not_convened）。
+	// 拒绝理由随它一起出 —— 「为什么这轮不算交付」必须在读面答得出来。
+	Admission *loop.Admission `json:"admission,omitempty"`
 	// Seed / Proposer 是这一轮的可复现坐标（DBT-18）。
 	Seed     int64  `json:"seed"`
 	Proposer string `json:"proposer"`
 }
 
 // NewExploreHandler 构造探索处理器。
+//
+// 委员会默认装配 `debate.Committee`（按真实产物投票的规则委员会）：探索的
+// 交付物必须过委员会，缺证据就拒绝，而不是「没门槛所以通过」。要换实现用
+// WithCommittee；置 nil 会让 Start 返回 503「未装配」。
 func NewExploreHandler(p loop.TryRunner, runner pipeline.BacktestRunner) *ExploreHandler {
 	return &ExploreHandler{
 		tryRunner: p,
 		runner:    runner,
+		committee: debate.Committee{},
 		runs:      make(map[string]*exploreRun),
 	}
+}
+
+// WithCommittee 换掉本处理器的交易委员会。nil 合法 = 显式声明未装配，
+// Start 会 503 而不是静默开跑。
+func (h *ExploreHandler) WithCommittee(c loop.Committee) *ExploreHandler {
+	h.committee = c
+	return h
 }
 
 // RegisterExploreRoutes 注册探索路由。
@@ -307,6 +329,13 @@ func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, s
 // Start 启动一轮探索，立即返回 run_id —— 一轮可能跑几十上百次尝试，
 // 不能让 HTTP 请求挂在那儿等。
 func (h *ExploreHandler) Start(c *gin.Context) {
+	// 未装配委员会是**装配缺陷**，不是「没有意见」：直接拒绝启动。
+	// 让它照常跑完再补一句「没门槛」，等于把缺陷伪装成一次正常评审。
+	if h.committee == nil {
+		httpserver.Fail(c, http.StatusServiceUnavailable,
+			"交易委员会未装配：拒绝启动探索（没有委员会就没有「通过」可言）")
+		return
+	}
 	var req StartExploreRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpserver.Error(c, http.StatusBadRequest, err)
@@ -415,7 +444,7 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	ctx = client.WithBearerTokenInContext(ctx, bearerToken)
 
 	runID := uuid.New().String()
-	ctrl := loop.NewController(h.tryRunner, proposer, h.runner)
+	ctrl := loop.NewController(h.tryRunner, proposer, h.runner).WithCommittee(h.committee)
 	if h.counter != nil {
 		ctrl = ctrl.WithTrialCounter(h.counter)
 	}
@@ -456,6 +485,14 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		run.mu.Lock()
 		run.result, run.err = out, err
 		run.mu.Unlock()
+
+		// 委员会没放行就不再做因果叙述：给一个已被拒绝的候选讲机制，是把
+		// 审查成本花在不会交付的东西上；拒绝理由已经在 Admission 里。
+		if out != nil && out.Admission != nil && !out.Admission.Passed() {
+			log.Printf("explore run %s: 交易委员会未放行（%s）：%s",
+				runID, out.Admission.State, strings.Join(out.Admission.Reasons, "；"))
+			return
+		}
 
 		// 因果维只对最终候选做一次（P2-9f）。
 		//
@@ -675,6 +712,7 @@ func (h *ExploreHandler) statusOf(runID string, run *exploreRun) ExploreStatusRe
 	}
 	if run.result != nil {
 		resp.Stopped = string(run.result.Stopped)
+		resp.Admission = run.result.Admission
 		if run.result.Best != nil {
 			seq := run.result.Best.Seq
 			resp.BestSeq = &seq

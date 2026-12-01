@@ -33,7 +33,7 @@ func (r *rangeCapturingRunner) Execute(ctx context.Context, _ string, _ pipeline
 
 func TestRun_InjectsDateRangeAndStockPool(t *testing.T) {
 	runner := &rangeCapturingRunner{}
-	ctrl := NewController(runner, &scriptedProposer{}, nil)
+	ctrl := NewController(runner, &scriptedProposer{}, nil).WithCommittee(approvingCommittee{})
 
 	out, err := ctrl.Run(context.Background(), Config{
 		RunID:       "run-1",
@@ -53,7 +53,7 @@ func TestRun_InjectsDateRangeAndStockPool(t *testing.T) {
 }
 
 func TestRun_RejectsHalfDateRange(t *testing.T) {
-	ctrl := NewController(&rangeCapturingRunner{}, &scriptedProposer{}, nil)
+	ctrl := NewController(&rangeCapturingRunner{}, &scriptedProposer{}, nil).WithCommittee(approvingCommittee{})
 
 	_, err := ctrl.Run(context.Background(), Config{
 		Description: "动量策略", MaxTries: 1, StartDate: "2026-10-30",

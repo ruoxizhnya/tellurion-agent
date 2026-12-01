@@ -37,6 +37,11 @@ const (
 	SourceMemory EvidenceSource = "memory"
 	// SourceHumanDecision 是人类裁决记录。
 	SourceHumanDecision EvidenceSource = "human_decision"
+	// SourceFactor 是因子证据（因子的假设来源 / 候选实际使用的因子与指标）。
+	//
+	// 它单列而不并进 SourceMarketData：行情读面回答「数据有没有」，因子账本回答
+	// 「这个因子凭什么该有效」。把两者混成一个来源，结论里就看不出差别了。
+	SourceFactor EvidenceSource = "factor"
 
 	// SourceModelClaim 是模型自述 —— 显式登记**不是**证据。
 	//
@@ -53,6 +58,7 @@ var evidenceSources = map[EvidenceSource]bool{
 	SourceMarketData:    true,
 	SourceMemory:        true,
 	SourceHumanDecision: true,
+	SourceFactor:        true,
 }
 
 // Evidence 是一条可追溯的证据引用。

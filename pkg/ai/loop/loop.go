@@ -110,10 +110,11 @@ type RunResult struct {
 	// 其「最优」的可信度完全不同。
 	Stopped StopReason
 	Best    *Attempt // 没有一次成功时为 nil
-	// Admission 记录本轮是否过了交易委员会的证据门槛（V-41 P3）。
+	// Admission 是本轮交易委员会的准入结果（V-41 P3）。
 	//
-	// 没给辩论结论时它是 Skipped=true —— 「这次没门槛」本身必须可见，
-	// 不能靠不写字段来暗示。
+	// 它在**跑完之后**由委员会依据本轮产物给出：三态之一（通过 / 拒绝 / 未开会），
+	// 必填。没有它、或它不是 AdmissionPassed，这一轮的结果都不算交付 ——
+	// 「没开会」永远不等于「通过」。
 	Admission *Admission `json:"admission,omitempty"`
 }
 
@@ -141,13 +142,6 @@ type Config struct {
 	// 名单取的，这些对整轮探索都一样。所以由调用方（handler）给一次，
 	// 而不是控制器自己猜。留空 = 偏差维未评估（会在质疑清单里明说）。
 	Bias validation.BiasInput
-
-	// Debate 是本轮方向对应的交易委员会结论（V-41 P3 的证据门槛）。
-	//
-	// nil = 本轮没有委员会结论，门槛未启用（Admission.Skipped 会如实记下）。
-	// 给了就必须过：没证据、角色越界、有未解分歧、或结论为反对，一律拒绝
-	// 开跑 —— 门槛是「不许跑」而不是「跑了给个提示」。
-	Debate *debate.Conclusion
 
 	// OnAttempt 在每次尝试结束后调用（P1-3）。成功失败都会调。
 	//
@@ -180,6 +174,11 @@ type Controller struct {
 	runner   TryRunner
 	backtest pipeline.BacktestRunner
 	proposer Proposer
+	// committee 是本轮跑完后开会的交易委员会（V-41 P3）。
+	//
+	// 默认装配 `debate.Committee`（按真实产物投票的规则委员会）。nil = 未装配：
+	// Run 直接报「未装配」，一次都不跑 —— 没有委员会就没有「通过」可言。
+	committee Committee
 	// counter 是本轮已落库计数的来源。nil = 只用内存 seq（未连库的测试形态）。
 	// 生产装配必须接上，否则重启后的多重检验校正会把分母算小。
 	counter TrialCounter
@@ -198,8 +197,24 @@ type Controller struct {
 
 // NewController 构造控制器。backtest 可以为 nil，此时 pipeline 会跳过回测
 // 阶段（用于只想看配置生成、不想真跑的场景）。
+//
+// 委员会默认装配 `debate.Committee`：它是按本轮真实产物投票的规则委员会，
+// 不是橡皮图章。要换实现（含测试替身）用 WithCommittee；置 nil 会让 Run
+// 以「未装配」失败 —— 那是刻意的，别为了让调用方少写一行就放行。
 func NewController(runner TryRunner, proposer Proposer, backtest pipeline.BacktestRunner) *Controller {
-	return &Controller{runner: runner, proposer: proposer, backtest: backtest}
+	return &Controller{
+		runner:    runner,
+		proposer:  proposer,
+		backtest:  backtest,
+		committee: debate.Committee{},
+	}
+}
+
+// WithCommittee 换掉本轮的交易委员会。nil 合法 = 显式声明未装配，
+// Run 会报 ErrCommitteeNotWired 而不是静默放行。
+func (c *Controller) WithCommittee(committee Committee) *Controller {
+	c.committee = committee
+	return c
 }
 
 // WithTrialCounter 接上持久化计数来源（nil 合法，回退到内存 seq）。
@@ -298,14 +313,12 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 	}
 
 	out := &RunResult{RunID: cfg.RunID, Stopped: StopExhausted}
-	// V-41 P3：先过委员会证据门槛，再决定跑不跑。
+	// V-41 P3：先确认委员会装配了。
 	//
-	// 判定放在任何一次尝试之前：门槛没过的方向一次都不该试 —— 「先跑几次
-	// 看看」本身就是用算力投票，而不是用证据。
-	adm := DebateGate{}.Admit(cfg.Debate)
-	out.Admission = &adm
-	if !adm.Passed {
-		return out, &GateRejection{Topic: cfg.Description, Reasons: adm.Reasons}
+	// 这一条与「证据不足」分开：未装配是装配缺陷，必须报出来而不是落成一次
+	// 正常评审 —— 没有委员会，「通过」这个词就没有主语。
+	if c.committee == nil {
+		return nil, &CommitteeNotWiredError{Topic: cfg.Description}
 	}
 	// 「试了多少次」从库里重新读一遍，而不是从 0 开始数。进程重启后 seq 会
 	// 归零，但实验行还在 —— 拿内存 seq 当分母会把多重检验校正算得过于乐观。
@@ -450,6 +463,30 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		if cfg.OnAttempt != nil {
 			cfg.OnAttempt(a)
 		}
+	}
+
+	// 一次尝试都没跑（例如开跑前就被叫停）：没有可评审的产物，不开会。
+	//
+	// 这里记「未开会」而不是「通过」：没有结果可交付，也没有结论可下。它与
+	// 「证据不足被拒」不同 —— 后者跑了但产物回查不到。
+	if len(out.Tries) == 0 {
+		adm := DebateGate{}.Admit(nil)
+		adm.Reasons = []string{"本轮没有产生任何尝试（开跑前被叫停），没有可评审的产物"}
+		out.Admission = &adm
+		return out, nil
+	}
+
+	// V-41 P3：跑完之后再开会 —— 委员会读的是本轮**已产出**的产物。
+	//
+	// 为什么不在开跑前判：开跑时还没有回测、没有裁决、没有因子证据，那时要求的
+	// 「证据齐全」只能靠开跑前的参数估计冒充，或者把每一条新方向都拒掉。委员会
+	// 审的是这一轮的交付物，所以它在交付前开会；拒绝的是结果，不是事实（Tries
+	// 照旧留在 out 里，可回查）。
+	conclusion := c.committee.Convene(buildDocket(cfg, out))
+	adm := DebateGate{}.Admit(conclusion)
+	out.Admission = &adm
+	if !adm.Passed() {
+		return out, &GateRejection{Topic: cfg.Description, Reasons: adm.Reasons}
 	}
 
 	return out, nil

@@ -77,7 +77,7 @@ func backtestFromReturns(returns []float64) *domain.BacktestResult {
 func TestLoop_RedundancyUsesPriorAttempts(t *testing.T) {
 	runner := &correlatedTryRunner{base: deterministicSeries(300, 4242)}
 
-	out, err := NewController(runner, stepProposer{}, nil).Run(context.Background(), Config{MaxTries: 4})
+	out, err := NewController(runner, stepProposer{}, nil).WithCommittee(approvingCommittee{}).Run(context.Background(), Config{MaxTries: 4})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}

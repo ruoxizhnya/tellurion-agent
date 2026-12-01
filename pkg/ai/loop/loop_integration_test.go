@@ -64,7 +64,7 @@ func TestRun_RealPipelineAndRealDB(t *testing.T) {
 	space := &search.SearchSpace{Params: []search.ParamDef{
 		{Name: "lookback_days", Type: "int", Min: 10, Max: 60},
 	}}
-	ctrl := NewController(p, NewTPEProposer(space, 42), &stubBacktest{})
+	ctrl := NewController(p, NewTPEProposer(space, 42), &stubBacktest{}).WithCommittee(approvingCommittee{})
 
 	const tries = 5
 	out, err := ctrl.Run(ctx, Config{
@@ -133,7 +133,7 @@ func TestRun_DifferentParamsProduceDifferentConfig(t *testing.T) {
 	space := &search.SearchSpace{Params: []search.ParamDef{
 		{Name: "lookback_days", Type: "int", Min: 10, Max: 60},
 	}}
-	ctrl := NewController(p, NewTPEProposer(space, 42), &stubBacktest{})
+	ctrl := NewController(p, NewTPEProposer(space, 42), &stubBacktest{}).WithCommittee(approvingCommittee{})
 
 	out, err := ctrl.Run(context.Background(), Config{
 		RunID: "cfg-variety", Description: "做一个动量策略", MaxTries: 6,

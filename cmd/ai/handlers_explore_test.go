@@ -138,6 +138,28 @@ func TestExploreHandler_StartRunsToCompletion(t *testing.T) {
 	require.NotNil(t, st.BestSeq)
 	assert.Equal(t, 2, *st.BestSeq, "Sharpe 递增，最优应是最后一次")
 	assert.Equal(t, []int{0, 1, 2}, tr.seen())
+
+	// V-41 P3 生产接线：生产路径必须带委员会结论，且「跳过」不得出现在这里。
+	require.NotNil(t, st.Admission, "生产路径必须带委员会结论")
+	assert.Equal(t, loop.AdmissionPassed, st.Admission.State)
+	assert.False(t, st.Admission.Skipped(), "生产路径上「跳过」必须为 false")
+	assert.NotEmpty(t, st.Admission.Evidence, "准入结果要能追到结论引用的证据")
+}
+
+// TestExploreHandler_CommitteeNotWired：没有委员会就明确报「未装配」，
+// 不是静默开跑 —— 「没有委员会」不等于「没有意见」。
+func TestExploreHandler_CommitteeNotWired(t *testing.T) {
+	h := NewExploreHandler(&fakeExploreRunner{}, nil).WithCommittee(nil)
+	r := newExploreRouter(h)
+
+	w := postJSON(r, "/api/explore/runs", `{"description":"做一个动量策略","max_tries":1}`)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "未装配")
+
+	h.mu.Lock()
+	n := len(h.runs)
+	h.mu.Unlock()
+	assert.Zero(t, n, "未装配时不该注册任何 run")
 }
 
 // TestExploreHandler_StopMidway：叫停要真的停 —— 这是观察页那个按钮的意义。
