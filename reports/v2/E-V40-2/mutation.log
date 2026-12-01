@@ -1,0 +1,48 @@
+E-V40-2 · Skill 契约与产物 schema（V-40 · I-V40.P1，宿主执行入口）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/skill -run TestSkillSpec -v
+    go test ./pkg/ai/skill -run TestSkillRunHost -v
+
+实测（2026-12-01，提交 211903e）
+    TestSkillSpec 11 子用例全绿：合法声明通过 / 缺 Name·Version·Tool 分别点名拒绝 /
+    输入与锁定参数同名拒绝 / 输入重名·空名·未知类型拒绝 / 锁定参数 nil 拒绝 /
+    产物 schema 必须是非空 object（非 object、空字段、未知类型、重名字段各一条）/
+    绑定未审计（admin 级）工具拒绝 / 无锁定参数无输入的技能也合法。
+    TestSkillRunHost 14 子用例全绿：锁定参数与输入合成后进入注册表、产物过 schema；
+    覆盖锁定参数 ⇒ 拒绝且工具调用计数 0（先断言没执行，再断言错误）；
+    未知输入 ⇒ ErrInvalidArgs 且不执行；技能名/版本不匹配拒绝（版本与结果绑定）；
+    缺 RunID / ModelVersion 拒绝；工具失败原样返回并记 error 审计；
+    产物缺字段/类型不符/非对象 ⇒ output_invalid；拒绝路径也留证；
+    审计写不进去 ⇒ 结果不交付；可执行载荷在工具前被注册表闸门拒绝（技能不旁路）。
+    包覆盖 92.0%（`go test ./pkg/ai/skill -cover`）。
+
+边界（写进代码与 docs/dataflow.md）：
+    契约只在 agent 内部成立 —— contracts 无 SkillSpec/SkillRun，core 回测入口不收
+    locked_params（I-V40.P2 ⏸），analytics 无 SkillReport（I-V40.P4 ⏸）。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40 HEAD`，HEAD=211903e）
+
+  B · pkg/ai/skill/host.go 的 Invoke：删掉产物 schema 校验三行
+      （`if err := spec.validateOutput(output); err != nil { ... }`）
+      go test ./pkg/ai/skill -run TestSkillRunHost -count=1
+      ⇒ FAIL：
+          --- FAIL: TestSkillRunHost/产物缺字段/类型不符/非对象_⇒_output_invalid/缺字段
+              Error: An error is expected but got nil.
+          --- FAIL: TestSkillRunHost/产物缺字段/类型不符/非对象_⇒_output_invalid/类型不符
+      MUTATION_B_EXIT=1（非 0）
+
+  还原（`git checkout -- pkg/ai/skill/host.go`）与哈希：
+      host.go 改动前 SHA256 = 5C57859F4CBDE1FF7A5FE648BF585FCC9EAF6BBF5F379334223001F5A15769C1
+      host.go 还原后 SHA256 = 5C57859F4CBDE1FF7A5FE648BF585FCC9EAF6BBF5F379334223001F5A15769C1
+      两处 SHA256 **逐字节一致**（byte-identical）。
+
+  复绿：
+      go test ./pkg/ai/skill -run TestSkillRunHost -count=1
+      ok  	tellurion-agent/pkg/ai/skill	0.053s
+      RESTORED_B_EXIT=0（exit 0）
+
+结论
+    「产物缺字段即失败」不是一句注释：去掉校验立刻红，还原立刻绿；
+    锁定参数覆盖与注册表闸门两条由工具调用计数 0 直接钉住（拒绝发生在执行之前）。

@@ -1,0 +1,44 @@
+E-V40-4 · 技能调用审计（V-40 · I-V40.P6）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/aistore -run TestSkillAudit -v
+    go test ./pkg/ai/skill -run TestSkillRunHost -v
+    TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable \
+      go test ./pkg/aistore -run TestStore_RecordSkillRun_Integration -v
+
+实测（2026-12-01，提交 e78fd59 + 211903e）
+    库侧：TestSkillAudit 3 子用例（outcome 词表闭合 / 缺 skill_name·run_id 写库前拒绝 /
+    枚举外 outcome 点名取值）+ TestSkillAuditTable_Declared（列清单与自持登记）。
+    宿主侧：TestSkillRunHost 的「成功路径写 ok 行（指纹/摘要/工具/数据版本/模型版本）」、
+    「拒绝路径也留证（rejected / spec_invalid）」、「工具失败记 error 行且无产物摘要」、
+    「审计写不进去 ⇒ 结果不交付（ErrSkillAuditUnavailable）」。
+    真库腿（隔离栈 tellurion-next-pg-1，127.0.0.1:15432）：PASS —— ok 行与
+    output_invalid 行各落一行，started_at 按调用方给的时刻，工具与版本列原样落库。
+    表结构实测：information_schema 查得 fingerprint / inputs_digest / output_digest
+    为 `character varying(64)`（**不是 CHAR(64)**：CHAR 会把空串补成 64 个空格，
+    读面就会看到「有摘要但没内容」的假证据），tool 为 `character varying(100)`。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40 HEAD`，HEAD=211903e）
+
+  D · pkg/ai/skill/host.go 的 Invoke：工具失败分支改成直接 `return nil, callErr`
+      （跳过审计写入）
+      go test ./pkg/ai/skill -run TestSkillRunHost -count=1
+      ⇒ FAIL：
+          --- FAIL: TestSkillRunHost/工具失败_⇒_原样返回并记_error_审计
+          --- FAIL: TestSkillRunHost/执行不绕过注册表闸门：可执行载荷在工具前被拒
+      MUTATION_D_EXIT=1（非 0）
+
+  还原（`git checkout -- pkg/ai/skill/host.go`）与哈希：
+      host.go 改动前 SHA256 = 5C57859F4CBDE1FF7A5FE648BF585FCC9EAF6BBF5F379334223001F5A15769C1
+      host.go 还原后 SHA256 = 5C57859F4CBDE1FF7A5FE648BF585FCC9EAF6BBF5F379334223001F5A15769C1
+      两处 SHA256 **逐字节一致**（byte-identical）。
+
+  复绿：
+      go test ./pkg/ai/skill -run TestSkillRunHost -count=1
+      ok  	tellurion-agent/pkg/ai/skill	0.053s
+      RESTORED_D_EXIT=0（exit 0）
+
+结论
+    「调用失败不丢审计」由失败分支直接钉住：改坏即红，还原即绿。
+    审计面缺省时宿主拒绝装配（NewHost(reg, nil) 报错），不存在「跑了但没留证」的口子。

@@ -1,0 +1,41 @@
+E-V40-3 · 版本与复现（V-40 · I-V40.P5；**仅复现性腿**）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/skill -run TestSkillRepro -v
+
+实测（2026-12-01，提交 211903e）
+    TestSkillRepro 7 子用例全绿：同输入重复调用同一指纹 / 参数插入顺序无关 /
+    输入变化改指纹 / 锁定参数变化改指纹（版本未变也一样）/ 模型版本变化改指纹 /
+    版本坐标缺失（Skill 名、版本、工具、模型）⇒ ErrNotReproducible /
+    金标向量固定（指纹 2b355763a231ca361e2498ac8cad492ed9bbb0a8e190c832573dae0db937cefa，
+    参数摘要 1e20eec84a9caad85f3660437c1e107121ba9ef159d9b5538b149e535d98ffad）。
+
+未覆盖（如实拆分，不合并声称）
+    E-V40-3 在设计里同时挂 `I-V40.P3`（宿主执行：队列/重试/告警，落点 orch
+    `internal/queue/worker.go`）。**宿主腿未覆盖**，登记为
+    `AGENT-V2-W5-SKILL-HOST-ORCH` ⏸（重开条件：orch 提供技能作业入队接口且
+    agent 暴露调用面）。本日志只覆盖 P5 的复现性腿。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40 HEAD`，HEAD=211903e）
+
+  C · pkg/ai/skill/version.go 的 BuildRepro：指纹规范化输入里删掉 `Model: run.ModelVersion`
+      go test ./pkg/ai/skill -run TestSkillRepro -count=1
+      ⇒ FAIL：
+          --- FAIL: TestSkillRepro/模型版本变化_⇒_指纹变化
+          --- FAIL: TestSkillRepro/金标向量：同一份声明与输入的指纹固定
+      MUTATION_C_EXIT=1（非 0）
+
+  还原（`git checkout -- pkg/ai/skill/version.go`）与哈希：
+      version.go 改动前 SHA256 = DDAC8E509EA405F3CED576B9335241D34BF86AF8DABDDCEBACDACA795F76F41B
+      version.go 还原后 SHA256 = DDAC8E509EA405F3CED576B9335241D34BF86AF8DABDDCEBACDACA795F76F41B
+      两处 SHA256 **逐字节一致**（byte-identical）。
+
+  复绿：
+      go test ./pkg/ai/skill -run TestSkillRepro -count=1
+      ok  	tellurion-agent/pkg/ai/skill	0.052s
+      RESTORED_C_EXIT=0（exit 0）
+
+结论
+    「模型版本进指纹」是可验证事实：删掉即红（两条子用例），还原即绿；
+    金标向量同时钉住规范化口径，改口径必须被显式看见。

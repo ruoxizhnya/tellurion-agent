@@ -17,6 +17,9 @@ period: 2026-12
 | `V-39 · I-V39.P2`（E-V39-2） | 工具入参 schema 校验，点名字段/期望/收到 | 2026-12-01 | `c643e46` | [E-V39-2](../../reports/v2/E-V39-2/mutation-agent.log) |
 | `V-39 · I-V39.P3`（E-V39-1） | capability：工具/路径/数据域/限额，越权一律拒绝 | 2026-12-01 | `ca88929` | [E-V39-1](../../reports/v2/E-V39-1/mutation-agent.log) |
 | `V-39 · I-V39.P5`（E-V39-4） | 调用审计闸门 + `ai.mcp_tool_calls` 落库 | 2026-12-01 | `fabed94` | [E-V39-4](../../reports/v2/E-V39-4/mutation-agent.log) |
+| `V-40 · I-V40.P1`（E-V40-2） | 技能契约 + 宿主执行入口（`pkg/ai/skill`） | 2026-12-01 | `211903e` | [E-V40-2](../../reports/v2/E-V40-2/mutation.log) |
+| `V-40 · I-V40.P5`（E-V40-3） | 版本与复现指纹（skill/工具/模型/参数） | 2026-12-01 | `211903e` | [E-V40-3](../../reports/v2/E-V40-3/mutation.log) |
+| `V-40 · I-V40.P6`（E-V40-4） | 技能审计 `ai.skill_runs`（成败都记） | 2026-12-01 | `e78fd59`（表/写入口）+ `211903e`（宿主侧） | [E-V40-4](../../reports/v2/E-V40-4/mutation.log) |
 
 ---
 
@@ -99,3 +102,27 @@ period: 2026-12
 - **③ 判据**：`go test ./pkg/ai -run TestMCPAudit -v`（8 子用例全绿）；真库腿 `TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable go test ./pkg/aistore -run TestStore_RecordMCPToolCall_Integration -v`（隔离栈 `tellurion-next-pg-1` 实跑 PASS）。
 - **④ 裁决与约束**：`outcome` 是闭合词表（`ok｜error｜denied｜unsupported｜quota_rejected`），Go 侧先判再写库，不把 CHECK 违例丢给调用方；只落入参 SHA-256 摘要（不可 JSON 化的值标 `<unhashable>`，不伪造哈希）；限额用 `pkg/ai.Limiter` 的 token bucket（burst = 每分钟配额），超限在到达工具前阻断。
 - **⑤ 证据**：`reports/v2/E-V39-4/mutation-agent.log`（调用失败时提前 return 跳过审计 ⇒ 红，`MUTATION_D_EXIT=1`；还原 `RESTORED_D_EXIT=0`）；真库表结构实测见同文件。
+
+### `V-40 · I-V40.P1` · 技能契约与宿主执行入口 ✅ 2026-12-01（`211903e`）
+
+- **① 目标**：把「正确调用回测/诊断」固化成不可偷改的声明式契约：调用方只能给允许变化的输入，覆盖锁定参数即失败；Skill 不承载计算，执行仍走既有闸门；产物缺字段即失败。
+- **② 落点**：`pkg/ai/skill/spec.go`（`SkillSpec` / `Validate` / `composeArgs` / 产物类型校验）、`pkg/ai/skill/run.go`（`SkillRun` / `LockedParamError`）、`pkg/ai/skill/host.go`（`Host.Invoke` 的执行顺序与拒绝语义）；`pkg/ai/tools/schema.go` 增 `KnownParamType`（技能声明复用同一套入参类型词汇）；`docs/dataflow.md` / `docs/ARCHITECTURE.md` 同步。
+- **③ 判据**：`go test ./pkg/ai/skill -run TestSkillSpec -v`（11 子用例）与 `-run TestSkillRunHost -v`（14 子用例）全绿；覆盖锁定参数时断言**工具调用计数 0**（先断言没执行，再断言错误）。
+- **④ 裁决与约束**：契约是**仓内契约**，不带跨仓 wire 语义 —— contracts 无 `SkillSpec`/`SkillRun`，core 入口不收 `locked_params`（`I-V40.P2` ⏸），analytics 无 `SkillReport`（`I-V40.P4` ⏸）。绑定未登记/管理级工具在声明期拒绝（`tools.Classify` 的 fail-closed 口径不外扩成放行）。执行只经 `tools.Registry.Execute`，因此载荷闸门与入参 schema 原样生效（有用例断言载荷命中时工具未执行）。
+- **⑤ 证据**：`reports/v2/E-V40-2/mutation.log`（去掉产物 schema 校验 ⇒ 红，还原复绿，前后 SHA256 逐字节一致）。
+
+### `V-40 · I-V40.P5` · 版本与复现 ✅ 2026-12-01（`211903e`）
+
+- **① 目标**：Skill 版本与结果绑定，同输入重复调用一致；缺版本坐标时不可复现。
+- **② 落点**：`pkg/ai/skill/version.go`（`BuildRepro` / `Repro` / `canonicalHash` / `digestOf`）；`pkg/ai/skill/version_test.go`。
+- **③ 判据**：`go test ./pkg/ai/skill -run TestSkillRepro -v`（7 子用例：同输入同指纹、字典序无关、输入/锁定参数/模型版本变化都改指纹、缺坐标报 `ErrNotReproducible`、金标向量固定）。
+- **④ 裁决与约束**：指纹覆盖 skill/版本/工具/模型/参数摘要，参数按 JSON 键序规范化；缺任一坐标返回错误而不是凑一个哈希（一份没有坐标的哈希看起来像证据，实际无法重跑）。`E-V40-3` 的**宿主腿**（orch 队列重试/告警）未覆盖，登记在 `AGENT-V2-W5-SKILL-HOST-ORCH` ⏸。
+- **⑤ 证据**：`reports/v2/E-V40-3/mutation.log`（指纹去掉模型版本 ⇒ 红，还原复绿，前后 SHA256 逐字节一致）。
+
+### `V-40 · I-V40.P6` · 技能审计 ✅ 2026-12-01（`e78fd59` 表与写入口 + `211903e` 宿主侧）
+
+- **① 目标**：技能调用的输入/产物/工具/数据版本/模型版本可追溯；审计缺失时结果不算交付。
+- **② 落点**：`pkg/aistore/skill_audit.go`（`SkillRunRecord` / `RecordSkillRun` / outcome 词表）、`pkg/aistore/schema.go` 新增自持表 `ai.skill_runs`（登记 `agentOwnedTables`）、真库腿 `skill_audit_integration_test.go`；`pkg/ai/skill/host.go` 的 `writeRecord`；`docs/db-schema.md` 同步。
+- **③ 判据**：`go test ./pkg/aistore -run TestSkillAudit -v` 与 `-run TestStore_RecordSkillRun_Integration -v`（`TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable`，隔离栈 `tellurion-next-pg-1` 实跑 PASS）；`go test ./pkg/ai/skill -run TestSkillRunHost -v` 覆盖「拒绝路径也留证」「审计写不进去结果不交付」。
+- **④ 裁决与约束**：outcome 闭合词表（`ok｜error｜rejected｜spec_invalid｜output_invalid`），Go 侧先判再写库；只落摘要与版本坐标，不落原文；`tool` 是**绑定**执行体（被拒绝时也记），不是成功调用流水；`data_version` 空 = 未登记；摘要列用 `VARCHAR(64)`（`CHAR` 会把空串补成空格，形成「有摘要无内容」的假证据）。
+- **⑤ 证据**：`reports/v2/E-V40-4/mutation.log`（调用失败时提前 return 跳过审计 ⇒ 红，还原复绿，前后 SHA256 逐字节一致）。
