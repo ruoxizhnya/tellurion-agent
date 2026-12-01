@@ -1,0 +1,54 @@
+E-V40-5 · 真栈一轮（锁声明面）
+
+镜像与代码坐标
+    agent 仓 HEAD            c2f9ca76122948d6c86125bec1452dbc90235e49
+                             （feat(ai): 锁定口径进策略产物声明面…）
+    镜像 tag                 tellurion-ai-service:realauth
+    镜像 ID                  sha256:a6387bcc5ed3166ea6392a1c9d52bafff64aea83a1239811a07270d41dc189af
+    构建时间                 2026-12-01T07:35:06Z
+    构建命令                 docker compose -p tellurion-realauth -f docker-compose.yml \
+                               -f deploy/compose/real-auth.override.yml --env-file <临时env> \
+                               build ai-service
+                            然后 up -d --no-deps --force-recreate ai-service（healthy）
+
+本轮验证的是哪条声明
+    验证对象：**锁定口径声明面（候选 A）** —— YAML 派生锁 + 指纹 + 创建期闸门。
+    镜像里同时含有并行会话的「出网声明」改动（同一 worktree 构建，无法只装一半）。
+    因此归因写死在这里：本轮的终态只证明锁声明这条腿；出网声明不借这份证据。
+    请求描述在本机 PowerShell 下被转码成问号（causal 维度如实记为「乱码」），
+    与锁无关，也不影响本轮的判据。
+
+请求
+    POST http://127.0.0.1:9086/api/explore/runs
+    body: description / max_tries=1 / start_date=2026-10-01 / end_date=2026-11-13
+          / stock_pool=["csi300"] / seed=42
+    run_id                   7ec1764e-02da-4b1e-8bf0-2fd44be837fb
+
+终态（GET /api/explore/runs/{run_id}）
+    running=false   stopped=exhausted   attempts=1
+    attempt: seq=0 experiment_id=15 ok=true sharpe=0.13065640963759767
+    admission.state=passed  verdict=support  evidence=3
+    （statistical 维度判 blocking：p=0.966 —— 这是「结果不显著」的研究结论，
+      不是链路失败；本次要证的是锁声明生效，链路已到终态）
+
+库内证据（ai.experiments id=15）
+    status            completed
+    strategy_name     momentum_20d
+    created_at        2026-12-01 07:35:52.976392+00
+    finished_at       2026-12-01 07:38:38.644123+00
+    params.locked_params   {"fill_timing":"next_open","slippage_rate":0.001,"commission_rate":0.0003}
+    params.lock_fingerprint deea2461e2bc3db3ee30f7807f416d130a87183e6cd9759f5f07eb3d16e0d9e2
+    params.strategy_version 18d06bc1a756fc07ec34f03df1a6dc04117d437b60c374b24d18625648f1c561
+
+对照（同一栈、修复前的 id=14）
+    status failed
+    error  平台配置错误（client.RunBacktest）：core 以 400 params_unlocked 拒绝：
+           locked_params is required — a run without locked parameters cannot be
+           treated as a reproducible result
+    ⇒ 同一条链路，14 号因为**根本没带锁**被 core 拒，15 号带上了由 YAML 派生的锁
+      并跑完到终态；两者的差别就是本次改动。
+
+未覆盖
+    - 真栈上的 drift 拒绝（改 YAML 锁值）只在单测里验证：真栈要复现得在同一
+      pipeline 实例里连跑两次同策略同版本、只改 YAML 的 backtest 段，探索请求
+      没有这条入口（每次请求重新构造 pipeline）。跨进程绑定表尚未建。
