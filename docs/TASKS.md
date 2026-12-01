@@ -141,7 +141,27 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 
 > **不立项**：① **可选 Python / 向量粗筛** —— `ADR-042` 已生效（2026-11-30 授权代裁），边界已定（只读、只有淘汰权、5% 对照组、淘汰率闸），但**启用触发条件未满足**：D11 要求「单轮候选数 × 单候选精验成本 > 预算 50% 且连续 3 轮」或「同一 `dataset_snapshot_hash` 被 ≥2 run / ≥2 研究任务引用」，今天两条都没有实测证据。满足任一条件时**另立单**（不得以"补充说明"挂在本节）。② **旁路 challenger（P2b）** —— 未触发（需 P2a 通过 + 动态选包 ADR Accepted）。
 
-**其余无未做 / 挂起 / 外部依赖项**（截至 2026-11-30；档 2 `AGENT-S2-HYPOTHESIS-SOURCE` ⏸ 维持挂起（2026-11-13 已裁决，等 S1 出口），`AGENT-COPILOT-WORKING-DIR` ⛔ 维持）。已收口单的正文、验收与施工记录全部在归档文件里；新增工作一律另立单，不得以「补充说明」形式挂在本节。
+### AGENT-V2-V40-EXPLORE-LOCKED-PARAMS · 无人干预探索没有 `locked_params` 声明面，core 锁闸门之后每次回测恒 400 [P0] ⏸ 挂起（需裁决：锁的来源面）
+
+> 档 5（v2 门禁）· 来源：`tellurion:CORE-AGENT-BACKTEST-INITIAL-CAPITAL-DRIFT` 的真栈复验 —— 本金补齐后（`d7df2e3`）暴露的**下一道**门 · 跨仓：core 闸门已落（`tellurion:CORE-V2-V40-LOCKED-PARAMS-ENTRY`，`754cfd9`），本仓是消费方
+
+- **① 判定**：core 自 `754cfd9` 起对 `POST /api/backtest` 强制 `locked_params`（缺块 ⇒ 400 `params_unlocked`，不执行、不落库）。本仓探索链路 `handler → loop → pipeline.runBacktest → HTTPBacktestRunner.RunBacktestWithParams` **没有任何锁声明面**：`pkg/ai/loop`、`pkg/ai/pipeline`、`config/ai-service.yaml` 里都搜不到锁相关字段，YAML 的 `backtest:` 段只有 `commission_rate` / `slippage_rate`，没有 `fill_timing`。于是本金修好之后，无人干预探索的第一次回测就换成 `params_unlocked` —— 链路仍然一步都跑不下去。
+- **② 证据（2026-12-01，真鉴权隔离栈）**：
+  - `ai.experiments` 10（run `f32af4fa`，修复前基线）：`initial_capital 必填…得到 0`；同表 11/12/13（run `94b605e1` / `b527e832` / `c70bec66`，镜像分别按含本金改动的未提交工作树、`d7df2e3`、`d7df2e3`）：全部 `failed`，错误换成 `平台配置错误（client.RunBacktest）：回测请求体字段 locked_params —— core 以 400 params_unlocked 拒绝…`。
+  - 出网体取证（客户端临时打印 marshal 后的 body，抓完逐字还原并重建镜像）：`"end_date":"2026-11-13","initial_capital":1000000,"strategy_params":{…}` —— 本金在、锁**不在**。
+  - 同栈 core 探针（直接打 `POST /api/backtest`，只为确认口径与闸门顺序）：带 `locked_params`（`next_open`/`0.001`/`0.0003`）而**不带**本金 ⇒ 400 `initial_capital 必填…`（说明锁闸门在前、且这三值被接受）；带同一锁 + `initial_capital=1000000` ⇒ 200 且跑到终态 `invalid`（`portfolio_values` 全程现金 1e6）。⇒ core 侧无问题，缺的纯粹是本仓的声明面。
+- **③ 要求（三候选，需裁决）**：
+  - **A（推荐）**：YAML 即策略产物声明面 —— `pkg/ai/yaml` 的 `backtest` 段补 `fill_timing`（生成器落成显式声明，与 AD-3 本金的处理同形：未指定则写默认值进 YAML、人能审阅），pipeline 从 YAML 组装 `locked_params` 随请求下发。与校验链路 `ValidateWithDeclaration` 的声明来源（策略产物）一致，drift 由 core 逐键点名。
+  - **B**：探索请求 / 服务配置提供 run 级锁（类比 `DiscoveryConfig.LockedParams`），YAML 不承载口径。
+  - **C**：探索必须先有 Skill（`I-V40.P1`）才允许回测 —— 改造最大，且与「意图驱动探索」的产品形态冲突。
+- **④ 约束与非目标**：不得由 runner / 客户端代填锁值（写死 `next_open` 或费率就是又造一个兜底）；不改 core 闸门；不与本金修复混提交（两者的真栈证据必须分开）。
+- **⑤ 判据**：`go test ./pkg/ai/pipeline -run 'TestPipeline_.*LockedParams' -v` —— YAML 有声明 ⇒ 出网体带完整三键；缺任一键 ⇒ 不发请求并点名缺键；破坏验证 = 把锁值改成写死常量 ⇒ 用例红。真栈：一轮 explore 的 attempt 到 `completed`（或研究级 `invalid`），`ai.experiments` 有终态。
+- **⑥ 边界**：修在 `tellurion-agent`（`pkg/ai/yaml` + `pkg/ai/pipeline`；core 已有闸门，不改）。
+- **重开条件**：主任对 ③ 的 A/B/C 作出裁决（或授权按 A 代裁）后另立施工单；未裁决前本单不动代码。
+
+**其余无未做 / 挂起 / 外部依赖项**（截至 2026-12-01；档 2 `AGENT-S2-HYPOTHESIS-SOURCE` ⏸ 维持挂起（2026-11-13 已裁决，等 S1 出口），`AGENT-COPILOT-WORKING-DIR` ⛔ 维持，`AGENT-V2-V40-EXPLORE-LOCKED-PARAMS` ⏸ 待裁决）。已收口单的正文、验收与施工记录全部在归档文件里；新增工作一律另立单，不得以「补充说明」形式挂在本节。
+
+
 
 
 
