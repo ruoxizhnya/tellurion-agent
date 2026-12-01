@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+
+	"tellurion-agent/pkg/ai/diag"
 )
 
 // 入参 schema 校验（V-39.P2 / E-V39-2）。
@@ -49,29 +51,41 @@ const (
 	violationSchema = "schema"
 )
 
-func (v *SchemaViolation) Error() string {
+// diagnose 把违规记录折成统一的三要素错误（E-V29-2）：
+// 谁的问题 / 点名哪个字段 / 怎么修。
+//
+// 三种入参违规的 owner 都是「用户输入」；而「工具声明的类型本包不认识」是
+// **工具声明写错了**，owner 是平台配置 —— 让调用方照着它改入参永远改不好。
+func (v *SchemaViolation) diagnose() *diag.Error {
 	switch v.Reason {
 	case violationMissing:
-		return fmt.Sprintf(
-			"tools: 工具 %q 的入参缺少必填字段 %q（期望类型 %s）",
-			v.Tool, v.Field, v.Expected)
+		return diag.New(diag.OwnerUserInput, "tools.ValidateArgs",
+			fmt.Sprintf("工具 %q 的必填入参 %q", v.Tool, v.Field),
+			fmt.Sprintf("缺少必填字段（期望类型 %s）", v.Expected),
+			fmt.Sprintf("补上字段 %q（类型 %s）后重新调用", v.Field, v.Expected))
 	case violationType:
-		return fmt.Sprintf(
-			"tools: 工具 %q 的入参 %q 类型不符（期望 %s，收到 %s）",
-			v.Tool, v.Field, v.Expected, v.Got)
+		return diag.New(diag.OwnerUserInput, "tools.ValidateArgs",
+			fmt.Sprintf("工具 %q 的入参 %q", v.Tool, v.Field),
+			fmt.Sprintf("类型不符（期望 %s，收到 %s）", v.Expected, v.Got),
+			fmt.Sprintf("按声明类型 %s 传值后重新调用（当前收到 %s）", v.Expected, v.Got))
 	case violationUnknown:
-		return fmt.Sprintf(
-			"tools: 工具 %q 的入参 %q 不在契约里（允许的字段：%s）",
-			v.Tool, v.Field, v.Expected)
+		return diag.New(diag.OwnerUserInput, "tools.ValidateArgs",
+			fmt.Sprintf("工具 %q 的入参 %q", v.Tool, v.Field),
+			fmt.Sprintf("不在契约里（允许的字段：%s）", v.Expected),
+			fmt.Sprintf("删掉字段 %q 或改用允许的字段：%s", v.Field, v.Expected))
 	default:
-		return fmt.Sprintf(
-			"tools: 工具 %q 的参数 %q 声明了不支持的 schema 类型 %s",
-			v.Tool, v.Field, v.Expected)
+		return diag.New(diag.OwnerPlatform, "tools.ValidateArgs",
+			fmt.Sprintf("工具 %q 的参数 %q 的声明", v.Tool, v.Field),
+			fmt.Sprintf("声明了不支持的 schema 类型 %s", v.Expected),
+			"修正该 Tool 的 Parameters() 声明：类型只能是 string/[]string/float/int/bool")
 	}
 }
 
-// Unwrap 让调用方用 errors.Is(err, ErrInvalidArgs) 分类。
-func (v *SchemaViolation) Unwrap() error { return ErrInvalidArgs }
+func (v *SchemaViolation) Error() string { return v.diagnose().Error() }
+
+// Unwrap 把三要素错误与 ErrInvalidArgs 一起交出：
+// 前者给使用者看，后者给调用方做 errors.Is 分类。
+func (v *SchemaViolation) Unwrap() []error { return []error{v.diagnose(), ErrInvalidArgs} }
 
 // knownParamTypes 是本包支持的入参类型集合（与 tool.go 的注释一一对应）。
 var knownParamTypes = map[string]bool{

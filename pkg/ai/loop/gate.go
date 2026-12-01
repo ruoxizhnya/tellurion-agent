@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"tellurion-agent/pkg/ai/debate"
+	"tellurion-agent/pkg/ai/diag"
 )
 
 // ErrDebateGateClosed 是「辩论未过证据门槛」的分类哨兵。
@@ -68,13 +69,23 @@ type GateRejection struct {
 	Reasons []string
 }
 
-func (e *GateRejection) Error() string {
-	return fmt.Sprintf("loop: 辩论未过证据门槛，结果不予交付（议题 %q）：%s",
-		e.Topic, strings.Join(e.Reasons, "；"))
+func (e *GateRejection) Error() string { return e.diagnose().Error() }
+
+// diagnose 把门槛拒绝折成三要素错误（E-V29-2）。
+//
+// owner 是策略定义：被拒的是这一轮产出的交付物，不是调用方输入。修法按
+// 拒绝理由的类型给出 —— 缺证据就补证据，角色越界就查提案来源，未解分歧
+// 交给人裁；一句「重试」在这里是错的（同一份产物重跑，结论不会变）。
+func (e *GateRejection) diagnose() *diag.Error {
+	return diag.New(diag.OwnerStrategy, "loop.DebateGate",
+		fmt.Sprintf("议题 %q 的交付产物", e.Topic),
+		"辩论未过证据门槛，结果不予交付："+strings.Join(e.Reasons, "；"),
+		"按拒绝理由补齐证据（回测结果引用 / 验证裁决 / 因子证据）、复核角色越界与未解分歧后重跑委员会；修复前这一轮结果不得交付")
 }
 
-// Unwrap 让调用方用 errors.Is(err, ErrDebateGateClosed) 分类。
-func (e *GateRejection) Unwrap() error { return ErrDebateGateClosed }
+// Unwrap 同时交出三要素与分类哨兵：调用方用 errors.Is(err, ErrDebateGateClosed)
+// 分流，使用者读三要素文案。
+func (e *GateRejection) Unwrap() []error { return []error{e.diagnose(), ErrDebateGateClosed} }
 
 // DebateGate 是 I-V41.P3 的准入门槛：把辩论结论折成「这份结果能不能交付」。
 //

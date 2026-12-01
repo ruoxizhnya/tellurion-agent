@@ -22,12 +22,13 @@ package intent
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
+
+	"tellurion-agent/pkg/ai/diag"
 )
 
 // ErrDescriptionEncoding 表示 description 在入口就不可用：不是合法 UTF-8，
@@ -64,8 +65,11 @@ func ValidateDescriptionEncoding(text string) error {
 }
 
 func encodingError(reason string) error {
-	return fmt.Errorf("%w：%s；请把脚本/请求体保存为 UTF-8（无 BOM 时显式按 UTF-8 读取）后重试",
-		ErrDescriptionEncoding, reason)
+	return diag.WithCause(diag.OwnerUserInput, "intent.parse",
+		"字段 description",
+		"描述疑似非 UTF-8 编码或已被错误转码："+reason,
+		"把脚本/请求体保存为 UTF-8（无 BOM 时显式按 UTF-8 读取）后重试",
+		ErrDescriptionEncoding)
 }
 
 func isASCII(s string) bool {

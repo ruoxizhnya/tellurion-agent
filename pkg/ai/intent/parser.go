@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"tellurion-agent/pkg/ai"
+	"tellurion-agent/pkg/ai/diag"
 )
 
 // StrategyType represents the classification of strategy intent
@@ -105,7 +106,10 @@ func (p *Parser) Parse(ctx context.Context, description string) (*Intent, error)
 // 没有「未记录」这一档（不可见即不通过）。
 func (p *Parser) ParseDetailed(ctx context.Context, description string) (*Intent, Enhancement, error) {
 	if description == "" {
-		return nil, Enhancement{}, fmt.Errorf("description cannot be empty")
+		return nil, Enhancement{}, diag.New(diag.OwnerUserInput, "intent.parse",
+			"字段 description",
+			"描述为空，无法解析出策略意图",
+			"在请求体 description 里写一句策略描述（例如「20 日动量，沪深300」）后重试")
 	}
 	// DD-09 ①：编码问题必须在规则匹配之前判死 —— 乱码落到 default 分支
 	// 会变成「一个叫 custom_strategy 的可执行意图」，一路拖到 Stage 3 才炸。
@@ -344,10 +348,16 @@ func (i *Intent) setDefaults() {
 // validate checks if the intent is valid
 func (i *Intent) validate() error {
 	if i.RawText == "" {
-		return fmt.Errorf("raw text is required")
+		return diag.New(diag.OwnerUserInput, "intent.validate",
+			"字段 description",
+			"意图缺少原始描述文本（RawText 为空）",
+			"重新提交带 description 的解析请求；若来自模型输出，先检查模型返回是否为空")
 	}
 	if i.StrategyType == "" {
-		return fmt.Errorf("strategy type is required")
+		return diag.New(diag.OwnerPlatform, "intent.validate",
+			"字段 strategy_type",
+			"规则分类与模型输出都没有给出策略类型",
+			"检查 ruleBasedExtract 的分类分支与意图 prompt；调用方可显式指定 strategy_type 后重试")
 	}
 	return nil
 }

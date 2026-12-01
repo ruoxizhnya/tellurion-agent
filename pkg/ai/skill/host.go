@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"tellurion-agent/pkg/ai/diag"
 	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/aistore"
 )
@@ -144,7 +145,11 @@ func (h *Host) Invoke(ctx context.Context, spec SkillSpec, run SkillRun) (*Skill
 func (h *Host) enforceToolLock(spec SkillSpec) error {
 	tool, err := h.reg.Get(spec.Tool)
 	if err != nil {
-		return fmt.Errorf("%w：技能 %q 的执行体 %q 不在注册表里", ErrInvalidSpec, spec.Name, spec.Tool)
+		return diag.WithCause(diag.OwnerPlatform, "skill.enforceToolLock",
+			fmt.Sprintf("字段 SkillSpec.Tool（技能 %q）", spec.Name),
+			fmt.Sprintf("执行体工具 %q 不在注册表里", spec.Tool),
+			"先用 tools.Registry.Register 注册该工具，或改用已注册的工具名",
+			ErrInvalidSpec)
 	}
 	provider, ok := tool.(tools.LockedParamKeysProvider)
 	if !ok {
@@ -157,9 +162,11 @@ func (h *Host) enforceToolLock(spec SkillSpec) error {
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf(
-			"%w：技能 %q 调用的工具 %q 要求锁定参数 [%s]，但 SkillSpec.LockedParams 没有声明它们 —— 未锁定的调用不会被执行",
-			ErrSkillUnlocked, spec.Name, spec.Tool, strings.Join(missing, ", "))
+		return diag.WithCause(diag.OwnerStrategy, "skill.enforceToolLock",
+			fmt.Sprintf("字段 SkillSpec.LockedParams（技能 %q 调用的工具 %q）", spec.Name, spec.Tool),
+			fmt.Sprintf("缺少执行体要求的锁定参数 [%s] —— 未锁定的调用不会被执行", strings.Join(missing, ", ")),
+			"在 SkillSpec.LockedParams 里为这些键给出确定取值后重试",
+			ErrSkillUnlocked)
 	}
 	return nil
 }

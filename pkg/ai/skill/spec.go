@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	"tellurion-agent/pkg/ai/diag"
 	"tellurion-agent/pkg/ai/tools"
 )
 
@@ -49,15 +50,19 @@ type LockedParamError struct {
 	Param string
 }
 
-func (e *LockedParamError) Error() string {
-	return fmt.Sprintf(
-		"skill: 调用方试图覆盖技能 %q 的锁定参数 %q —— 锁定参数只能由技能声明给出，调用方入参不得包含它",
-		e.Skill, e.Param)
+func (e *LockedParamError) Error() string { return e.diagnose().Error() }
+
+func (e *LockedParamError) diagnose() *diag.Error {
+	return diag.New(diag.OwnerUserInput, "skill.composeArgs",
+		fmt.Sprintf("技能 %q 的入参 %q", e.Skill, e.Param),
+		"锁定参数只能由技能声明给出，调用方入参不得包含它",
+		fmt.Sprintf("从调用入参里删掉 %q（锁定值由 SkillSpec.LockedParams 提供）", e.Param))
 }
 
-// Unwrap 让调用方同时按 ErrLockedParamOverride 与 ErrInvalidRun 分类。
+// Unwrap 让调用方同时按 ErrLockedParamOverride 与 ErrInvalidRun 分类；
+// 三要素也挂在链上，供 diag.Validate 断言。
 func (e *LockedParamError) Unwrap() []error {
-	return []error{ErrLockedParamOverride, ErrInvalidRun}
+	return []error{e.diagnose(), ErrLockedParamOverride, ErrInvalidRun}
 }
 
 // SkillSpec 是一个技能声明（agent 内部契约，非 wire 形状）。
@@ -82,35 +87,53 @@ type SkillSpec struct {
 	Output       tools.OutputSchema
 }
 
+// specError 把声明期拒绝折成三要素错误（E-V29-2）：策略定义的问题、
+// 点名字段、给出下一步改法。cause 保留 ErrInvalidSpec 分类。
+func specError(subject, problem, remedy string) error {
+	return diag.WithCause(diag.OwnerStrategy, "skill.SkillSpec.Validate",
+		subject, problem, remedy, ErrInvalidSpec)
+}
+
 // Validate 校验声明的完整性。返回 nil 才可被宿主执行。
 //
 // 顺序固定（身份 → 执行体 → 输入 → 产物），同一份坏声明每次得到同一条
 // 拒绝原因，测试与审计都能稳定断言。
 func (s SkillSpec) Validate() error {
 	if strings.TrimSpace(s.Name) == "" {
-		return fmt.Errorf("%w：缺少技能名 Name", ErrInvalidSpec)
+		return specError("字段 SkillSpec.Name",
+			"技能名为空",
+			"在技能声明里填 Name（snake_case，例如 momentum_backtest）")
 	}
 	if strings.TrimSpace(s.Version) == "" {
-		return fmt.Errorf("%w：技能 %q 缺少 Version（版本缺失则结果不可复现）", ErrInvalidSpec, s.Name)
+		return specError("字段 SkillSpec.Version",
+			fmt.Sprintf("技能 %q 缺少 Version（版本缺失则结果不可复现）", s.Name),
+			"按语义化版本填写 Version（例如 1.0.0）")
 	}
 	if strings.TrimSpace(s.Tool) == "" {
-		return fmt.Errorf("%w：技能 %q 没有声明执行工具 Tool", ErrInvalidSpec, s.Name)
+		return specError("字段 SkillSpec.Tool",
+			fmt.Sprintf("技能 %q 没有声明执行工具 Tool", s.Name),
+			"填上已注册且非 admin 级的工具名（副作用分级见 pkg/ai/tools 的 sideeffect 表）")
 	}
 	// 未登记的工具按 tools.Classify 的 fail-closed 口径本身就是 admin 级：
 	// 技能不得把「没人审计过的工具名」包装成可执行能力。
 	if se := tools.Classify(s.Tool); se == tools.SideEffectAdmin {
-		return fmt.Errorf(
-			"%w：技能 %q 绑定的工具 %q 是 %s 级（未审计或管理级工具不得作为技能执行体）",
-			ErrInvalidSpec, s.Name, s.Tool, se)
+		return specError("字段 SkillSpec.Tool",
+			fmt.Sprintf("技能 %q 绑定的工具 %q 是 %s 级（未审计或管理级工具不得作为技能执行体）",
+				s.Name, s.Tool, se),
+			"换成已审计的非 admin 工具，或先为该工具补副作用分级并完成审计")
 	}
 
 	locked := make(map[string]struct{}, len(s.LockedParams))
 	for key, value := range s.LockedParams {
 		if strings.TrimSpace(key) == "" {
-			return fmt.Errorf("%w：技能 %q 的锁定参数里有空键", ErrInvalidSpec, s.Name)
+			return specError("字段 SkillSpec.LockedParams",
+				fmt.Sprintf("技能 %q 的锁定参数里有空键", s.Name),
+				"删掉空键或改成明确的参数名")
 		}
 		if value == nil {
-			return fmt.Errorf("%w：技能 %q 的锁定参数 %q 取值为 nil（锁定必须有确定取值）", ErrInvalidSpec, s.Name, key)
+			return specError(fmt.Sprintf("字段 SkillSpec.LockedParams.%s", key),
+				fmt.Sprintf("技能 %q 的锁定参数 %q 取值为 nil（锁定必须有确定取值）", s.Name, key),
+				fmt.Sprintf("为 %q 给出确定的锁定值（例如 slippage_rate: 0.001）", key))
 		}
 		locked[key] = struct{}{}
 	}
@@ -118,43 +141,58 @@ func (s SkillSpec) Validate() error {
 	seen := make(map[string]struct{}, len(s.Inputs))
 	for _, input := range s.Inputs {
 		if strings.TrimSpace(input.Name) == "" {
-			return fmt.Errorf("%w：技能 %q 的输入声明里有空名", ErrInvalidSpec, s.Name)
+			return specError("字段 SkillSpec.Inputs",
+				fmt.Sprintf("技能 %q 的输入声明里有空名", s.Name),
+				"为每个输入填 Name")
 		}
 		if _, dup := seen[input.Name]; dup {
-			return fmt.Errorf("%w：技能 %q 的输入 %q 重复声明", ErrInvalidSpec, s.Name, input.Name)
+			return specError(fmt.Sprintf("字段 SkillSpec.Inputs.%s", input.Name),
+				fmt.Sprintf("技能 %q 的输入 %q 重复声明", s.Name, input.Name),
+				"删掉重复的输入声明")
 		}
 		seen[input.Name] = struct{}{}
 		if _, isLocked := locked[input.Name]; isLocked {
-			return fmt.Errorf(
-				"%w：技能 %q 的输入 %q 与锁定参数同名 —— 锁定参数不允许被声明成可变输入",
-				ErrInvalidSpec, s.Name, input.Name)
+			return specError(fmt.Sprintf("字段 SkillSpec.Inputs.%s", input.Name),
+				fmt.Sprintf("技能 %q 的输入 %q 与锁定参数同名 —— 锁定参数不允许被声明成可变输入",
+					s.Name, input.Name),
+				fmt.Sprintf("把输入 %q 改名，或从 LockedParams 里移除该键", input.Name))
 		}
 		if !tools.KnownParamType(input.Type) {
-			return fmt.Errorf(
-				"%w：技能 %q 的输入 %q 声明了不支持的 schema 类型 %q",
-				ErrInvalidSpec, s.Name, input.Name, input.Type)
+			return specError(fmt.Sprintf("字段 SkillSpec.Inputs.%s.Type", input.Name),
+				fmt.Sprintf("技能 %q 的输入 %q 声明了不支持的 schema 类型 %q",
+					s.Name, input.Name, input.Type),
+				"改用 tools 支持的 5 种类型：string/[]string/float/int/bool")
 		}
 	}
 
 	if s.Output.Type != "object" {
-		return fmt.Errorf("%w：技能 %q 的产物 schema 必须是 object（收到 %q）", ErrInvalidSpec, s.Name, s.Output.Type)
+		return specError("字段 SkillSpec.Output.Type",
+			fmt.Sprintf("技能 %q 的产物 schema 必须是 object（收到 %q）", s.Name, s.Output.Type),
+			`把 Output.Type 改成 "object"，并在 Output.Fields 里声明产物字段`)
 	}
 	if len(s.Output.Fields) == 0 {
-		return fmt.Errorf("%w：技能 %q 没有声明任何产物字段 —— 「产物缺字段即失败」无从判定", ErrInvalidSpec, s.Name)
+		return specError("字段 SkillSpec.Output.Fields",
+			fmt.Sprintf("技能 %q 没有声明任何产物字段 —— 「产物缺字段即失败」无从判定", s.Name),
+			"至少声明一个产物字段（Name + Type）")
 	}
 	fields := make(map[string]struct{}, len(s.Output.Fields))
 	for _, field := range s.Output.Fields {
 		if strings.TrimSpace(field.Name) == "" {
-			return fmt.Errorf("%w：技能 %q 的产物字段有空名", ErrInvalidSpec, s.Name)
+			return specError("字段 SkillSpec.Output.Fields",
+				fmt.Sprintf("技能 %q 的产物字段有空名", s.Name),
+				"为每个产物字段填 Name")
 		}
 		if _, dup := fields[field.Name]; dup {
-			return fmt.Errorf("%w：技能 %q 的产物字段 %q 重复声明", ErrInvalidSpec, s.Name, field.Name)
+			return specError(fmt.Sprintf("字段 SkillSpec.Output.Fields.%s", field.Name),
+				fmt.Sprintf("技能 %q 的产物字段 %q 重复声明", s.Name, field.Name),
+				"删掉重复的产物字段声明")
 		}
 		fields[field.Name] = struct{}{}
 		if !knownOutputTypes[field.Type] {
-			return fmt.Errorf(
-				"%w：技能 %q 的产物字段 %q 声明了不支持的类型 %q",
-				ErrInvalidSpec, s.Name, field.Name, field.Type)
+			return specError(fmt.Sprintf("字段 SkillSpec.Output.Fields.%s.Type", field.Name),
+				fmt.Sprintf("技能 %q 的产物字段 %q 声明了不支持的类型 %q",
+					s.Name, field.Name, field.Type),
+				"改用 string/float/number/int/bool/[]string/array/object 之一")
 		}
 	}
 	return nil
@@ -184,16 +222,25 @@ func (s SkillSpec) composeArgs(inputs map[string]interface{}) (map[string]interf
 }
 
 // validateOutput 校验产物满足声明。所有声明字段都必填。
+//
+// 产物是执行体（工具 / 上游服务）交回来的，owner 记上游服务：
+// 让调用方去改产物是找不到人的。
 func (s SkillSpec) validateOutput(output map[string]interface{}) error {
 	for _, field := range s.Output.Fields {
 		value, present := output[field.Name]
 		if !present || value == nil {
-			return fmt.Errorf("%w：技能 %q 的产物缺少字段 %q（声明类型 %s）",
-				ErrOutputSchema, s.Name, field.Name, field.Type)
+			return diag.WithCause(diag.OwnerUpstream, "skill.validateOutput",
+				fmt.Sprintf("技能 %q 的产物字段 %q", s.Name, field.Name),
+				fmt.Sprintf("产物缺少字段（声明类型 %s）", field.Type),
+				fmt.Sprintf("让执行体在产物里补上字段 %q（类型 %s）后重试", field.Name, field.Type),
+				ErrOutputSchema)
 		}
 		if !matchesOutputType(field.Type, value) {
-			return fmt.Errorf("%w：技能 %q 的产物字段 %q 类型不符（声明 %s，收到 %s）",
-				ErrOutputSchema, s.Name, field.Name, field.Type, describeValue(value))
+			return diag.WithCause(diag.OwnerUpstream, "skill.validateOutput",
+				fmt.Sprintf("技能 %q 的产物字段 %q", s.Name, field.Name),
+				fmt.Sprintf("产物字段类型不符（声明 %s，收到 %s）", field.Type, describeValue(value)),
+				fmt.Sprintf("让执行体按声明类型 %s 返回字段 %q 后重试", field.Type, field.Name),
+				ErrOutputSchema)
 		}
 	}
 	return nil
@@ -316,14 +363,26 @@ func describeValue(v interface{}) string {
 func normalizeOutput(raw interface{}) (map[string]interface{}, error) {
 	payload, err := json.Marshal(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w：执行结果无法序列化成 JSON（%v）", ErrOutputSchema, err)
+		return nil, diag.WithCause(diag.OwnerUpstream, "skill.normalizeOutput",
+			"技能执行结果",
+			fmt.Sprintf("执行结果无法序列化成 JSON（%v）", err),
+			"让执行体返回可 JSON 序列化的产物对象后重试",
+			ErrOutputSchema)
 	}
 	var output map[string]interface{}
 	if err := json.Unmarshal(payload, &output); err != nil {
-		return nil, fmt.Errorf("%w：执行结果不是 JSON 对象（收到 %T）", ErrOutputSchema, raw)
+		return nil, diag.WithCause(diag.OwnerUpstream, "skill.normalizeOutput",
+			"技能执行结果",
+			fmt.Sprintf("执行结果不是 JSON 对象（收到 %T）", raw),
+			"让执行体返回 JSON 对象作为产物后重试",
+			ErrOutputSchema)
 	}
 	if output == nil {
-		return nil, fmt.Errorf("%w：执行结果是 null，不是产物对象", ErrOutputSchema)
+		return nil, diag.WithCause(diag.OwnerUpstream, "skill.normalizeOutput",
+			"技能执行结果",
+			"执行结果是 null，不是产物对象",
+			"让执行体返回非 null 的 JSON 对象后重试",
+			ErrOutputSchema)
 	}
 	return output, nil
 }

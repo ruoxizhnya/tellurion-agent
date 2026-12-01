@@ -7,6 +7,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"tellurion-agent/pkg/ai/debate"
+	"tellurion-agent/pkg/ai/diag"
 	"tellurion-agent/pkg/ai/validation"
 )
 
@@ -33,16 +34,25 @@ type CommitteeNotWiredError struct {
 	Topic string
 }
 
-func (e *CommitteeNotWiredError) Error() string {
+func (e *CommitteeNotWiredError) Error() string { return e.diagnose().Error() }
+
+func (e *CommitteeNotWiredError) diagnose() *diag.Error {
 	topic := strings.TrimSpace(e.Topic)
 	if topic == "" {
 		topic = "（未命名议题）"
 	}
-	return fmt.Sprintf("loop: 交易委员会未装配，拒绝开跑（议题 %q）：没有委员会就没有「通过」，上层必须拒绝或显式降级", topic)
+	// 未装配是平台配置的问题（装配处没接上），不是产物的问题：修法是去
+	// 装配处把委员会接上，而不是让这一轮「再跑一次」。
+	return diag.New(diag.OwnerPlatform, "loop.Run",
+		fmt.Sprintf("字段 loop.Controller.committee（议题 %q）", topic),
+		"交易委员会未装配，拒绝开跑：没有委员会就没有「通过」",
+		"在装配处调用 WithCommittee(debate.Committee{})（NewExploreHandler 默认已装配），或按「未装配」返回 503，不要静默放行")
 }
 
-// Unwrap 让调用方用 errors.Is(err, ErrCommitteeNotWired) 分类。
-func (e *CommitteeNotWiredError) Unwrap() error { return ErrCommitteeNotWired }
+// Unwrap 同时交出三要素与分类哨兵，errors.Is(err, ErrCommitteeNotWired) 照旧可用。
+func (e *CommitteeNotWiredError) Unwrap() []error {
+	return []error{e.diagnose(), ErrCommitteeNotWired}
+}
 
 // buildDocket 把本轮的**产物**折成委员会案卷。
 //
