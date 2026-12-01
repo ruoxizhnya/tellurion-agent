@@ -34,7 +34,7 @@ go test ./... -count=1
 
 覆盖：声明形状与精确匹配（协议/主机/端口三项任一不同即拒）、坏声明不参与匹配、未实现接口 ≠ 不受限、入参目标越界/相对地址拒绝、Registry 执行前拒绝且工具零执行、无许可/未声明/声明外三类拒绝、命中放行、留痕四要素（capability / tool / 目标 / 时刻）、工具吞掉错误仍留痕、留痕失败不把拒绝变成放行。
 
-## 3. 破坏验证（独立 worktree，HEAD=8662244〔M1–M3〕/ 72b67d9〔M4〕/ c5b47c8〔M5–M7〕）
+## 3. 破坏验证（独立 worktree，HEAD=8662244〔M1–M3〕/ 72b67d9〔M4〕/ c5b47c8〔M5–M7〕/ 51d7947〔M8〕）
 
 每条：改坏 → 复跑 → 复红退出码 → `git checkout -- .` 还原 → SHA256 与主工作树逐字节对照 → 复绿。
 
@@ -47,6 +47,9 @@ go test ./... -count=1
 | M5 | `handlers_tools.go`：无主体时编造 `http-tools:unknown`（伪造身份） | `TestToolCallerIdentity/enforced 且没有 claims 时不伪造主体`、`TestToolCallerIdentity_NoIdentityRefused` | 1 | `91E07F88…D15CC3` | 0 |
 | M6 | `handlers_tools.go`：执行时不绑 `WithNetworkCaller`（留痕缺主体） | `TestToolNetworkDenialIsAudited`（denied 行 0 条） | 1 | `91E07F88…D15CC3` | 0 |
 | M7 | `factor_client.go`：构造器不应用 `WithTransport`（工具侧 client 不挂闸门） | `TestWithTransport_AllToolFacingClients`、`TestTransportGuardDeniesUndeclared` | 1 | `C4D3AFCB…CB7F5E` | 0 |
+| M8 | `http_runner.go`：跳过别名解析直接打 core（删掉 data 腿） | `TestBacktestRunner_AliasResolutionHitsDataFirst`（第一步不是 data）、`TestBacktestRunner_DataFailureStopsBeforeCore` | 1 | `A814EE15…D03218` | 0 |
+
+**事故与修复（同仓并行会话）**：`fb53f42` 在提交 `cmd/ai/http_runner.go` 时误带入了另一路未提交的 `initial_capital` 5 行，导致该 commit 单独构建失败（依赖未提交的 `client.InitialCapitalFromContext`）。`51d7947` 已回退这 5 行、保留本条自己的出网声明，并在独立 worktree 核过 `go build ./...` 与两条顺序用例；远端 main 现为 `51d7947`。本条此后不再改 `pkg/ai/pipeline`、`pkg/ai/agents` 与 client 测试文件。
 
 M1/M4 分别对应交代单的两条反例：「未声明即放行」与「拒绝不留痕」；M2 对应「声明外的访问放过去」；M3 证明声明真的接在链路上（不绑许可 = 声明失效）。
 
