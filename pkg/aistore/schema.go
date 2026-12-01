@@ -49,6 +49,7 @@ var Tables = []string{
 	"ai.ai_costs",
 	"ai.explore_marks",
 	"ai.mcp_tool_calls",
+	"ai.skill_runs",
 }
 
 // statements is the execution truth: idempotent DDL, executed in order by
@@ -325,6 +326,36 @@ var statements = []string{
 		called_at   TIMESTAMPTZ  NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_mcp_tool_calls_caller ON ai.mcp_tool_calls(capability, called_at)`,
+
+	// skill_runs — V-40.P6（E-V40-4）：技能调用审计流水。
+	//
+	// 一行 = 一次调用尝试，**成败都记**（ok / error / rejected / spec_invalid /
+	// output_invalid）。被拒绝的调用（覆盖锁定参数、声明不合法）正是最需要
+	// 留证的一类，不随成功路径一起跳过。
+	//
+	// 只落摘要与版本坐标，不落原始入参 / 产物：审计要能追溯，不承担回放。
+	//   - tool 是技能**绑定**的执行体；被拒绝时也记，便于排障看出它想跑什么；
+	//   - data_version 为空 = 未登记（不填 0、不冒充版本）；
+	//   - fingerprint 为版本指纹（skill/版本/工具/模型/参数），空 = 拒绝发生在
+	//     复现坐标算出之前。
+	`CREATE TABLE IF NOT EXISTS ai.skill_runs (
+		id             BIGSERIAL PRIMARY KEY,
+		skill_name     VARCHAR(100) NOT NULL,
+		skill_version  VARCHAR(64)  NOT NULL DEFAULT '',
+		run_id         VARCHAR(64)  NOT NULL,
+		fingerprint    VARCHAR(64)  NOT NULL DEFAULT '',
+		inputs_digest  VARCHAR(64)  NOT NULL DEFAULT '',
+		output_digest  VARCHAR(64)  NOT NULL DEFAULT '',
+		tool           VARCHAR(100) NOT NULL DEFAULT '',
+		data_version   VARCHAR(128) NOT NULL DEFAULT '',
+		model_version  VARCHAR(128) NOT NULL DEFAULT '',
+		outcome        VARCHAR(24)  NOT NULL CHECK (outcome IN ('ok','error','rejected','spec_invalid','output_invalid')),
+		error_text     TEXT         NOT NULL DEFAULT '',
+		duration_ms    BIGINT       NOT NULL DEFAULT 0,
+		started_at     TIMESTAMPTZ  NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_skill_runs_skill ON ai.skill_runs(skill_name, started_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_skill_runs_run ON ai.skill_runs(run_id)`,
 }
 
 // Statements returns a copy of the DDL in execution order. Mutating the result

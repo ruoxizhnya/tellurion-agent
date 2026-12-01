@@ -48,6 +48,7 @@ var agentOwnedTables = map[string]string{
 	"ai.ai_costs":         "AGENT-LLM-BUDGET-GATE：P1-14 日成本表的真写者。core 从未落过该表（原设计也只有进程内 map），无 core 列可对拍。",
 	"ai.explore_marks":    "AGENT-EXPLORE-INTERVENTIONS：explore 结果流上的人工标记（derive/promote），轻量标注不是裁决。core 从未有过该表，无 core 列可对拍。",
 	"ai.mcp_tool_calls":   "V-39.P5（E-V39-4）：MCP 工具调用的审计流水（成败都记、只落入参摘要）。core 无 MCP 面，从未有过该表，无 core 列可对拍。",
+	"ai.skill_runs":       "V-40.P6（E-V40-4）：技能调用审计流水（成败都记、只落摘要与版本坐标）。core 无 Skill 契约面，从未有过该表，无 core 列可对拍。",
 }
 
 var columnNameRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)

@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-01
-verified-by: V-39.P5（E-V39-4）—— 新增本仓自持表 `ai.mcp_tool_calls`（MCP 工具调用审计流水，成败都记、只落入参摘要；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 AGENT-LLM-BUDGET-GATE 新增 `ai.ai_costs`；AGENT-INTERVENTION-ADOPTION-LEDGER 新增 `ai.adoption_ledger`；QT-32-B `ai.generation_chain` 加资产坐标四列
+verified-by: V-40.P6（E-V40-4）—— 新增本仓自持表 `ai.skill_runs`（技能调用审计流水，成败都记、只落摘要与版本坐标；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 V-39.P5（E-V39-4）—— 新增本仓自持表 `ai.mcp_tool_calls`（MCP 工具调用审计流水，成败都记、只落入参摘要；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 AGENT-LLM-BUDGET-GATE 新增 `ai.ai_costs`；AGENT-INTERVENTION-ADOPTION-LEDGER 新增 `ai.adoption_ledger`；QT-32-B `ai.generation_chain` 加资产坐标四列
 ---
 
 # DB Schema — tellurion-agent
@@ -30,6 +30,7 @@ verified-by: V-39.P5（E-V39-4）—— 新增本仓自持表 `ai.mcp_tool_calls
 | `ai.ai_costs` | **LLM 日累计成本账本** | **AGENT-LLM-BUDGET-GATE 新增（2026-11-12），本仓自持、core 无对应表**。一行 = 一个 UTC 日 × 一个模型，主键 `(day, model)`；列：`prompt_tokens`·`completion_tokens`·`cost_usd`·`calls`（均默认 0，`calls` 每次调用 +1）/ `updated_at`。唯一写入口 `pkg/aistore.AddLLMCost`（upsert 累加），读面 `DailyLLMCost`（当日 SUM）。**日累计 USD 闸**（`pkg/ai/budget`）在每次 LLM 调用前读这里、成功后写回：超限拒绝并返回 `llm_budget_exhausted`，重启后从本表重读，不归零 |
 | `ai.explore_marks` | **explore 结果流上的人工轻量标注（G4）** | **AGENT-EXPLORE-INTERVENTIONS 新增（2026-11-12），本仓自持、core 无对应表**。一行 = 一次「派生子 run / 提升权重」标注；列：`run_id`·`attempt_seq`（与 `ai.experiments` 同坐标）/ `kind`（`derive｜promote`，DDL CHECK 闭合词表）/ `note`（自由文本）/ `actor` / `experiment_id`（join 回那次尝试）/ `created_at`；索引 `(run_id, attempt_seq)`。**不是裁决**：不参与校准、不覆盖历史，同一坐标允许重复标记。写面要求内存运行态里 run 与 seq 都存在（重启后旧 run 不可再标） |
 | `ai.mcp_tool_calls` | **MCP 工具调用审计流水** | **V-39.P5（E-V39-4）新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一次 MCP 调用尝试，**成败都记**（`outcome` 词表 `ok｜error｜denied｜unsupported｜quota_rejected`，DDL CHECK 闭合）；列：`capability`（调用主体）/ `tool` / `args_digest`（入参规范化 JSON 的 SHA-256，**不落原文**）/ `error_text` / `duration_ms` / `called_at`；索引 `(capability, called_at)`。唯一写入口 `pkg/aistore.RecordMCPToolCall`，闸门在 `pkg/ai.AuditGate`（限额+审计同一入口：超限阻断也留证，审计写不进去则本次结果不算交付） |
+| `ai.skill_runs` | **技能调用审计流水** | **V-40.P6（E-V40-4）新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一次技能调用尝试，**成败都记**（`outcome` 词表 `ok｜error｜rejected｜spec_invalid｜output_invalid`，DDL CHECK 闭合；`rejected` 含「覆盖锁定参数」与「调用不合契约」）；列：`skill_name` / `skill_version` / `run_id` / `fingerprint`（版本指纹 = skill/版本/工具/模型/参数摘要）/ `inputs_digest`·`output_digest`（SHA-256，**不落原文**；无产物则空）/ `tool`（技能**绑定**的执行体，被拒绝时也记，不是成功调用流水）/ `data_version`（空 = 未登记）/ `model_version` / `error_text` / `duration_ms` / `started_at`；索引 `(skill_name, started_at)` 与 `(run_id)`。唯一写入口 `pkg/aistore.RecordSkillRun`，闸门在 `pkg/ai/skill.Host`（每次调用都留证，审计写不进去则本次结果不算交付）。摘要列用 `VARCHAR(64)` 而非 `CHAR(64)`：`CHAR` 会把空串补成 64 个空格，读面看到的就是「有摘要但没有内容」的假证据 |
 
 > **`ai.generation_chain` 的三条边界**（决策全文见 [`docs/adr/0002`](adr/0002-AI-生成链留痕归本仓-闸门结论不归本仓.md)）：
 > 1. `source_sha256` **不是** `version_hash` 也不是 `artifact_hash`。前者按 `tellurion-contracts:engine/provenance.go:65` 需要资产服务签发的 `strategy_id`，后者按 `:39` 只覆盖编译产物字节。**QT-32-B 起坐标列存的是资产服务返回的原值**（`pkg/ai/client` 取回、本仓不计算），但 `source_sha256` 仍只是同字节的指纹，别拿它当执行真相。
