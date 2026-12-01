@@ -20,6 +20,7 @@ period: 2026-12
 | `V-40 · I-V40.P1`（E-V40-2） | 技能契约 + 宿主执行入口（`pkg/ai/skill`） | 2026-12-01 | `211903e` | [E-V40-2](../../reports/v2/E-V40-2/mutation.log) |
 | `V-40 · I-V40.P5`（E-V40-3） | 版本与复现指纹（skill/工具/模型/参数） | 2026-12-01 | `211903e` | [E-V40-3](../../reports/v2/E-V40-3/mutation.log) |
 | `V-40 · I-V40.P6`（E-V40-4） | 技能审计 `ai.skill_runs`（成败都记） | 2026-12-01 | `e78fd59`（表/写入口）+ `211903e`（宿主侧） | [E-V40-4](../../reports/v2/E-V40-4/mutation.log) |
+| `V-40 · I-V40.P2`（E-V40-1 agent 腿） | 回测请求携带 `locked_params` + 三码分类 | 2026-12-01 | `1ac6aef` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 
 ---
 
@@ -126,3 +127,11 @@ period: 2026-12
 - **③ 判据**：`go test ./pkg/aistore -run TestSkillAudit -v` 与 `-run TestStore_RecordSkillRun_Integration -v`（`TEST_DATABASE_DSN=postgres://postgres:postgres@127.0.0.1:15432/tellurion?sslmode=disable`，隔离栈 `tellurion-next-pg-1` 实跑 PASS）；`go test ./pkg/ai/skill -run TestSkillRunHost -v` 覆盖「拒绝路径也留证」「审计写不进去结果不交付」。
 - **④ 裁决与约束**：outcome 闭合词表（`ok｜error｜rejected｜spec_invalid｜output_invalid`），Go 侧先判再写库；只落摘要与版本坐标，不落原文；`tool` 是**绑定**执行体（被拒绝时也记），不是成功调用流水；`data_version` 空 = 未登记；摘要列用 `VARCHAR(64)`（`CHAR` 会把空串补成空格，形成「有摘要无内容」的假证据）。
 - **⑤ 证据**：`reports/v2/E-V40-4/mutation.log`（调用失败时提前 return 跳过审计 ⇒ 红，还原复绿，前后 SHA256 逐字节一致）。
+
+### `V-40 · I-V40.P2` · 回测参数锁（agent 腿）✅ 2026-12-01（`1ac6aef`）
+
+- **① 目标**：core 的回测入口强制 `locked_params`（不带 ⇒ 400 `params_unlocked`；锁定值 ≠ 实际生效值 ⇒ 400 `locked_params_drift`；未知键/缺项 ⇒ 400 `locked_params_invalid`）之后，agent 侧必须「产生并携带」锁，并让三种码可分类。
+- **② 落点**：`pkg/ai/client`（`LockedParams` wire 类型 + `BacktestRequest.LockedParams`；`backtest_rejected.go` 三码分流与 `Retryable()`）；`pkg/ai/tools/lock.go`（`LockedParamKeysProvider`）；`pkg/ai/tools/builtin`（`backtest.run` 7 参数、`lockedParamKeys`、`requireLockedParams` 不代填、`LockedBacktestRunner`）；`pkg/ai/skill/host.go`（`enforceToolLock` + `ErrSkillUnlocked`）；`cmd/ai/http_runner.go`（`RunBacktestWithLockedParams`）。
+- **③ 判据**：`go test ./pkg/ai/tools/builtin -run 'TestBacktestTool_(LockedParamKeys|RejectsWithoutLockedParams|RejectsRunnerWithoutLockSupport)|TestBacktestSkill_|TestBacktestTool_Execute_HappyPath' -v`、`go test ./pkg/ai/client -run 'TestRunBacktest_(LockedParamsRejections|SendsLockedParams|UnknownRejectionCode|ServerErrorIsRetryable)' -v` 全绿。
+- **④ 裁决与约束**：锁值**唯一来源**是 `SkillSpec.LockedParams`，工具层与 client 都不代填默认值；技能没声明锁 ⇒ 宿主在执行前以 `ErrSkillUnlocked` 拒绝（审计 `spec_invalid`），请求不发出；只实现 `contracts.BacktestRunner` 的执行体 fail-closed（`contracts` 是冻结面，不为锁改签名）；三码互不混淆，`locked_params_drift` 的 `Retryable()==false`，**不得静默重试**（语义是锁被覆盖 / 部署口径漂移）；5xx 仍可重试。
+- **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（三条破坏：锁值不下发 / 跳过锁定声明检查 / drift 并进 invalid ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。core 腿的闸门由 `tellurion` 仓 `TestLockedParams` 负责，本仓不合并声称。

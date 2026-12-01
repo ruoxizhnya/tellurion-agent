@@ -1,0 +1,63 @@
+E-V40-1 · 回测参数锁（**agent 腿**；core 腿在 tellurion 仓 `cmd/analysis`）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/tools/builtin -run 'TestBacktestTool_(LockedParamKeys|RejectsWithoutLockedParams|RejectsRunnerWithoutLockSupport)|TestBacktestSkill_|TestBacktestTool_Execute_HappyPath' -v
+    go test ./pkg/ai/client -run 'TestRunBacktest_(LockedParamsRejections|SendsLockedParams|UnknownRejectionCode|ServerErrorIsRetryable)' -v
+
+实测（2026-12-01，提交 1ac6aef）
+    builtin：LockedParamKeys 返回三键且是副本；缺 fill_timing / slippage_rate /
+    commission_rate 任一、或成交口径不在枚举内 ⇒ ErrInvalidArgs 且执行体调用计数 0；
+    只实现 contracts.BacktestRunner 的执行体（不能带锁）⇒ 拒绝，计数 0；
+    HappyPath 断言执行体收到的锁值 = 入参声明值（next_open / 0.001 / 0.0003）。
+    skill 端到端（TestBacktestSkill_LockedParamsFlow）：锁值只来自
+    SkillSpec.LockedParams，经 Host 合成入参 → BacktestTool → 执行体，逐项相等；
+    审计一行 ok、tool=backtest.run。
+    要求 3（TestBacktestSkill_UnlockedSpecIsRefusedBeforeRequest）：技能未声明锁定
+    参数 ⇒ ErrSkillUnlocked、执行体 0 次调用、审计 spec_invalid 且 ErrorText 点名
+    缺失键 —— **请求不发出**。
+    client：三种 400 code 各自 Is 到 ErrLockedParamsMissing / ErrLockedParamsInvalid /
+    ErrLockedParamsDrift，且都 Is 到 ErrBacktestRejected，互不混淆；drift 的
+    Retryable()==false（5xx 仍为 true）；请求体真的带 locked_params（零成本口径
+    0 不被 omitempty 吞掉）；未知 code 只落 4xx 大类。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40b 1ac6aef`）
+
+  A · pkg/ai/tools/builtin/locked_params.go：返回值改成零值锁（不把取值下发给执行体）
+      go test ./pkg/ai/tools/builtin -run 'TestBacktestTool_Execute_HappyPath|TestBacktestSkill_LockedParamsFlow' -count=1
+      ⇒ FAIL：
+          --- FAIL: TestBacktestSkill_LockedParamsFlow
+          --- FAIL: TestBacktestTool_Execute_HappyPath
+      MUTATION_A_EXIT=1
+      改动前 SHA256 = B64A7578F722760A8D6FD40DF6764EFF88932012244D0A47F496B5E0413E03AD
+      还原后 SHA256 = B64A7578F722760A8D6FD40DF6764EFF88932012244D0A47F496B5E0413E03AD
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_A_EXIT=0（ok tellurion-agent/pkg/ai/tools/builtin）
+
+  B · pkg/ai/skill/host.go 的 enforceToolLock：直接 return nil（跳过锁定声明检查）
+      go test ./pkg/ai/tools/builtin -run TestBacktestSkill_UnlockedSpecIsRefusedBeforeRequest -count=1
+      ⇒ FAIL：--- FAIL: TestBacktestSkill_UnlockedSpecIsRefusedBeforeRequest
+         （错误从 ErrSkillUnlocked 漂成注册表的 ErrInvalidArgs，审计 outcome 从
+          spec_invalid 漂成 error —— 正是「拒绝原因被降级」的失败模式）
+      MUTATION_B_EXIT=1
+      改动前 SHA256 = B4BB81B66BBB3A43F3BF0154DB7C39C0C558B5A9DD5804330036BA7B6B2A4331
+      还原后 SHA256 = B4BB81B66BBB3A43F3BF0154DB7C39C0C558B5A9DD5804330036BA7B6B2A4331
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_B_EXIT=0（ok tellurion-agent/pkg/ai/tools/builtin）
+
+  C · pkg/ai/client/backtest_rejected.go 的 Unwrap：把 locked_params_drift 并进
+      ErrLockedParamsInvalid（三码塌成两码）
+      go test ./pkg/ai/client -run TestRunBacktest_LockedParamsRejections -count=1
+      ⇒ FAIL：--- FAIL: TestRunBacktest_LockedParamsRejections/locked_params_drift
+      MUTATION_C_EXIT=1
+      改动前 SHA256 = 59AC37178B2395787D8D2666EEE4714930FC82F6B1B7B2CA41FC174DD7211E8D
+      还原后 SHA256 = 59AC37178B2395787D8D2666EEE4714930FC82F6B1B7B2CA41FC174DD7211E8D
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_C_EXIT=0（ok tellurion-agent/pkg/ai/client）
+
+结论
+    「锁值只来自 SkillSpec」「未声明锁即不发请求」「drift 不被并进参数错误」三件事
+    各有一条可破坏的判据：改坏即红、还原即绿（哈希逐字节一致）。
+    core 侧的闸门与 {params_unlocked, locked_params_invalid, locked_params_drift}
+    的产出由 tellurion 仓 `go test ./cmd/analysis -run TestLockedParams` 负责，
+    本日志只覆盖 agent 腿。
