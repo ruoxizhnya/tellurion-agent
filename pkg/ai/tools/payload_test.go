@@ -13,11 +13,50 @@ package tools
 import (
 	"context"
 	"errors"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// probeSchema 让 payload 用例的 fake 工具接受它自己那份入参。
+//
+// V-39.P2 起 Registry.Execute 会按 Parameters() 校验入参：本文件关心的是
+// **载荷检测**（谁先拦、拦完是否执行），不是 schema 本身，所以 fake 工具的
+// 契约按入参动态铺开（字段同名、非必填），避免把载荷用例变成 schema 用例。
+// 被拦截的用例根本走不到 schema 校验（载荷检测在先），这里的类型只是为了让
+// 合法入参能顺利通过。
+func probeSchema(args map[string]interface{}) []Parameter {
+	names := make([]string, 0, len(args))
+	for name := range args {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	params := make([]Parameter, 0, len(names))
+	for _, name := range names {
+		params = append(params, Parameter{Name: name, Type: probeType(args[name]), Required: false})
+	}
+	return params
+}
+
+func probeType(v interface{}) string {
+	switch v.(type) {
+	case []string:
+		return "[]string"
+	case bool:
+		return "bool"
+	case int, int32, int64:
+		return "int"
+	case float32, float64:
+		return "float"
+	default:
+		// string / nil / 嵌套结构：载荷用例里它们都会被拦在执行之前，
+		// 声明成 string 只是让「合法」分支有可校验的契约。
+		return "string"
+	}
+}
 
 // TestNoExecutablePayload pins the rejection contract and the blocked
 // execution path for executable payloads in tool arguments.
@@ -31,6 +70,7 @@ func TestNoExecutablePayload(t *testing.T) {
 		t.Helper()
 		reg := NewRegistry()
 		recorder := newFakeTool(toolName)
+		recorder.params = probeSchema(args)
 		recorder.execResult = "ran"
 		require.NoError(t, reg.Register(recorder))
 		_, err := reg.Execute(context.Background(), toolName, args)

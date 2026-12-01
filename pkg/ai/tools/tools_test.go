@@ -222,7 +222,9 @@ func TestRegistry_Execute_ToolError(t *testing.T) {
 	tt.execErr = toolErr
 	require.NoError(t, r.Register(tt))
 
-	_, err := r.Execute(context.Background(), "failing", nil)
+	// 入参要满足 newFakeTool 的契约（V-39.P2 起 Registry.Execute 会校验）：
+	// 本用例只断言「Tool 自己的错误原样透传」，不给它喂 schema 违规。
+	_, err := r.Execute(context.Background(), "failing", map[string]interface{}{"x": "v"})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, toolErr), "tool error should propagate verbatim")
 	// Crucially, it should NOT be ErrToolNotRegistered.
@@ -276,7 +278,8 @@ func TestRegistry_Concurrent_Execute(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func() {
 			defer wg.Done()
-			_, _ = r.Execute(context.Background(), "shared", nil)
+			// 入参满足 newFakeTool 的契约（V-39.P2 校验在 Execute 之前）。
+			_, _ = r.Execute(context.Background(), "shared", map[string]interface{}{"x": "v"})
 		}()
 	}
 	wg.Wait()

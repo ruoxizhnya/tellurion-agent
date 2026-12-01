@@ -127,5 +127,13 @@ func (r *Registry) Execute(ctx context.Context, name string, args map[string]int
 	if err := CheckToolPayload(name, args); err != nil {
 		return nil, err
 	}
+	// V-39.P2（E-V39-2）：按 Tool 自己声明的 Parameters 校验入参。顺序在载荷
+	// 检测之后、Execute 之前——先拦可执行载荷（P6 已定的口径），再拦结构性
+	// 非法（缺字段 / 类型不符 / 未知字段），两者都在副作用之前。
+	if sp := AsSchemaProvider(t); sp != nil {
+		if err := ValidateArgs(name, sp.Parameters(), args); err != nil {
+			return nil, err
+		}
+	}
 	return exec.Execute(ctx, args)
 }
