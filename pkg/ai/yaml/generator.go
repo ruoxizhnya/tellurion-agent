@@ -191,7 +191,7 @@ func (g *Generator) intentToConfig(i *intent.Intent) Config {
 			EndDate:        "2024-01-01",
 			InitialCapital: 1000000,
 			CommissionRate: fees.DefaultCommissionRate, // S7-P1-4: was 0.00025 (stale, diverged from fees.DefaultCommissionRate=0.0003)
-			SlippageRate:   fees.DefaultSlippageRate,   // S7-P1-4: was 0.001 (FixedSlippageRate); YAML slippage_rate is the backtest assumption, must use DefaultSlippageRate (0.0001)
+			SlippageRate:   fees.DefaultSlippageRate,   // S7-P1-4: YAML slippage_rate is the backtest assumption; source it from fees.DefaultSlippageRate（contracts v0.14.0 起 = FixedSlippageRate = 0.1%）
 			RebalanceFreq:  "daily",
 		},
 		Data: DataConfig{
@@ -528,7 +528,7 @@ func (g *Generator) configToYAML(config Config) string {
 	b.WriteString(fmt.Sprintf("%send_date: %s\n", indent, config.Backtest.EndDate))
 	b.WriteString(fmt.Sprintf("%sinitial_capital: %.0f\n", indent, config.Backtest.InitialCapital))
 	b.WriteString(fmt.Sprintf("%scommission_rate: %.5f\n", indent, config.Backtest.CommissionRate))
-	// S7-P1-4 (D5): %.5f, not %.3f — %.3f truncates 0.0001 to "0.000".
+	// S7-P1-4 (D5): %.5f, not %.3f — %.3f 会把 0.0003 截成 "0.000"（佣金口径）。
 	b.WriteString(fmt.Sprintf("%sslippage_rate: %.5f\n", indent, config.Backtest.SlippageRate))
 	b.WriteString(fmt.Sprintf("%srebalance_frequency: %s\n", indent, config.Backtest.RebalanceFreq))
 

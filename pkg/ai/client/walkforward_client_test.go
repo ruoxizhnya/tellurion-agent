@@ -72,12 +72,14 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 	if params["signal_expr"] != "close > 50" {
 		t.Errorf("strategy_params.signal_expr = %v，want close > 50", params["signal_expr"])
 	}
-	// contracts 的 domain.WalkForwardParams **没有 json tag**，线上键就是
-	// 字段名本身。刻意不自定义 snake_case 镜像：core 用同一个类型解码，
-	// 拼错键名（train_days）会被静默忽略并回落默认窗口 —— 那是最糟的失败。
+	// contracts v0.13.0 起 `domain.WalkForwardParams` 有 json tag（v0.14.0 是我们的 pin）：
+	// 线上键是 snake_case。此前无 tag ⇒ 序列化出 `TrainDays`，core 的解码 DTO 只认
+	// `train_days`，**整段静默丢弃并按 250/60/60 跑** —— 也就是说升级前自定义窗口从没生效。
+	// 这里钉 snake_case，钉的是「窗口参数真的到了 core」。
 	wfp, _ := body["walk_forward_params"].(map[string]any)
-	if wfp["TrainDays"] != float64(250) || wfp["TestDays"] != float64(60) || wfp["StepDays"] != float64(60) {
-		t.Errorf("walk_forward_params = %v，窗口参数没提交对", wfp)
+	if wfp["train_days"] != float64(250) || wfp["test_days"] != float64(60) ||
+		wfp["step_days"] != float64(60) || wfp["min_train_days"] != float64(0) {
+		t.Errorf("walk_forward_params = %v，窗口参数没提交对（键必须是 snake_case；min_train_days 显式 0 不省略）", wfp)
 	}
 	// 隔离带是 core 的必填项：键名必须逐字对齐（缺键 ⇒ core 400 且无报告）。
 	pe, ok := body["purge_embargo"].(map[string]any)

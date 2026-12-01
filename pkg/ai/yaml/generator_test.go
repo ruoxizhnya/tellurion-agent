@@ -71,9 +71,10 @@ func TestGenerator_Generate_MomentumStrategy(t *testing.T) {
 	// S7-P1-4 (ODR-043): commission_rate must source from fees.DefaultCommissionRate (0.0003),
 	// not the stale 0.00025 literal. %.5f renders 0.0003 as "0.00030".
 	assert.Contains(t, yaml, "commission_rate: 0.00030")
-	// S7-P1-4 D5: slippage_rate must source from fees.DefaultSlippageRate (0.0001).
-	// The format string must be %.5f; the old %.3f truncated 0.0001 to "0.000".
-	assert.Contains(t, yaml, "slippage_rate: 0.00010")
+	// contracts v0.14.0：DefaultSlippageRate 派生自 FixedSlippageRate = 0.001（单一系统默认，
+	// 不再有 0.0001 的 paper 默认）。格式串必须仍是 %.5f（旧 %.3f 会把 0.001 截成 "0.001"，
+	// 也会把 0.0003 的佣金截成 "0.000"），所以期望 "0.00100"。
+	assert.Contains(t, yaml, "slippage_rate: 0.00100")
 
 	// Check data
 	assert.Contains(t, yaml, "universe: csi300")

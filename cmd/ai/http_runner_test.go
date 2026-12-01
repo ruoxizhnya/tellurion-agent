@@ -147,11 +147,14 @@ func TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint(t *testing.T) {
 
 	require.Len(t, stub.reqs, 1, "walk-forward 必须是一次请求，不是逐窗口调用")
 	body := stub.reqs[0]
-	// 键名是 contracts 类型字段名（无 json tag）—— 与 core 的解码侧同源。
+	// 键名是 contracts v0.13.0（本仓 pin v0.14.0）补的 json tag：snake_case。
+	// 升级前序列化的是 Go 字段名 `TrainDays`，core 的解码 DTO 只认 `train_days`，
+	// 窗口参数会被静默丢弃 —— 这里断言键名，就是在断言「参数真的到了 core」。
 	wfp, ok := body["walk_forward_params"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, float64(250), wfp["TrainDays"])
-	assert.Equal(t, float64(60), wfp["TestDays"])
+	assert.Equal(t, float64(250), wfp["train_days"])
+	assert.Equal(t, float64(60), wfp["test_days"])
+	assert.Equal(t, float64(60), wfp["step_days"])
 	// 隔离带是 core 必填项，键名必须是 snake_case 的 purge_embargo。
 	pe, ok := body["purge_embargo"].(map[string]any)
 	require.True(t, ok, "请求体缺 purge_embargo（core 会 400）: %v", body)
