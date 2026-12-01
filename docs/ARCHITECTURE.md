@@ -68,7 +68,8 @@ mining pipeline 随 `tellurion:SVC-CORE-AI-RETIRE` 退役。两边方向一致�
 |---|---|---|
 | `pkg/ai/loop` | 实验循环：attempt、评估、择优 | 不实现回测 |
 | `pkg/ai/gene_pool` | 因子/策略基因池 | 不做因子计算 |
-| `pkg/ai/tools` | 工具注册与执行 | 不做鉴权（用 kit） |
+| `pkg/ai/tools` | 工具注册与执行（`Registry` 是唯一执行入口：载荷检测 → schema 校验 → 执行） | 不做鉴权（用 kit） |
+| `pkg/ai/mcp` | MCP 服务面：只读 Server、capability（工具/路径/数据域/限额）与拒绝语义；传输层未选型，暂不监听 | 不做协议帧、不做写能力（写 Server 未启用）；不做审计落库（走 `pkg/ai.AuditGate` + `pkg/aistore`） |
 | `pkg/ai/causal` | 因果判定 | 不改结果 |
 | `pkg/copilot` | 自然语言 → 代码 → **静态沙箱门 + 编译**（⚠️ **终点不是回测**：`copilot.go:119` 明写「deliberately does not run a backtest with the generated code」，`:188` 的 `StrategyName` / `BacktestResult` 结构上恒不可填——未过 promote 人工闸门的产物不进回测，`BlockedPromoteGate`）| ~~不做沙箱（用 core）~~ → **沙箱在本仓进程内**：`CodeChecker`（正则静态门）+ `buildExecutor`（进程隔离 runner），实现取自 kit（`cmd/ai/builders.go` 引 `tellurion-kit/sandbox/*`；S7-P1-2 起本仓 `internal/sandbox` 已删，实测 `internal/` 只剩 `conformance` / `repoguard`）。⚠️ 今天 `config/ai-service.yaml:72` 的 `copilot.working_dir: ""` ⇒ **构建期恒 fail-closed**（`status="sandbox_rejected"`），部署上没人配 working_dir 就没有一次编译能过 |
 | `pkg/aistore` | `ai.*` 的 DDL、迁移与（QT-17 ② 起）实验域读写 | 不碰仪器域表；不持有连接池（池归装配层） |

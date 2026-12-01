@@ -83,6 +83,22 @@ POST /api/copilot/generate
 - 研究与策略生成的 DSL 语法段同样从 catalog 派生（按 core 的算子 category 分组；`source=group` 不是数据字段，不列）。
 - L2 的因子值由 core 的 `POST /api/factor/compute` 按默认票池 × 2023 全年算出；NaN 比例与方差判定留在本仓。本仓进程内**没有** DSL parser / evaluator。
 
+### MCP 只读调用（V-39 / E-V39-1、E-V39-2、E-V39-4）
+
+> 现状：协议栈未选型，`pkg/ai/mcp` 只落地**能力边界与拒绝语义**，尚未挂到任何传输层（不监听端口、不解析 JSON-RPC 帧）。
+
+顺序（每一步拒绝都写一行 `ai.mcp_tool_calls`）：
+
+1. 主体是否存在（`capability` 未登记 ⇒ `Denial{kind=capability}`）；
+2. 工具是否注册（未知 ⇒ `ErrToolNotRegistered`，记为 `outcome=error`，属调用失败不是策略拒绝）；
+3. 副作用等级（`tools.Classify` ≠ `read` ⇒ `ErrWriteUnsupported`，**不降级**成只读执行、工具不运行）；
+4. 主体白名单（`capability.Tools` ⇒ `Denial{kind=tool}`）；
+5. 入参的路径 / 数据域（`CheckArgs` ⇒ `Denial{kind=path|data_scope}`）；
+6. 限额 + 执行 + 审计（`pkg/ai.AuditGate.Call`：超限先阻断并记 `quota_rejected`；`Registry.Execute` 内部再做载荷检测与 schema 校验）；
+7. schema 违规（`tools.ValidateArgs` ⇒ `ErrInvalidArgs`，点名字段/期望/收到，记 `outcome=error`）。
+
+审计口径：`ai.mcp_tool_calls` 一行 = 一次尝试（`ok｜error｜denied｜unsupported｜quota_rejected`），只落入参 SHA-256 摘要；**审计写不进去时本次结果不算交付**（`ErrMCPAuditUnavailable`）。
+
 ## 3. 失败模式（每一处 fail-closed 都要能指名）
 
 | 失败点 | 症状 | 兜底 |
@@ -95,6 +111,9 @@ POST /api/copilot/generate
 | 双写不一致 | 切读后数据缺 | 双写期已结束；停写前已做一次全量回填 + 行级对拍（0 差异），此后旧表零增长 |
 | 工具执行超时 | 卡住 pipeline | 每工具独立超时 + 归类为失败 |
 | **工具入参夹带可执行载荷**（SQL / shell / 代码块 / 订单指令） | `Registry.Execute` 在调用工具**之前**拒绝，工具不运行（V-02.P6） | **不执行、不降级成「先跑再说」**：返回 400 `EXECUTABLE_PAYLOAD` + `tool`/`field`/`kind`/`marker`，命中特征进审计 |
+| **MCP 调用越权 / 写工具 / 超限** | `pkg/ai/mcp.Server.CallTool` 在到达工具前拒绝（V-39.P1/P3） | **拒绝而不是降级**：写工具返回 `ErrWriteUnsupported`，越权返回 `ErrCapabilityDenied`，超限返回 `ErrMCPQuotaExceeded`；三种都留一行审计 |
+| **入参不合 Tool 的 schema** | `tools.ValidateArgs` 在 `Registry.Execute` 里拒绝，工具不运行（V-39.P2） | 返回 `ErrInvalidArgs` + 字段名/期望类型/收到类型；不静默丢弃未知字段 |
+| **MCP 审计写不进去** | 本次调用返回 `ErrMCPAuditUnavailable`（V-39.P5） | 不当成「成功且无审计」；工具错误与审计错误一并带出 |
 | **AI 产物编译通过但没过 promote 闸门** | 链停在 `blocked_reason=promote_gate`，job 终态 `sandbox_rejected` | **不猜策略名、不本地兜底**：坐标由资产服务签发（QT-32-B）后仍不自动放行 —— promote 是人的闸门。资产服务那侧的 resolve/promote 才是判据来源 |
 | **资产服务不可达 / 登记被拒 / 编译作业 failed** | job 终态 `sandbox_rejected`；`build_state` 保留 `passed`（编译确实过了），`blocked_reason` 留空，`build_error` 点名「资产登记失败」+ 上游诊断 | **没有坐标就不算登记成功**：不静默降级成「先跑起来再说」，也不把登记失败伪造成闸门拦下 |
 | **留痕落点没装 / 写不进去** | job 终态 `sandbox_rejected`，错误点名 `chain sink not configured` 或 `ai.generation_chain` | LLM **一次都不调**：宁可这次不做，也不产出一份事后查不到的生成 |
