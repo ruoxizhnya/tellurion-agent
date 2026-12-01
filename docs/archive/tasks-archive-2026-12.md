@@ -22,6 +22,7 @@ period: 2026-12
 | `V-40 · I-V40.P6`（E-V40-4） | 技能审计 `ai.skill_runs`（成败都记） | 2026-12-01 | `e78fd59`（表/写入口）+ `211903e`（宿主侧） | [E-V40-4](../../reports/v2/E-V40-4/mutation.log) |
 | `V-40 · I-V40.P2`（E-V40-1 agent 腿） | 回测请求携带 `locked_params` + 三码分类 | 2026-12-01 | `1ac6aef` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 | `V-40 · I-V40.P2`（E-V40-1 校验腿） | L3/L4 校验回测带锁；未声明即不发请求 | 2026-12-01 | `a2b2e4b` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
+| `V-40 · I-V40.P2`（E-V40-1 校验腿·pipeline） | run 级锁定口径下推到校验闸门，不可校验不算通过 | 2026-12-01 | `e334b1d` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 
 ---
 
@@ -144,3 +145,11 @@ period: 2026-12
 - **③ 判据**：`go test ./pkg/ai/agents -run 'TestValidate.*LockedParams' -v`（7 个用例 / 8 子用例全绿）：有声明 ⇒ httptest 报文体 `locked_params` 三键与声明逐项相等、`LockStatus=locked`；没声明/只声明一部分 ⇒ 回测调用计数 **0**、`LockStatus=unverifiable`、`Errors` 点名缺失键；drift ⇒ `errors.Is(err, ErrLockedParamsDrift)`、`Retryable()==false`、计数 1、`LockStatus=drift` 且进 `Errors` 不进 `Warnings`；L4 每窗口带锁，只实现 `BacktestRunner` 的执行体 fail-closed。
 - **④ 裁决与约束**：`Validate` 仍是兼容入口，内部按「没有声明」处理 —— 因此 level ≥ L3 时不再发无锁请求，而是给出「无法校验」结论；要真跑回测校验必须用 `ValidateWithDeclaration` 给出对象声明。校验器不代填默认值（那会让「锁定」变成自述，并掩盖策略未声明口径这件事）。声明不完整属于**校验报告结论**，不当作工具错误吞掉，也不降级成 warning。L3 判过 unverifiable/drift 后 L4 不再重跑同一个坏口径。
 - **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（校验腿四条破坏：L3 请求不带锁 / 跳过缺声明闸门 / drift 降级成 warning / L4 走无锁入口 ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。core 侧闸门产出仍由 `tellurion` 仓负责，本仓不合并声称。
+
+### `V-40 · I-V40.P2` · 校验口径下推到 pipeline（连带影响收口）✅ 2026-12-01（`e334b1d`）
+
+- **① 目标**：上一版把「没有声明 ⇒ 不发请求」落在 agents 后，`pipeline.validateFactors` 对**所有**没有声明的策略都得到「无法校验」，L3/L4 永久不再执行 —— 这是以「符合口径」的名义把验证阶段关掉。本条把 run 级口径接上，并让「不可校验」明确**不算通过**。
+- **② 落点**：`pkg/ai/agents/validate.go`（`ValidateGeneWithDeclaration`，`ValidateGene` 委托 nil 保持兼容）；`pkg/ai/pipeline/discovery.go`（`DiscoveryConfig.LockedParams` 作为 run 级显式口径、`DiscoveryResult.LockedParams`/`Unverifiable`、`validateFactors` 闸门与 `lockGateMessage`）；`pkg/ai/pipeline/discovery_locked_params_test.go`。
+- **③ 判据**：`go test ./pkg/ai/pipeline -run 'TestDiscovery(ValidateFactors|Run_RecordsLockedParams)' -v`（6 个用例全绿）：有 run 级声明 ⇒ L3/L4 每次回测请求都带 `locked_params` 且三键逐项相等；无声明 ⇒ 请求计数 0、`validated=0`、`unverifiable=1`，错误点名三键与 `DiscoveryConfig.LockedParams`；没有回测客户端 ⇒ 同样不算通过（旧行为下 L3 跳过回测却 `Passed=true`）；drift ⇒ 不算通过、不重试；产物记录本次口径且不与配置共享底层 map。
+- **④ 裁决与约束**：声明只来自 run 级配置，用户没配就是没配，代码不补默认值；`level ≥ L3` 的校验必须 `LockStatus==locked` 才算通过，`unverifiable`/`drift`/未执行回测一律 rejected 并把原因写进 `DiscoveryResult.Errors`；`DiscoveryResult.Unverifiable` 只统计「口径不可校验」，drift 单列而不并进。
+- **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（pipeline 腿三条破坏：不可校验当通过 / 丢 run 级声明 / 产物不记口径 ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。

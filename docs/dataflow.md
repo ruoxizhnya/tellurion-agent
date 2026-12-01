@@ -135,6 +135,11 @@ agent 侧的顺序：
 2. **没声明 / 声明不全**：**不发请求**（发出去只会换回固定 400 `params_unlocked` / `locked_params_invalid`）。结论是「无法校验：策略未声明锁定口径（缺少 …）」并点名缺哪几个键，落在 `ValidationResult.LockIssues` + `Errors`、`LockStatus=unverifiable`、`Passed=false` —— 这是校验报告的结论，不是一条可以忽略的 warning，也不是工具错误。L3 已判 unverifiable 时 L4 不再重跑同一个坏口径。
 3. **drift**：core 回 `locked_params_drift` ⇒ `LockStatus=drift`、错误按 `errors.Is(err, ErrLockedParamsDrift)` 分类、写进 `Errors` 而不是 `Warnings`、**不重试**（walk-forward 的粘性 `runErr` 也会立即停住后续窗口）。
 
+调用方（pipeline）的口径与闸门：
+
+- 声明来自 **run 级显式配置** `DiscoveryConfig.LockedParams`（用户没配就是没配，代码不补默认值）。本次实际使用的声明原样记进 `DiscoveryResult.LockedParams`，`Unverifiable` 记「因口径不可校验而没通过」的条数。
+- `pipeline.validateFactors` 调 `ValidateGeneWithDeclaration`。**level ≥ L3 的校验必须 `LockStatus==locked` 才算通过**；`unverifiable` / `drift` / 压根没执行回测（没有回测客户端或执行体）一律 `rejected`，原因写进 `DiscoveryResult.Errors`：点名缺哪些键、以及去 `DiscoveryConfig.LockedParams` 配。没有声明的策略**不许**以「符合口径」的名义穿过校验阶段。
+
 ## 3. 失败模式（每一处 fail-closed 都要能指名）
 
 | 失败点 | 症状 | 兜底 |

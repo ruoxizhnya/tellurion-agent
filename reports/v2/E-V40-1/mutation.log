@@ -135,3 +135,66 @@ E-V40-1 · 回测参数锁（**agent 腿**；core 腿在 tellurion 仓 `cmd/anal
     「带锁」「不发无锁请求」「drift 不可重试」三件事在 L3/L4 各有可破坏的判据：
     改坏即红、还原即绿（哈希逐字节一致）。
     本日志仍只覆盖 agent 腿；core 的闸门产出由 tellurion 仓负责。
+
+================================================================
+校验口径下推到 pipeline（连带影响收口）· 追加 2026-12-01，提交 e334b1d
+================================================================
+
+前一版把「没有声明 ⇒ 不发请求」落在 agents 后，`pipeline.validateFactors` 对
+**所有**没有声明的策略都得到「无法校验」：L3/L4 会永久不再执行，等于以「符合
+口径」的名义把验证阶段关掉。本段收掉这个连带影响。
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/pipeline -run 'TestDiscovery(ValidateFactors|Run_RecordsLockedParams)' -v
+
+实测（2026-12-01，提交 e334b1d）
+    run 级口径来自 `DiscoveryConfig.LockedParams`（不是工具层默认值）：
+    - L3/L4（...CarriesRunLockedParams）：httptest 收到的每次回测请求都带
+      locked_params，三键逐项等于 run 级声明；策略计 validated。
+    - 无声明（...UnverifiableIsNotPassed）：回测请求计数 0、validated=0、
+      rejected=1、unverifiable=1；报告点名 fill_timing / slippage_rate /
+      commission_rate 与 `DiscoveryConfig.LockedParams`。
+    - 没有回测客户端（...NoBacktestLegIsNotPassed）：旧行为下 L3 跳过回测仍
+      `Passed=true`，现在判「没有真实执行带锁回测」且不通过。
+    - drift（...DriftIsNotPassed）：validated=0、报告「锁定口径漂移（不可重试）」、
+      请求计数 1（不重试），不计入 unverifiable。
+    - 产物账（TestDiscoveryRun_RecordsLockedParamsInResult）：`DiscoveryResult.LockedParams`
+      记录本次实际使用的声明，且与调用方配置不共享底层 map。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40d e334b1d`）
+
+  A · pkg/ai/pipeline/discovery.go 的闸门：不可校验分支改成
+      `gene.Status="validated"; validated++`（把「不可校验」当通过）
+      go test ./pkg/ai/pipeline -run TestDiscoveryValidateFactors_UnverifiableIsNotPassed -count=1
+      ⇒ FAIL：Should be zero, but was 1 /「没有锁定口径的策略不许通过校验阶段」；
+        报告里也没有缺失键与配置位置（[] should have 1 item(s)）
+      MUTATION_A_EXIT=1
+      改动前 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      还原后 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_A_EXIT=0（ok tellurion-agent/pkg/ai/pipeline）
+
+  B · pkg/ai/pipeline/discovery.go：改回调 `ValidateGene`（丢掉 run 级声明）
+      go test ./pkg/ai/pipeline -run TestDiscoveryValidateFactors_L3CarriesRunLockedParams -count=1
+      ⇒ FAIL：每个策略一次 L3 回测（实际 0 次）；未声明分支的完整报告文案被打出
+        （fill_timing / slippage_rate / commission_rate / DiscoveryConfig.LockedParams）
+      MUTATION_B_EXIT=1
+      改动前 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      还原后 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_B_EXIT=0（ok tellurion-agent/pkg/ai/pipeline）
+
+  C · pkg/ai/pipeline/discovery.go：`result.LockedParams = cloneDeclaration(...)`
+      → `= nil`（产物不再记录本次口径）
+      go test ./pkg/ai/pipeline -run TestDiscoveryRun_RecordsLockedParamsInResult -count=1
+      ⇒ FAIL：Expected value not to be nil /「产物必须记录本次校验用的口径」
+      MUTATION_C_EXIT=1
+      改动前 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      还原后 SHA256 = 66F00B5AEBDE116502841EF0A7551EAAAA2B295208EC4A18AEF48C35F71B4E8F
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_C_EXIT=0（ok tellurion-agent/pkg/ai/pipeline）
+
+结论（pipeline 腿）
+    ① 有 run 级声明 ⇒ 真的带锁发请求；② 无声明 ⇒ 不可校验且不通过、点名缺键与
+    配置位置；③ 把「不可校验当通过」改回去即红。三件事都改坏即红、还原即绿
+    （哈希逐字节一致）。
