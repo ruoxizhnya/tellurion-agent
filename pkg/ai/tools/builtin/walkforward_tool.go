@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
@@ -28,15 +29,75 @@ import (
 type WalkForwardRunner interface {
 	// RunWalkForward runs walk-forward validation for a named strategy
 	// over the given stock pool and date range, using train_days/test_days
-	// window sizes. Returns the full report; the Tool compresses it into
-	// a summary for the agent.
+	// window sizes and the caller-supplied purge/embargo band. Returns the
+	// report plus core's leakage-control attestation; the Tool compresses
+	// it into a summary for the agent.
 	RunWalkForward(
 		ctx context.Context,
 		strategyName string,
 		stockPool []string,
 		startDate, endDate string,
 		params domain.WalkForwardParams,
-	) (*domain.WalkForwardReport, error)
+		band PurgeEmbargo,
+	) (*WalkForwardOutcome, error)
+}
+
+// PurgeEmbargo 是训练段与测试段之间的泄漏隔离带（交易日粒度）：
+// PurgeDays 从训练段尾部切除，EmbargoDays 让测试段再往后空出。
+//
+// 这是 core V-27 起的必填输入，**本仓不代填默认值** —— 默认值无法自证「窗口
+// 在看结果之前就定死」，也不知道策略的标签跨度。缺参就在这里报错。
+type PurgeEmbargo struct {
+	PurgeDays   int
+	EmbargoDays int
+}
+
+// Gap 返回训练段与测试段之间应空出的交易日总数。
+func (p PurgeEmbargo) Gap() int { return p.PurgeDays + p.EmbargoDays }
+
+// OOSStatus 取值（对齐 core `LeakageControl.oos_status`）。拒绝态（缺隔离带 /
+// 改参 / 带客户端锁）是 400 且不产出报告，不落在这个枚举里。
+const (
+	OOSStatusLocked   = "locked"
+	OOSStatusUnlocked = "unlocked"
+)
+
+// PurgeEmbargoAttestation 是本次运行**真正生效**的隔离带及其来源。
+type PurgeEmbargoAttestation struct {
+	PurgeDays   int
+	EmbargoDays int
+	GapDays     int
+	Source      string
+}
+
+// TestWindowLockAttestation 是测试窗锁的状态（谁签发、几折、何时）。
+type TestWindowLockAttestation struct {
+	Locked   bool
+	Digest   string
+	Folds    int
+	Issuer   string
+	IssuedAt string
+}
+
+// LeakageControl 是 core 并入报告的 `leakage_control` 自证块（V-27）。
+//
+// 它回答「这份报告的样本外结论立不立得住」：OOSValid 且 OOSStatus=locked 才算
+// 样本外证据。没有这个块 / 块里说未锁定时，工具层不得声称「样本外通过」。
+type LeakageControl struct {
+	PurgeEmbargo   PurgeEmbargoAttestation
+	TestWindowLock TestWindowLockAttestation
+	OOSValid       bool
+	OOSStatus      string
+	Warnings       []string
+}
+
+// WalkForwardOutcome 是 runner 的一次成功结果：报告 + 自证块。
+//
+// LeakageControl 为 nil 表示响应里没有自证块（旧 core 或非该端点产出）——
+// 那不是「默认有效」，按未锁定处理。
+type WalkForwardOutcome struct {
+	Report         *domain.WalkForwardReport
+	LeakageControl *LeakageControl
 }
 
 // ─── WalkForwardValidateTool ───────────────────────────────────────────
@@ -64,9 +125,19 @@ type WalkForwardRunner interface {
 // Tool name: "walk_forward_validate"
 // Input: strategy_name, stock_pool, start_date, end_date (required);
 //
-//	train_days (default 250), test_days (default 60)
+//	train_days (default 250), test_days (default 60);
+//	purge_days, embargo_days (required, **no default** — core rejects a
+//	walk-forward run without a leakage band)
 //
-// Output: *walkForwardSummary (LLM-friendly compressed report + GateDecision)
+// Output: *walkForwardSummary (LLM-friendly compressed report + GateDecision
+// + the leakage-control attestation)
+//
+// Leakage-control semantics (V-27): the response carries `leakage_control`.
+// Only `oos_valid=true` AND `oos_status=locked` reports may be read as
+// out-of-sample evidence. When it is false (or the block is missing), the L4
+// gate is forced to fail with reason `oos_not_locked` and `oos_conclusion`
+// says "未锁定/不作为样本外证据" with the cause — the tool must never report
+// "样本外通过" off an unlocked run.
 //
 // Design deviation (hermes-agent-integration-system-design.md §3.2):
 // the design doc specifies a `strategy_yaml` parameter so Hermes can
@@ -144,25 +215,39 @@ func (t *WalkForwardValidateTool) Parameters() []tools.Parameter {
 			Required:    false,
 			Default:     60,
 		},
+		{
+			Name:        "purge_days",
+			Type:        "int",
+			Description: "Trading days cut from the tail of each training window (half of the leakage band). REQUIRED with no default: core rejects a walk-forward run that omits the band or sets both days to 0 (400, no report). Pick a value >= the strategy's label horizon.",
+			Required:    true,
+		},
+		{
+			Name:        "embargo_days",
+			Type:        "int",
+			Description: "Extra trading days left empty between training end and test start. REQUIRED with no default; purge_days + embargo_days must be >= 1. Without a band the report cannot be used as out-of-sample evidence.",
+			Required:    true,
+		},
 	}
 }
 
 func (t *WalkForwardValidateTool) OutputSchema() tools.OutputSchema {
 	return tools.OutputSchema{
 		Type:        "object",
-		Description: "Walk-forward validation summary + L4 GateDecision. Focus on avg_test_sharpe (OOS performance), avg_degradation (OOS/IS ratio, <0.5 = high overfit), overall_pass (engine's pass), and the L4 gate fields (level/passed/reason/recommendation).",
+		Description: "Walk-forward validation summary + L4 GateDecision + leakage-control attestation. Focus on avg_test_sharpe (OOS performance), avg_degradation (OOS/IS ratio, <0.5 = high overfit), overall_pass (engine's pass), the L4 gate fields (level/passed/reason/recommendation), and oos_conclusion — when leakage_control.oos_valid is false the run is NOT out-of-sample evidence.",
 		Fields: []tools.OutputField{
 			{Name: "strategy_id", Type: "string", Description: "Strategy name validated."},
 			{Name: "num_windows", Type: "int", Description: "Number of walk-forward windows tested."},
 			{Name: "avg_test_sharpe", Type: "float", Description: "Average out-of-sample Sharpe ratio. >0.5 is acceptable; >1.0 is strong."},
 			{Name: "avg_degradation", Type: "float", Description: "OOS Sharpe / IS Sharpe. >0.7 = low overfit; 0.5-0.7 = medium; <0.5 = high overfit."},
 			{Name: "overfit_score", Type: "float", Description: "0-1, higher = more overfit. Derived from degradation + variance."},
-			{Name: "overall_pass", Type: "bool", Description: "Engine's internal pass flag (AvgTestSharpe > 0.5 AND AvgDegradation < 0.7)."},
+			{Name: "overall_pass", Type: "bool", Description: "Engine's internal pass flag (AvgTestSharpe > 0.5 AND AvgDegradation < 0.7). Informational: an unlocked run must not be read as an OOS pass."},
 			{Name: "pass_rate", Type: "float", Description: "Fraction of windows that passed (0..1)."},
 			{Name: "windows", Type: "array", Description: "Per-window breakdown: train_sharpe, test_sharpe, test_return, test_max_drawdown."},
+			{Name: "leakage_control", Type: "object", Description: "core's attestation block: purge_embargo (effective purge_days/embargo_days/gap_days/source), test_window_lock (locked/digest/folds/issuer/issued_at), oos_valid, oos_status (locked|unlocked), warnings."},
+			{Name: "oos_conclusion", Type: "string", Description: "Explicit verdict (Chinese). \"未锁定/不作为样本外证据：<reason>\" when oos_valid=false; otherwise states OOS pass/fail under the locked band."},
 			{Name: "level", Type: "string", Description: "Gate identifier: always \"L4\"."},
-			{Name: "passed", Type: "bool", Description: "true if the L4 gate passed (gap <= 0.30 AND avg_test_sharpe >= 0.30). Stricter than overall_pass — see tool doc."},
-			{Name: "reason", Type: "string", Description: "Machine-readable reason code: \"passed\", \"sharpe_gap_exceeded\", or \"low_oos_sharpe\"."},
+			{Name: "passed", Type: "bool", Description: "true only if the leakage control is sealed (oos_valid=true AND oos_status=locked) AND the L4 thresholds hold (gap <= 0.30 AND avg_test_sharpe >= 0.30)."},
+			{Name: "reason", Type: "string", Description: "Machine-readable reason code: \"passed\", \"sharpe_gap_exceeded\", \"low_oos_sharpe\", or \"oos_not_locked\" (run not usable as OOS evidence)."},
 			{Name: "recommendation", Type: "string", Description: "LLM-facing actionable hint (Chinese)."},
 		},
 	}
@@ -193,12 +278,33 @@ func (t *WalkForwardValidateTool) Execute(ctx context.Context, args map[string]i
 	if err != nil {
 		return nil, err
 	}
+	// 隔离带**必须**由调用方显式给出：core 会拒绝缺省/合计为 0 的请求（400），
+	// 本层不代填默认值 —— 代填出来的 gap 无法自证「看结果之前就定死」。
+	purgeDays, err := requireInt(args, "purge_days")
+	if err != nil {
+		return nil, fmt.Errorf("%w；隔离带必须显式给出（purge_days + embargo_days >= 1，没有默认值）", err)
+	}
+	embargoDays, err := requireInt(args, "embargo_days")
+	if err != nil {
+		return nil, fmt.Errorf("%w；隔离带必须显式给出（purge_days + embargo_days >= 1，没有默认值）", err)
+	}
 
 	if trainDays <= 0 {
 		return nil, fmt.Errorf("%w: train_days must be positive, got %d", tools.ErrInvalidArgs, trainDays)
 	}
 	if testDays <= 0 {
 		return nil, fmt.Errorf("%w: test_days must be positive, got %d", tools.ErrInvalidArgs, testDays)
+	}
+	if purgeDays < 0 {
+		return nil, fmt.Errorf("%w: purge_days must not be negative, got %d", tools.ErrInvalidArgs, purgeDays)
+	}
+	if embargoDays < 0 {
+		return nil, fmt.Errorf("%w: embargo_days must not be negative, got %d", tools.ErrInvalidArgs, embargoDays)
+	}
+
+	band := PurgeEmbargo{PurgeDays: purgeDays, EmbargoDays: embargoDays}
+	if band.Gap() == 0 {
+		return nil, fmt.Errorf("%w: purge_days and embargo_days are both 0 — a walk-forward run without a leakage band cannot be used as out-of-sample evidence; set at least one of them to >= 1", tools.ErrInvalidArgs)
 	}
 
 	params := domain.WalkForwardParams{
@@ -215,15 +321,21 @@ func (t *WalkForwardValidateTool) Execute(ctx context.Context, args map[string]i
 		"end_date":      endDate,
 		"train_days":    trainDays,
 		"test_days":     testDays,
+		"purge_days":    purgeDays,
+		"embargo_days":  embargoDays,
 	})
 
-	report, err := t.runner.RunWalkForward(ctx, strategyName, stockPool, startDate, endDate, params)
+	outcome, err := t.runner.RunWalkForward(ctx, strategyName, stockPool, startDate, endDate, params, band)
 	if err != nil {
 		finishToolExperiment(ctx, t.recorder, expID, nil, err.Error())
 		return nil, fmt.Errorf("walk_forward_validate: %w", err)
 	}
+	if outcome == nil || outcome.Report == nil {
+		finishToolExperiment(ctx, t.recorder, expID, nil, "runner returned no report")
+		return nil, fmt.Errorf("walk_forward_validate: runner returned no report")
+	}
 
-	summary := summarizeWalkForwardReport(report)
+	summary := summarizeWalkForwardReport(outcome.Report, outcome.LeakageControl)
 	var metrics *aistore.ExperimentMetrics
 	if summary != nil {
 		metrics = &aistore.ExperimentMetrics{
@@ -258,11 +370,44 @@ type walkForwardSummary struct {
 	// 有了它，0 就不再需要被猜成「未定义」还是「真是 0」。
 	UndefinedMetrics []domain.UndefinedMetric `json:"undefined_metrics,omitempty"`
 
-	// GateDecision is the L4 gate result. Pass requires:
-	//   gap <= GateL4MaxSharpeGap AND AvgTestSharpe >= GateL4MinOOSSharpe
+	// LeakageControl 是 core 的泄漏控制自证块（nil = 响应里没有这个块）。
+	// oos_valid=false 时下面的 GateDecision 一定是未通过。
+	LeakageControl *leakageControlSummary `json:"leakage_control"`
+
+	// OOSConclusion 是给 LLM 的一句话结论。oos_valid=false 时它明确写成
+	// 「未锁定/不作为样本外证据：<原因>」，避免把窗口指标读成「样本外通过」。
+	OOSConclusion string `json:"oos_conclusion"`
+
+	// GateDecision is the L4 gate result. Pass requires BOTH:
+	//   - leakage control sealed: oos_valid=true AND oos_status=locked
+	//   - gap <= GateL4MaxSharpeGap AND AvgTestSharpe >= GateL4MinOOSSharpe
 	// where gap = 1 - AvgDegradation. May differ from OverallPass (which
 	// uses the engine's internal thresholds).
 	GateDecision
+}
+
+// leakageControlSummary 是自证块的可读镜像。
+type leakageControlSummary struct {
+	PurgeEmbargo   purgeEmbargoSummary   `json:"purge_embargo"`
+	TestWindowLock testWindowLockSummary `json:"test_window_lock"`
+	OOSValid       bool                  `json:"oos_valid"`
+	OOSStatus      string                `json:"oos_status"`
+	Warnings       []string              `json:"warnings,omitempty"`
+}
+
+type purgeEmbargoSummary struct {
+	PurgeDays   int    `json:"purge_days"`
+	EmbargoDays int    `json:"embargo_days"`
+	GapDays     int    `json:"gap_days"`
+	Source      string `json:"source"`
+}
+
+type testWindowLockSummary struct {
+	Locked   bool   `json:"locked"`
+	Digest   string `json:"digest,omitempty"`
+	Folds    int    `json:"folds,omitempty"`
+	Issuer   string `json:"issuer,omitempty"`
+	IssuedAt string `json:"issued_at,omitempty"`
 }
 
 type windowSummary struct {
@@ -284,7 +429,10 @@ type windowSummary struct {
 // summarizeWalkForwardReport compresses a full WalkForwardReport into
 // the summary struct and computes the L4 GateDecision. Returns nil for
 // nil input (defensive).
-func summarizeWalkForwardReport(r *domain.WalkForwardReport) *walkForwardSummary {
+//
+// control 是 core 的泄漏控制自证块；nil 表示响应里没有这个块，按未锁定处理
+// （不能默认「旧 core 就是有效的」）。
+func summarizeWalkForwardReport(r *domain.WalkForwardReport, control *LeakageControl) *walkForwardSummary {
 	if r == nil {
 		return nil
 	}
@@ -327,12 +475,27 @@ func summarizeWalkForwardReport(r *domain.WalkForwardReport) *walkForwardSummary
 	}
 	oosSharpe := r.AvgTestSharpe
 	oosUndefined := hasUndefinedMetric(r.UndefinedMetrics, "avg_test_sharpe")
-	passed := !avgDegradedUndefined && !oosUndefined &&
+	thresholdPassed := !avgDegradedUndefined && !oosUndefined &&
 		gap <= GateL4MaxSharpeGap && oosSharpe >= GateL4MinOOSSharpe
 
-	reason := gateReasonL4(passed, gap, oosSharpe)
+	reason := gateReasonL4(thresholdPassed, gap, oosSharpe)
 	if avgDegradedUndefined || oosUndefined {
 		reason = "not enough defined metrics to judge: " + undefinedReason(r.UndefinedMetrics, "avg_degradation", "avg_test_sharpe")
+	}
+
+	// 泄漏控制优先：没有锁定的报告，阈值再漂亮也不能读成「样本外通过」。
+	// 未锁定态的原因单独带出来，让 LLM 知道要补什么（隔离带 / 测试窗锁）。
+	leakSummary, unlockedReason := summarizeLeakageControl(control)
+	sealed := unlockedReason == ""
+
+	passed := sealed && thresholdPassed
+	recommendation := gateRecommendationL4(thresholdPassed, gap, oosSharpe)
+	conclusion := oosPassConclusion(passed, leakSummary, reason, gap)
+	if !sealed {
+		reason = GateReasonOOSNotLocked
+		recommendation = "本报告未锁定，不得作为样本外证据：" + unlockedReason +
+			"。窗口指标只能当稳健性参考，不能作为「样本外通过」的依据；请给出隔离带（purge_days / embargo_days）并让 core 签发测试窗锁后重跑。"
+		conclusion = "未锁定/不作为样本外证据：" + unlockedReason
 	}
 
 	return &walkForwardSummary{
@@ -346,13 +509,81 @@ func summarizeWalkForwardReport(r *domain.WalkForwardReport) *walkForwardSummary
 		PassRate:         r.PassRate,
 		Windows:          windows,
 		UndefinedMetrics: r.UndefinedMetrics,
+		LeakageControl:   leakSummary,
+		OOSConclusion:    conclusion,
 		GateDecision: GateDecision{
 			Level:          "L4",
 			Passed:         passed,
 			Reason:         reason,
-			Recommendation: gateRecommendationL4(passed, gap, oosSharpe),
+			Recommendation: recommendation,
 		},
 	}
+}
+
+// summarizeLeakageControl 把自证块压成可读镜像，并返回「为什么不能当样本外证据」。
+// 第二个返回值为空串表示已锁定（oos_valid=true 且 oos_status=locked 且 gap>=1）。
+func summarizeLeakageControl(c *LeakageControl) (*leakageControlSummary, string) {
+	if c == nil {
+		return nil, "响应未带 leakage_control 自证块（无法自证隔离带与测试窗锁）"
+	}
+	summary := &leakageControlSummary{
+		PurgeEmbargo: purgeEmbargoSummary{
+			PurgeDays:   c.PurgeEmbargo.PurgeDays,
+			EmbargoDays: c.PurgeEmbargo.EmbargoDays,
+			GapDays:     c.PurgeEmbargo.GapDays,
+			Source:      c.PurgeEmbargo.Source,
+		},
+		TestWindowLock: testWindowLockSummary{
+			Locked:   c.TestWindowLock.Locked,
+			Digest:   c.TestWindowLock.Digest,
+			Folds:    c.TestWindowLock.Folds,
+			Issuer:   c.TestWindowLock.Issuer,
+			IssuedAt: c.TestWindowLock.IssuedAt,
+		},
+		OOSValid:  c.OOSValid,
+		OOSStatus: c.OOSStatus,
+		Warnings:  c.Warnings,
+	}
+	if !c.OOSValid {
+		msg := "core 标记 oos_valid=false"
+		if len(c.Warnings) > 0 {
+			msg += "：" + strings.Join(c.Warnings, "；")
+		}
+		return summary, msg
+	}
+	if c.OOSStatus != OOSStatusLocked {
+		return summary, "oos_status=" + quoteOrEmpty(c.OOSStatus) + "（测试窗未锁定）"
+	}
+	if c.PurgeEmbargo.GapDays < 1 {
+		return summary, "隔离带 gap_days=" + strconv.Itoa(c.PurgeEmbargo.GapDays) + "（<1，训练与测试之间没有空出交易日）"
+	}
+	return summary, ""
+}
+
+// oosPassConclusion 生成锁定态下的一句话结论。
+func oosPassConclusion(passed bool, leak *leakageControlSummary, reason string, gap float64) string {
+	if passed {
+		if leak != nil {
+			return "样本外通过（已锁定，隔离带 gap_days=" + strconv.Itoa(leak.PurgeEmbargo.GapDays) + "）"
+		}
+		return "样本外通过（已锁定）"
+	}
+	switch reason {
+	case GateReasonSharpeGapExceeded:
+		return "样本外未通过（已锁定）：IS/OOS Sharpe 差距超阈值（gap=" + strconv.FormatFloat(gap, 'f', 2, 64) + "）"
+	case GateReasonLowOOSSharpe:
+		return "样本外未通过（已锁定）：OOS Sharpe 低于阈值"
+	default:
+		return "样本外未通过（已锁定）：" + reason
+	}
+}
+
+// quoteOrEmpty 让空状态在结论里也是显式的（而不是一段空白）。
+func quoteOrEmpty(s string) string {
+	if s == "" {
+		return `""`
+	}
+	return strconv.Quote(s)
 }
 
 // hasUndefinedMetric 判断某个指标是否被 core 显式标成未定义。

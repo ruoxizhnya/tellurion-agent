@@ -15,6 +15,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/tools/builtin"
 )
 
 // ── universe → 显式股票池 ────────────────────────────────────────────
@@ -120,18 +121,58 @@ func NewHTTPWalkForwardRunner(c *client.BacktestClient) *HTTPWalkForwardRunner {
 // RunWalkForward 实现 builtin.WalkForwardRunner。
 //
 // core 的 DTO 没有 index_code：与旧进程内适配器一致，stockPool 原样提交。
+// band 来自调用方显式输入，这里不补默认值；core 缺隔离带会 400（无报告）。
 func (r *HTTPWalkForwardRunner) RunWalkForward(
 	ctx context.Context,
 	strategyName string,
 	stockPool []string,
 	startDate, endDate string,
 	params domain.WalkForwardParams,
-) (*domain.WalkForwardReport, error) {
-	return r.c.RunWalkForward(ctx, client.WalkForwardRequest{
+	band builtin.PurgeEmbargo,
+) (*builtin.WalkForwardOutcome, error) {
+	outcome, err := r.c.RunWalkForward(ctx, client.WalkForwardRequest{
 		Strategy:          strategyName,
 		StockPool:         stockPool,
 		StartDate:         startDate,
 		EndDate:           endDate,
 		WalkForwardParams: params,
+		PurgeEmbargo: client.PurgeEmbargo{
+			PurgeDays:   band.PurgeDays,
+			EmbargoDays: band.EmbargoDays,
+		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	return &builtin.WalkForwardOutcome{
+		Report:         outcome.Report,
+		LeakageControl: toBuiltinLeakageControl(outcome.LeakageControl),
+	}, nil
+}
+
+// toBuiltinLeakageControl 把线上自证块映射成工具层的窄类型。
+// nil 原样返回 nil —— 「响应里没有自证块」必须一路传到工具层按未锁定处理，
+// 不能在这里补一个默认「有效」的空块。
+func toBuiltinLeakageControl(c *client.WalkForwardLeakageControl) *builtin.LeakageControl {
+	if c == nil {
+		return nil
+	}
+	return &builtin.LeakageControl{
+		PurgeEmbargo: builtin.PurgeEmbargoAttestation{
+			PurgeDays:   c.PurgeEmbargo.PurgeDays,
+			EmbargoDays: c.PurgeEmbargo.EmbargoDays,
+			GapDays:     c.PurgeEmbargo.GapDays,
+			Source:      c.PurgeEmbargo.Source,
+		},
+		TestWindowLock: builtin.TestWindowLockAttestation{
+			Locked:   c.TestWindowLock.Locked,
+			Digest:   c.TestWindowLock.Digest,
+			Folds:    c.TestWindowLock.Folds,
+			Issuer:   c.TestWindowLock.Issuer,
+			IssuedAt: c.TestWindowLock.IssuedAt,
+		},
+		OOSValid:  c.OOSValid,
+		OOSStatus: c.OOSStatus,
+		Warnings:  c.Warnings,
+	}
 }

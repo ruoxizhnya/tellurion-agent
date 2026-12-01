@@ -234,8 +234,13 @@ tools:
       Run walk-forward validation to detect overfitting (L4 gate, ~minutes).
       Splits the date range into train/test windows, runs backtest on each,
       and measures out-of-sample performance degradation. Returns avg OOS
-      Sharpe, degradation ratio, overfit score, and per-window breakdown.
-      Only call after L1-L3 gates pass. Slow (~minutes).
+      Sharpe, degradation ratio, overfit score, per-window breakdown, and a
+      leakage_control attestation (oos_valid / oos_status). Only call after
+      L1-L3 gates pass. Slow (~minutes). The leakage band is REQUIRED: without
+      purge_days + embargo_days >= 1 core rejects the request (400, no report),
+      and the tool itself refuses to invent a default. When
+      leakage_control.oos_valid is false the result is NOT out-of-sample
+      evidence — oos_conclusion says so explicitly.
     endpoint: "/api/tools/walk_forward_validate"
     parameters:
       - name: strategy_name
@@ -264,6 +269,14 @@ tools:
         description: "Test window size in trading days (~60 = 3 months). Also used as step size."
         required: false
         default: 60
+      - name: purge_days
+        type: int
+        description: "Trading days cut from the tail of each training window (leakage band). REQUIRED, no default — core answers 400 with no report when it is missing, negative, or both days sum to 0. Pick a value >= the strategy's label horizon."
+        required: true
+      - name: embargo_days
+        type: int
+        description: "Extra trading days left empty between training end and test start. REQUIRED, no default; purge_days + embargo_days must be >= 1."
+        required: true
 
   # ═══ Group 6: Gene Pool — factor + strategy CRUD ═══════════════════
 

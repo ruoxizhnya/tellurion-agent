@@ -119,19 +119,31 @@ func TestHTTPBacktestRunner_FailedIsError(t *testing.T) {
 }
 
 // TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint：walk-forward 只提交
-// 一次粗粒度请求，不逐窗口远程调用。
+// 一次粗粒度请求，不逐窗口远程调用；隔离带随请求显式提交，自证块随响应回传。
 func TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint(t *testing.T) {
-	stub, runner := newRunnerStub(t, `{"strategy_id":"expression_template","windows":[],"avg_test_sharpe":1.0}`)
+	stub, runner := newRunnerStub(t, `{"strategy_id":"expression_template","windows":[],"avg_test_sharpe":1.0,
+		"leakage_control":{"purge_embargo":{"purge_days":5,"embargo_days":2,"gap_days":7,"source":"request"},
+		"test_window_lock":{"locked":true,"digest":"sha256:abc","folds":3,"issuer":"core.walkforward","issued_at":"2026-12-01T00:00:00Z"},
+		"oos_valid":true,"oos_status":"locked"}}`)
 	wf := NewHTTPWalkForwardRunner(runner.c)
 
-	report, err := wf.RunWalkForward(
+	outcome, err := wf.RunWalkForward(
 		context.Background(), "expression_template", []string{"csi300"},
 		"2021-01-01", "2023-12-31",
 		domain.WalkForwardParams{TrainDays: 250, TestDays: 60, StepDays: 60},
+		builtin.PurgeEmbargo{PurgeDays: 5, EmbargoDays: 2},
 	)
 	require.NoError(t, err)
-	require.NotNil(t, report)
-	assert.Equal(t, "expression_template", report.StrategyID)
+	require.NotNil(t, outcome)
+	require.NotNil(t, outcome.Report)
+	assert.Equal(t, "expression_template", outcome.Report.StrategyID)
+
+	// 自证块要映射到工具层的窄类型（nil 不能被补成「默认有效」）。
+	require.NotNil(t, outcome.LeakageControl)
+	assert.True(t, outcome.LeakageControl.OOSValid)
+	assert.Equal(t, builtin.OOSStatusLocked, outcome.LeakageControl.OOSStatus)
+	assert.Equal(t, 7, outcome.LeakageControl.PurgeEmbargo.GapDays)
+	assert.True(t, outcome.LeakageControl.TestWindowLock.Locked)
 
 	require.Len(t, stub.reqs, 1, "walk-forward 必须是一次请求，不是逐窗口调用")
 	body := stub.reqs[0]
@@ -140,4 +152,27 @@ func TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, float64(250), wfp["TrainDays"])
 	assert.Equal(t, float64(60), wfp["TestDays"])
+	// 隔离带是 core 必填项，键名必须是 snake_case 的 purge_embargo。
+	pe, ok := body["purge_embargo"].(map[string]any)
+	require.True(t, ok, "请求体缺 purge_embargo（core 会 400）: %v", body)
+	assert.Equal(t, float64(5), pe["purge_days"])
+	assert.Equal(t, float64(2), pe["embargo_days"])
+}
+
+// TestHTTPWalkForwardRunner_RejectionPropagatesFieldName：core 的 400 原文
+// 必须一路带到工具层（点名非法项），不能被适配器概括掉。
+func TestHTTPWalkForwardRunner_RejectionPropagatesFieldName(t *testing.T) {
+	stub, runner := newRunnerStub(t, `{"error":"purge_days 不能为负：-1","code":"invalid_argument"}`)
+	stub.status = http.StatusBadRequest
+	wf := NewHTTPWalkForwardRunner(runner.c)
+
+	_, err := wf.RunWalkForward(
+		context.Background(), "expression_template", []string{"csi300"},
+		"2021-01-01", "2023-12-31",
+		domain.WalkForwardParams{TrainDays: 250, TestDays: 60, StepDays: 60},
+		builtin.PurgeEmbargo{PurgeDays: -1, EmbargoDays: 2},
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "purge_days 不能为负")
+	assert.ErrorIs(t, err, client.ErrWalkForwardRejected)
 }

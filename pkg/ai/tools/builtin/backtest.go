@@ -309,6 +309,26 @@ func optionalInt(args map[string]interface{}, field string, defaultVal int) (int
 	}
 }
 
+// requireInt extracts a required int field. 缺失即报错 —— 用于「必须由调用方
+// 显式给出、不许代填默认值」的参数（例如 walk-forward 的隔离带）。
+// 类型口径与 optionalInt 一致（int / int64 / float64）。
+func requireInt(args map[string]interface{}, field string) (int, error) {
+	v, ok := args[field]
+	if !ok {
+		return 0, fmt.Errorf("%w: missing required field %q", tools.ErrInvalidArgs, field)
+	}
+	switch n := v.(type) {
+	case int:
+		return n, nil
+	case int64:
+		return int(n), nil
+	case float64:
+		return int(n), nil
+	default:
+		return 0, fmt.Errorf("%w: field %q must be an int, got %T", tools.ErrInvalidArgs, field, v)
+	}
+}
+
 // optionalStringSlice extracts an optional []string field; returns nil if
 // absent. Accepts both []string and []interface{} of strings (the latter is
 // what json.Unmarshal produces for a JSON array). Returns an empty (non-nil)

@@ -150,14 +150,23 @@ walk_forward_validate(
   strategy_name=<yaml 中的 name>,
   stock_pool=$symbols,
   start_date=$start_date,
-  end_date=$end_date
+  end_date=$end_date,
+  purge_days=<至少为主标签跨度，例如 5>,   # 必填，没有默认值
+  embargo_days=<0 或正数，合计 >= 1>       # 必填，没有默认值
 )
-  → {avg_test_sharpe, avg_degradation, per_window: [...], gate_decision: {level, passed, reason, recommendation}}
+  → {avg_test_sharpe, avg_degradation, per_window: [...], leakage_control, oos_conclusion,
+     gate_decision: {level, passed, reason, recommendation}}
 
-决策点 (per degradation 范围):
-  - degradation ≥ 0.70  → 低过拟合，通过 L4 ✓ → 进入 Step 8
-  - 0.50 ≤ degradation < 0.70 → 中等过拟合，记录但可保存 → 进入 Step 8
-  - degradation < 0.50  → 高过拟合，**必须放弃** → 回到 Step 2
+隔离带（core V-27）：缺 purge_days / embargo_days、任一为负、或两项合计为 0 都会被
+core 直接 400 且**不产出报告**；工具层在本地就拒绝缺参，不会代填默认值。
+
+决策点:
+  - leakage_control.oos_valid=false 或 oos_status≠locked → **未锁定/不作为样本外证据**，
+    无论 avg_degradation 多好都不得当作「样本外通过」，先检查隔离带与锁再重跑
+  - 已锁定（oos_valid=true, oos_status=locked）后按 degradation 范围判:
+    - degradation ≥ 0.70  → 低过拟合，通过 L4 ✓ → 进入 Step 8
+    - 0.50 ≤ degradation < 0.70 → 中等过拟合，记录但可保存 → 进入 Step 8
+    - degradation < 0.50  → 高过拟合，**必须放弃** → 回到 Step 2
 ```
 
 ### Step 8: 保存到基因池

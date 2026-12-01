@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,7 +11,8 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 )
 
-// walkForwardReportBody 照 core `domain.WalkForwardReport` 的线上形状。
+// walkForwardReportBody 照 core `domain.WalkForwardReport` 的线上形状，
+// 并带上 V-27 起并入 200 响应的 `leakage_control` 自证块。
 const walkForwardReportBody = `{
 	"strategy_id":"expression_template",
 	"universe":"csi300",
@@ -20,17 +22,22 @@ const walkForwardReportBody = `{
 	"avg_test_sharpe":1.1,"avg_test_return":0.08,"avg_test_max_drawdown":-0.05,
 	"avg_degradation":0.79,"pass_rate":1,"overall_pass":true,
 	"std_test_sharpe":0,"std_degradation":0,
-	"overfit_score":0.2,"prob_no_overfit":0.8,"stability_score":0.9
+	"overfit_score":0.2,"prob_no_overfit":0.8,"stability_score":0.9,
+	"leakage_control":{
+		"purge_embargo":{"purge_days":5,"embargo_days":2,"gap_days":7,"source":"request"},
+		"test_window_lock":{"locked":true,"digest":"sha256:abc","folds":3,"issuer":"core.walkforward","issued_at":"2026-12-01T00:00:00Z"},
+		"oos_valid":true,"oos_status":"locked"}
 }`
 
 // TestRunWalkForward_RequestShapeAndDecode 钉住 `POST /api/walkforward` 的
-// 提交形状（QT-17 S3-c-3 / D24 第 8 类）：strategy_params 与
-// walk_forward_params 都要在请求体里，响应按 domain.WalkForwardReport 解。
+// 提交形状（QT-17 S3-c-3 / D24 第 8 类）：strategy_params、walk_forward_params
+// 与**必填**的 purge_embargo 都要在请求体里，响应按 domain.WalkForwardReport
+// + leakage_control 解。
 func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 	stub, rawURL := newStubServer(t, walkForwardReportBody)
 	c := NewBacktestClient(rawURL, WithInsecureLoopback())
 
-	report, err := c.RunWalkForward(context.Background(), WalkForwardRequest{
+	outcome, err := c.RunWalkForward(context.Background(), WalkForwardRequest{
 		Strategy:       "expression_template",
 		StockPool:      []string{"600000.SH"},
 		StartDate:      "2021-01-01",
@@ -39,9 +46,14 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 		WalkForwardParams: domain.WalkForwardParams{
 			TrainDays: 250, TestDays: 60, StepDays: 60,
 		},
+		PurgeEmbargo: PurgeEmbargo{PurgeDays: 5, EmbargoDays: 2},
 	})
 	if err != nil {
 		t.Fatalf("RunWalkForward: %v", err)
+	}
+	report := outcome.Report
+	if report == nil {
+		t.Fatal("outcome.Report 不能为 nil")
 	}
 
 	req := stub.lastRequest(t)
@@ -67,6 +79,14 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 	if wfp["TrainDays"] != float64(250) || wfp["TestDays"] != float64(60) || wfp["StepDays"] != float64(60) {
 		t.Errorf("walk_forward_params = %v，窗口参数没提交对", wfp)
 	}
+	// 隔离带是 core 的必填项：键名必须逐字对齐（缺键 ⇒ core 400 且无报告）。
+	pe, ok := body["purge_embargo"].(map[string]any)
+	if !ok {
+		t.Fatalf("请求体缺 purge_embargo（core 会 400）: %v", body)
+	}
+	if pe["purge_days"] != float64(5) || pe["embargo_days"] != float64(2) {
+		t.Errorf("purge_embargo = %v，隔离带没提交对", pe)
+	}
 
 	if report.StrategyID != "expression_template" || len(report.Windows) != 1 {
 		t.Fatalf("报告解码不对: %+v", report)
@@ -74,10 +94,46 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 	if report.AvgTestSharpe != 1.1 || report.Windows[0].TestSharpe != 1.1 {
 		t.Errorf("窗口指标没透传: %+v", report.Windows[0])
 	}
+
+	// 自证块必须一起解出来：只有 locked + oos_valid 才能当样本外证据。
+	lc := outcome.LeakageControl
+	if lc == nil {
+		t.Fatal("leakage_control 没解出来")
+	}
+	if !lc.Sealed() {
+		t.Errorf("期望 locked+valid，实际 oos_valid=%v oos_status=%q", lc.OOSValid, lc.OOSStatus)
+	}
+	if lc.PurgeEmbargo.PurgeDays != 5 || lc.PurgeEmbargo.EmbargoDays != 2 || lc.PurgeEmbargo.GapDays != 7 {
+		t.Errorf("隔离带自证块没透传: %+v", lc.PurgeEmbargo)
+	}
+	if !lc.TestWindowLock.Locked || lc.TestWindowLock.Folds != 3 {
+		t.Errorf("测试窗锁自证块没透传: %+v", lc.TestWindowLock)
+	}
+}
+
+// TestRunWalkForward_MissingLeakageControl 钉住「响应没有自证块」不是「默认有效」：
+// 客户端只如实报告缺块（nil），是否可用由工具层按未锁定判定。
+func TestRunWalkForward_MissingLeakageControl(t *testing.T) {
+	_, rawURL := newStubServer(t, `{"strategy_id":"s","windows":[],"avg_test_sharpe":1.0}`)
+	c := NewBacktestClient(rawURL, WithInsecureLoopback())
+
+	outcome, err := c.RunWalkForward(context.Background(), WalkForwardRequest{
+		Strategy: "s", StartDate: "2021-01-01", EndDate: "2023-12-31",
+		PurgeEmbargo: PurgeEmbargo{PurgeDays: 5},
+	})
+	if err != nil {
+		t.Fatalf("RunWalkForward: %v", err)
+	}
+	if outcome.LeakageControl != nil {
+		t.Fatalf("响应没带 leakage_control 时不能编一个默认块: %+v", outcome.LeakageControl)
+	}
+	if (&WalkForwardLeakageControl{}).Sealed() {
+		t.Error("零值自证块不能算 sealed")
+	}
 }
 
 func TestRunWalkForward_Non200IsError(t *testing.T) {
-	stub, rawURL := newStubServer(t, `{"error":"invalid strategy_params"}`)
+	stub, rawURL := newStubServer(t, `{"error":"invalid strategy_params","code":"invalid_argument"}`)
 	stub.setStatus(http.StatusBadRequest)
 	c := NewBacktestClient(rawURL, WithInsecureLoopback())
 
@@ -89,6 +145,61 @@ func TestRunWalkForward_Non200IsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "400") || !strings.Contains(err.Error(), "invalid strategy_params") {
 		t.Errorf("错误必须带上状态码与 core 的原文，got %v", err)
+	}
+}
+
+// TestRunWalkForward_RejectionNamesOffendingField 钉住 400 的回读口径：
+// core 的 `{"error": "..."}` 文案点名了哪一项不合法，本仓不得把它概括成
+// 「请求失败」。隔离带三项拒绝（缺失 / 负数 / 两项皆 0）逐一验。
+func TestRunWalkForward_RejectionNamesOffendingField(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantWord string
+	}{
+		{
+			name:     "隔离带缺失",
+			status:   http.StatusBadRequest,
+			body:     `{"error":"purge_embargo is required: 未配置隔离带的 walk-forward 报告 gap=0，不得作为样本外证据；请给出 purge_days / embargo_days（合计 ≥1 个交易日）","code":"invalid_argument"}`,
+			wantWord: "purge_embargo is required",
+		},
+		{
+			name:     "purge_days 为负",
+			status:   http.StatusBadRequest,
+			body:     `{"error":"purge_days 不能为负：-1","code":"invalid_argument"}`,
+			wantWord: "purge_days 不能为负",
+		},
+		{
+			name:     "两项皆 0",
+			status:   http.StatusBadRequest,
+			body:     `{"error":"purge/embargo 已配置但 purge_days 与 embargo_days 都是 0 —— 等于没有隔离带","code":"invalid_argument"}`,
+			wantWord: "purge_days 与 embargo_days 都是 0",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub, rawURL := newStubServer(t, tc.body)
+			stub.setStatus(tc.status)
+			c := NewBacktestClient(rawURL, WithInsecureLoopback())
+
+			_, err := c.RunWalkForward(context.Background(), WalkForwardRequest{
+				Strategy: "s", StartDate: "2021-01-01", EndDate: "2023-12-31",
+			})
+			if err == nil {
+				t.Fatal("400 必须变成 error")
+			}
+			if !errors.Is(err, ErrWalkForwardRejected) {
+				t.Errorf("应当可判定为 ErrWalkForwardRejected，got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantWord) {
+				t.Errorf("错误必须点名非法项 %q，got %v", tc.wantWord, err)
+			}
+			var rejected *WalkForwardRejectedError
+			if !errors.As(err, &rejected) || rejected.StatusCode != http.StatusBadRequest {
+				t.Errorf("状态码没带出来: %v", err)
+			}
+		})
 	}
 }
 

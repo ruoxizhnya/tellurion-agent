@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai/gene_pool"
+	"tellurion-agent/pkg/ai/tools/builtin"
 	"tellurion-agent/pkg/aistore"
 )
 
@@ -25,8 +26,8 @@ import (
 // registration, not execution.
 type stubWFRunner struct{}
 
-func (stubWFRunner) RunWalkForward(_ context.Context, _ string, _ []string, _, _ string, _ domain.WalkForwardParams) (*domain.WalkForwardReport, error) {
-	return &domain.WalkForwardReport{}, nil
+func (stubWFRunner) RunWalkForward(_ context.Context, _ string, _ []string, _, _ string, _ domain.WalkForwardParams, _ builtin.PurgeEmbargo) (*builtin.WalkForwardOutcome, error) {
+	return &builtin.WalkForwardOutcome{Report: &domain.WalkForwardReport{}}, nil
 }
 
 // stubResearchProfile satisfies builtin.ResearchProfileClient for registry

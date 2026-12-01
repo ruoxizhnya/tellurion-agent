@@ -62,6 +62,10 @@ const (
 	GateReasonExcessiveDrawdown = "excessive_drawdown"
 	GateReasonSharpeGapExceeded = "sharpe_gap_exceeded"
 	GateReasonLowOOSSharpe      = "low_oos_sharpe"
+	// GateReasonOOSNotLocked 表示 core 的泄漏控制没锁定这份报告
+	// （oos_valid=false / oos_status=unlocked / 响应没有 leakage_control 自证块），
+	// 此时无论窗口指标多好都不能声称「样本外通过」。
+	GateReasonOOSNotLocked = "oos_not_locked"
 )
 
 // ─── Gate recommendation templates ─────────────────────────────────────

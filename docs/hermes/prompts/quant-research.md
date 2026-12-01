@@ -119,8 +119,9 @@ expression:
    → L3 门禁: 标准回测
    → Sharpe < 0.5: 分析 risk_warnings，修正策略，回到步骤 5
 
-7. walk_forward_validate(strategy_name, stock_pool, start, end)
-   → L4 门禁: 过拟合检测
+7. walk_forward_validate(strategy_name, stock_pool, start, end, purge_days, embargo_days)
+   → L4 门禁: 过拟合检测（purge_days / embargo_days 必填，没有默认值；缺失或合计为 0 会被 core 400）
+   → leakage_control.oos_valid=false: 未锁定/不作为样本外证据，不得当作「样本外通过」
    → degradation < 0.50: 高过拟合，放弃因子，回到步骤 2
    → degradation ≥ 0.70: 通过
 
@@ -212,9 +213,11 @@ Hermes:
      → {total_return: 0.12, sharpe: 0.8, max_drawdown: -0.08, risk_level: "low"}
      → Sharpe > 0.5 ✓
 
-  7. 调用 walk_forward_validate("momentum_20d", [...], "2020-01-01", "2024-01-01")
-     → {avg_test_sharpe: 0.65, avg_degradation: 0.78, overall_pass: true}
-     → degradation > 0.70 ✓
+  7. 调用 walk_forward_validate("momentum_20d", [...], "2020-01-01", "2024-01-01", 5, 2)
+     → {avg_test_sharpe: 0.65, avg_degradation: 0.78, overall_pass: true,
+        leakage_control: {oos_valid: true, oos_status: "locked"},
+        oos_conclusion: "样本外通过（已锁定…）"}
+     → 已锁定 + degradation > 0.70 ✓
 
   8. 调用 save_factor(name="momentum_20d", category="momentum", formula="ts_rank(close, 20)", ic=0.045, ...)
      （ic 取自第 6 步回测结果 —— compute_factor_ic 未提供，ADR-041）

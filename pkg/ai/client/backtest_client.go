@@ -490,6 +490,20 @@ func (c *BacktestClient) GetBacktestResult(ctx context.Context, jobID string) (*
 	return btResp.classify(true)
 }
 
+// PurgeEmbargo 是训练段与测试段之间的泄漏隔离带（交易日粒度），对应 core 的
+// `walkforward.PurgeEmbargoSpec`。字段名逐条对齐线上 snake_case。
+//
+// 这是 core V-27 起的**必填**参数：缺字段、两项皆 0、任一为负都会换回 400 且
+// 不产出报告。本类型只负责线上形状，不在客户端代填默认值 —— 生效值必须是
+// 调用方显式给出的输入。
+type PurgeEmbargo struct {
+	PurgeDays   int `json:"purge_days"`
+	EmbargoDays int `json:"embargo_days"`
+}
+
+// Gap 返回训练段与测试段之间应空出的交易日总数。
+func (p PurgeEmbargo) Gap() int { return p.PurgeDays + p.EmbargoDays }
+
 // WalkForwardRequest 是 `POST /api/walkforward` 的请求体。
 //
 // 字段逐条对齐 core 的 `walkforward.WalkForwardRequest`：**没有 index_code**
@@ -502,13 +516,91 @@ type WalkForwardRequest struct {
 	EndDate           string                   `json:"end_date"`
 	StrategyParams    map[string]any           `json:"strategy_params,omitempty"`
 	WalkForwardParams domain.WalkForwardParams `json:"walk_forward_params"`
+	// PurgeEmbargo 必填（V-27 fail-closed）。刻意不加 omitempty：请求体里必须
+	// 看得见这项输入，而不是靠「没写」隐式表示「按 0 跑」。
+	PurgeEmbargo PurgeEmbargo `json:"purge_embargo"`
 }
+
+// oos_status 取值（core `cmd/analysis/walkforward_leakage.go` 的枚举）。
+const (
+	// OOSStatusLocked 服务端已为该身份签发/复判测试窗锁，且隔离带 gap >= 1。
+	OOSStatusLocked = "locked"
+	// OOSStatusUnlocked 没有测试窗锁（批量侧就是这一类），报告不得声称 OOS 有效。
+	OOSStatusUnlocked = "unlocked"
+)
+
+// WalkForwardPurgeEmbargoAttestation 是本次运行真正生效的隔离带及其来源。
+type WalkForwardPurgeEmbargoAttestation struct {
+	PurgeDays   int    `json:"purge_days"`
+	EmbargoDays int    `json:"embargo_days"`
+	GapDays     int    `json:"gap_days"`
+	Source      string `json:"source"`
+}
+
+// WalkForwardTestWindowLockAttestation 是测试窗锁的状态（谁签发、几折、何时）。
+type WalkForwardTestWindowLockAttestation struct {
+	Locked   bool   `json:"locked"`
+	Digest   string `json:"digest,omitempty"`
+	Folds    int    `json:"folds,omitempty"`
+	Issuer   string `json:"issuer,omitempty"`
+	IssuedAt string `json:"issued_at,omitempty"`
+}
+
+// WalkForwardLeakageControl 是 core 并入 200 响应的 `leakage_control` 自证块（V-27）。
+//
+// 只有 `oos_valid=true` 且 `oos_status=locked` 的报告才可以当作样本外证据；
+// 拒绝态（缺隔离带 / 改参）是 400 且不产出报告，因此不会解到这个结构体。
+type WalkForwardLeakageControl struct {
+	PurgeEmbargo   WalkForwardPurgeEmbargoAttestation   `json:"purge_embargo"`
+	TestWindowLock WalkForwardTestWindowLockAttestation `json:"test_window_lock"`
+	OOSValid       bool                                 `json:"oos_valid"`
+	OOSStatus      string                               `json:"oos_status"`
+	Warnings       []string                             `json:"warnings,omitempty"`
+}
+
+// Sealed 是「这份报告的样本外结论立得住」的唯一判据。
+//
+// 三个条件缺一不可：自证块存在、core 标记 oos_valid、状态是 locked。
+func (c *WalkForwardLeakageControl) Sealed() bool {
+	return c != nil && c.OOSValid && c.OOSStatus == OOSStatusLocked
+}
+
+// WalkForwardOutcome 是一次成功 walk-forward 响应的两个部分。
+//
+// LeakageControl 为 nil 表示响应里**没有**自证块（旧 core 或非本端点产出）：
+// 那不是「默认有效」，调用方必须按未锁定处理。
+type WalkForwardOutcome struct {
+	Report         *domain.WalkForwardReport
+	LeakageControl *WalkForwardLeakageControl
+}
+
+// ErrWalkForwardRejected 标记 core 以非 200 拒绝了这次 walk-forward 请求
+// （400 参数非法 / 测试窗改参、500 窗口执行失败）。判据用
+// errors.Is(err, ErrWalkForwardRejected)，不要去比错误文案。
+var ErrWalkForwardRejected = errors.New("walk-forward rejected")
+
+// WalkForwardRejectedError 带上 HTTP 状态码与 core 回的原因原文。
+//
+// 400 的文案由 core 点名非法项（`purge_embargo is required: ...`、
+// `purge_days 不能为负：-1`、`测试窗已锁定（...）`），这里原样透出，不翻译、
+// 不概括成「参数错误」。
+type WalkForwardRejectedError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *WalkForwardRejectedError) Error() string {
+	return fmt.Sprintf("walk-forward API returned status %d: %s", e.StatusCode, e.Message)
+}
+
+func (e *WalkForwardRejectedError) Unwrap() error { return ErrWalkForwardRejected }
 
 // RunWalkForward 提交一次 walk-forward（D24 第 8 类粗粒度动作，裁-12）。
 //
-// 响应是 core 的 `domain.WalkForwardReport` 原样 JSON（200）。错误语义：
-// 400（参数非法，点名键）、500（窗口执行失败）—— 两者都不在本仓改写文案。
-func (c *BacktestClient) RunWalkForward(ctx context.Context, reqBody WalkForwardRequest) (*domain.WalkForwardReport, error) {
+// 响应是 core 的 `domain.WalkForwardReport` + 并入的 `leakage_control` 自证块
+// （200）。错误语义：400（参数非法，点名键）、500（窗口执行失败）—— 两者都
+// 原样透出 core 的文案，不在本仓改写。
+func (c *BacktestClient) RunWalkForward(ctx context.Context, reqBody WalkForwardRequest) (*WalkForwardOutcome, error) {
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal walk-forward request: %w", err)
@@ -527,15 +619,48 @@ func (c *BacktestClient) RunWalkForward(ctx context.Context, reqBody WalkForward
 
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("walk-forward API returned status %d: %s",
-			resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, &WalkForwardRejectedError{
+			StatusCode: resp.StatusCode,
+			Message:    errorMessage(msg),
+		}
 	}
 
-	var report domain.WalkForwardReport
-	if err := json.NewDecoder(resp.Body).Decode(&report); err != nil {
+	// 报告自带 MarshalJSON（NaN/Inf ⇒ null + undefined_metrics），但**没有**
+	// UnmarshalJSON，所以嵌入后按字段正常解码；自证块是同级的第二个键。
+	var body200 struct {
+		domain.WalkForwardReport
+		LeakageControl *WalkForwardLeakageControl `json:"leakage_control"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body200); err != nil {
 		return nil, fmt.Errorf("failed to decode walk-forward response: %w", err)
 	}
-	return &report, nil
+	return &WalkForwardOutcome{
+		Report:         &body200.WalkForwardReport,
+		LeakageControl: body200.LeakageControl,
+	}, nil
+}
+
+// errorMessage 从 core 的错误响应体里取出给人看的原因。
+//
+// core 的错误体固定是 `{"error": "<文案>", "code": "<码>"}`（httpserver.writeError），
+// 文案本身就是「哪一项不合法」。解析不出来时退回原始文本 —— 总之不能把原因吞成
+// 一句「请求失败」。
+func errorMessage(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "(响应体为空，core 未给出原因)"
+	}
+	var payload struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err == nil && payload.Error != "" {
+		if payload.Code != "" {
+			return payload.Error + " (code=" + payload.Code + ")"
+		}
+		return payload.Error
+	}
+	return trimmed
 }
 
 // Health checks if the backtest service is healthy.

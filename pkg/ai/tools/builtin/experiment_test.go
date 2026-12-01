@@ -93,6 +93,8 @@ func TestWalkForwardTool_RecordsExperimentRow(t *testing.T) {
 		"stock_pool":    []string{"000001.SZ"},
 		"start_date":    "2022-01-01",
 		"end_date":      "2023-01-01",
+		"purge_days":    5,
+		"embargo_days":  2,
 	})
 	require.NoError(t, err)
 
