@@ -277,3 +277,48 @@ M4 适配器丢掉 ctx 锁声明（http_runner.go：删掉 LockedParamsFromConte
       的未知键用例），所以指纹只留在 agent 侧记录（Result.Lock / 实验 params）。
     - 跨进程的绑定（换实例后同版本异锁）：本轮只做进程内绑定（pipeline 实例
       按 (run, 策略版本) 记录）。跨进程要持久化绑定表，落点在 core/存储，未建。
+
+================================================================
+持久化腿 · 跨进程锁绑定台账（2026-12-01，提交 847171a）
+================================================================
+
+判据
+    go test ./pkg/aistore -run 'TestLockBindings' -v        （需 TEST_DATABASE_DSN）
+        TestLockBindings_ConflictAndAppendOnly：同版本同指纹幂等；异指纹
+          ErrLockBindingConflict；冲突后回读仍是第一份；换连接（等价换进程）
+          仍冲突；未绑定的版本 ok=false 且不是错误。
+        TestLockBindings_UnreadableIsError：连接池已关闭 ⇒ 返回 error，且不是
+          ErrLockBindingConflict（存储故障 ≠ 冲突）。
+    go test ./pkg/ai/pipeline -run 'TestPipeline_LockStore' -v
+        ConflictRejectsBeforeDispatch：ErrLockedParamsDrift + 零请求 + Result.Lock=nil。
+        UnavailableFailsClosed：台账不可用 ⇒ 拒跑，错误点名 ai.lock_bindings，零请求。
+        RecordsDerivedBinding：台账内容与出网体逐项等于派生锁。
+
+破坏验证（逐条改坏 → 跑 → 逐字节还原）
+
+M-A 冲突检测改成覆盖写（aistore/lock_bindings.go：
+   ON CONFLICT DO NOTHING → ON CONFLICT (strategy_version) DO UPDATE SET
+   fingerprint = EXCLUDED.fingerprint）
+    --- FAIL: TestLockBindings_ConflictAndAppendOnly
+        lock_bindings_test.go:60: An error is expected but got nil.
+    ⇒ 覆盖写把冲突抹平，异指纹不再报错。还原后复绿。
+
+M-B 读不到台账当无冲突（pipeline.go persistLock：BindLock 之后直接 return nil）
+    --- FAIL: TestPipeline_LockStoreConflictRejectsBeforeDispatch
+        lock_binding_store_test.go:52: An error is expected but got nil.
+    --- FAIL: TestPipeline_LockStoreUnavailableFailsClosed
+        lock_binding_store_test.go:69: An error is expected but got nil.
+    ⇒ 台账故障与冲突都被当成放行。还原后复绿。
+
+M-C 执行前拒改成事后记日志（pipeline.go declareLock：persistLock 失败只
+   p.log，不 return）
+    --- FAIL: TestPipeline_LockStoreConflictRejectsBeforeDispatch
+        lock_binding_store_test.go:52: An error is expected but got nil.
+    --- FAIL: TestPipeline_LockStoreUnavailableFailsClosed
+        lock_binding_store_test.go:69: An error is expected but got nil.
+    ⇒ 请求已经发出去了才留下一条日志。还原后复绿。
+
+真栈（同一策略版本只改锁值）
+    见 reports/v2/E-V40-1/real-stack-lock-bindings.log：exp 16 completed 并绑
+    定 18d06bc1→deea2461；exp 17/18 在创建期被 drift 拒，台账指纹未变，
+    core 的 run.backtest_results 计数 14→14（零执行）。

@@ -1,0 +1,56 @@
+E-V40-1 · 真栈演练：跨进程锁绑定台账（同一策略版本、只改 YAML 锁值）
+
+镜像与代码坐标
+    agent 仓 HEAD    847171aac6f34f13856a59bf9a9908e4b64fba32
+                     （feat(ai): 锁绑定改成跨进程持久台账，冲突在出网前拒）
+    镜像 tag         tellurion-ai-service:realauth
+    镜像 ID          sha256:df44a1588019826ab2249712cf33f3e5e2349aa451ae5aa7075c4a0f2b275a86
+    构建时间         2026-12-01T08:07:41Z
+    栈               tellurion-realauth（ai-service 9086 / postgres 55432）
+    新表             ai.lock_bindings（迁移随启动执行，已确认存在）
+
+入口（新造的「只改 YAML 锁值」通道）
+    POST /api/explore/runs 新增可选字段 `lock_declaration`（三键）。
+    它被**写进策略产物**（YAML 的 backtest 段）之后才派生锁 —— 指纹、绑定台账、
+    创建期闸门照常生效，不是绕开锁的旁路。取值在启动前校验。
+
+演练三步（同一描述、同一 seed=42、同一区间与票池）
+
+  ① 基线：不带 lock_declaration（生成器声明 next_open / 0.001 / 0.0003）
+     run_id   597bc3c9-7ec2-4724-9d3c-dace49737396
+     exp 16   status=completed
+              strategy_version = 18d06bc1a756fc07ec34f03df1a6dc04117d437b60c374b24d18625648f1c561
+              lock_fingerprint = deea2461e2bc3db3ee30f7807f416d130a87183e6cd9759f5f07eb3d16e0d9e2
+              params.locked_params = {"fill_timing":"next_open","slippage_rate":0.001,"commission_rate":0.0003}
+     台账落行：
+             18d06bc1…f1c561 | deea2461…16e0d9e2 | next_open
+
+  ② 只改 YAML 锁值：lock_declaration = same_close / 0.001 / 0.0003
+     run_id   218d5019-6ab2-46fa-b6e7-5126a93671b1
+     exp 17   status=failed（**创建期**，StageRegister；未进入回测阶段）
+              错误：平台配置错误（pipeline.persistLock）：策略版本 18d06bc1… 的锁定
+              口径（台账）—— 同一策略版本已绑定过另一份锁：…已绑定指纹 deea2461…，
+              本次声明 dda4866fa27c9499f4add044eb7f87411a2af3fdb46a44683b7024cd0638bdc1
+              （fill_timing=same_close, slippage_rate=0.001, commission_rate=0.0003）
+     台账仍只有一行且指纹未变（**只增不改**，冲突没有被覆盖写抹平）。
+
+  ③ 重复一次同样的冲突（证明 ② 不是偶发，并做「零执行」的对照计数）
+     run_id   783cec20-dba4-40b8-926b-49f7e8b1fa89
+     exp 18   status=failed，同一 drift 错误
+     计数     run.backtest_results（core 侧每次成功进入回测才落行）
+              演练前 = 14（含 ① 的那一次）；③ 结束后 = 14
+              ⇒ ②③ 两次 drift 在**出网前**就被拒，core 一次都没有执行。
+
+为什么这次演练成立（可复现坐标）
+    策略版本是 H(strategy + strategy_params)，不含锁值。三次请求的描述/seed/区间
+    完全相同，模型给出的策略参数一致 ⇒ 版本三次都是 18d06bc1…；③ 的锁值不同 ⇒
+    指纹不同 ⇒ 台账冲突。若版本不同（换了描述或参数），那就是另一条策略，允许
+    声明新口径，不算 drift（单测 `TestPipeline_LockDriftAllowsNewStrategyVersion`
+    钉住这一面）。
+
+结论
+    - 同一「策略版本 + 锁指纹」只允许一份绑定：②③ 被拒；
+    - 绑定只增不改：②③ 之后回读仍是 deea2461…；
+    - 拒绝发生在执行前：core 的 run.backtest_results 计数未增长；
+    - 冲突与「读不到台账」走同一条 fail-closed 路径（库侧判据见
+      reports/v2/E-V40-1/mutation.log 的持久化一节与 pkg/aistore 的真库用例）。
