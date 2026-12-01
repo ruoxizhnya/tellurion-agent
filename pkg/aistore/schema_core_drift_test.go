@@ -43,12 +43,14 @@ var retiredCoreTables = map[string]string{
 // （见 TestSchema_AgentOwnedTablesAreDeclared），且不得同时出现在 coreToAI 里
 // （一张表不能既是搬迁又是自持）。键是本仓表名，值是豁免理由。
 var agentOwnedTables = map[string]string{
-	"ai.generation_chain": "QT-32-A：AI 生成链的留痕。core 从未记录过生成过程（旧表只有实验日志），无 core 列可对拍。",
-	"ai.adoption_ledger":  "AGENT-INTERVENTION-ADOPTION-LEDGER：干预/采纳台账与 holdout 对账集。core 从未有过采纳决策表，无 core 列可对拍。",
-	"ai.ai_costs":         "AGENT-LLM-BUDGET-GATE：P1-14 日成本表的真写者。core 从未落过该表（原设计也只有进程内 map），无 core 列可对拍。",
-	"ai.explore_marks":    "AGENT-EXPLORE-INTERVENTIONS：explore 结果流上的人工标记（derive/promote），轻量标注不是裁决。core 从未有过该表，无 core 列可对拍。",
-	"ai.mcp_tool_calls":   "V-39.P5（E-V39-4）：MCP 工具调用的审计流水（成败都记、只落入参摘要）。core 无 MCP 面，从未有过该表，无 core 列可对拍。",
-	"ai.skill_runs":       "V-40.P6（E-V40-4）：技能调用审计流水（成败都记、只落摘要与版本坐标）。core 无 Skill 契约面，从未有过该表，无 core 列可对拍。",
+	"ai.generation_chain":     "QT-32-A：AI 生成链的留痕。core 从未记录过生成过程（旧表只有实验日志），无 core 列可对拍。",
+	"ai.adoption_ledger":      "AGENT-INTERVENTION-ADOPTION-LEDGER：干预/采纳台账与 holdout 对账集。core 从未有过采纳决策表，无 core 列可对拍。",
+	"ai.ai_costs":             "AGENT-LLM-BUDGET-GATE：P1-14 日成本表的真写者。core 从未落过该表（原设计也只有进程内 map），无 core 列可对拍。",
+	"ai.explore_marks":        "AGENT-EXPLORE-INTERVENTIONS：explore 结果流上的人工标记（derive/promote），轻量标注不是裁决。core 从未有过该表，无 core 列可对拍。",
+	"ai.mcp_tool_calls":       "V-39.P5（E-V39-4）：MCP 工具调用的审计流水（成败都记、只落入参摘要）。core 无 MCP 面，从未有过该表，无 core 列可对拍。",
+	"ai.skill_runs":           "V-40.P6（E-V40-4）：技能调用审计流水（成败都记、只落摘要与版本坐标）。core 无 Skill 契约面，从未有过该表，无 core 列可对拍。",
+	"ai.experience":           "V-41 P4/P5 持久化腿：经验记忆（provenance / claim_key / 解释准入；过期与矛盾召回时报出）。core 从未有过经验库，无 core 列可对拍。",
+	"ai.experience_decisions": "V-41 P4/P5 持久化腿：决策 → 记忆引用归因账本（哪条记忆影响了哪个决策）。core 从未有过该表，无 core 列可对拍。",
 }
 
 var columnNameRE = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)

@@ -50,6 +50,8 @@ var Tables = []string{
 	"ai.explore_marks",
 	"ai.mcp_tool_calls",
 	"ai.skill_runs",
+	"ai.experience",
+	"ai.experience_decisions",
 }
 
 // statements is the execution truth: idempotent DDL, executed in order by
@@ -356,6 +358,51 @@ var statements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_skill_runs_skill ON ai.skill_runs(skill_name, started_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_skill_runs_run ON ai.skill_runs(run_id)`,
+
+	// experience — V-41 P4/P5 的持久化腿（本仓自持，core 无对应表）。
+	//
+	// 一行 = 一条经验记忆。三条口径是写死的：
+	//   - 没有 provenance（source + ref_id）的条目**不入库**：说不清从哪次实验 /
+	//     回测来的经验无法复核。准入规则在 pkg/ai/memory.ValidateEntry，内存与
+	//     持久化共用同一份，不在这里另写一遍。
+	//   - `valid_until` 为空 = 不过期。过期条目**不删** —— 它仍要能解释「当时
+	//     为什么这么判」；召回时进 Expired，不参与矛盾判定。
+	//   - `claim_key` 是矛盾检出的对齐键：同一键下成功与失败并存必须报
+	//     Conflicts，**不得**按 recorded_at 取最新（「新」不等于「对」）。
+	`CREATE TABLE IF NOT EXISTS ai.experience (
+		id          VARCHAR(32) PRIMARY KEY,
+		claim_key   TEXT        NOT NULL,
+		regime      VARCHAR(32) NOT NULL DEFAULT '',
+		outcome     VARCHAR(16) NOT NULL CHECK (outcome IN ('success','failure')),
+		explanation TEXT        NOT NULL,
+		prov_source VARCHAR(32) NOT NULL,
+		prov_ref_id TEXT        NOT NULL,
+		prov_run_id VARCHAR(64) NOT NULL DEFAULT '',
+		prov_at     TIMESTAMPTZ NOT NULL,
+		prov_note   TEXT        NOT NULL DEFAULT '',
+		recorded_at TIMESTAMPTZ NOT NULL,
+		valid_until TIMESTAMPTZ
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_experience_claim ON ai.experience(claim_key, recorded_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_experience_regime ON ai.experience(regime, recorded_at DESC)`,
+
+	// experience_decisions — 归因账本：「哪条记忆影响了哪个决策」。
+	//
+	// 一行 = 一个决策坐标（run_id#seq）。三条口径：
+	//   - 决策 ID 唯一，归属集合**不可改写**（同一 ID 换一组引用 = 篡改归因）；
+	//   - `entry_ids` 必须指向已存在的记忆行（写面校验，不做悬空引用）；
+	//   - 用 TEXT[] 而不是子表：一条决策通常引用个位数条目，反向查询靠 GIN
+	//     `@>` 即可，不需要为此多一张 join 表。
+	`CREATE TABLE IF NOT EXISTS ai.experience_decisions (
+		decision_id VARCHAR(160) PRIMARY KEY,
+		run_id      VARCHAR(64)  NOT NULL DEFAULT '',
+		seq         INT          NOT NULL DEFAULT 0,
+		summary     TEXT         NOT NULL DEFAULT '',
+		entry_ids   TEXT[]       NOT NULL,
+		created_at  TIMESTAMPTZ  NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_experience_decisions_run ON ai.experience_decisions(run_id, seq)`,
+	`CREATE INDEX IF NOT EXISTS idx_experience_decisions_refs ON ai.experience_decisions USING GIN (entry_ids)`,
 }
 
 // Statements returns a copy of the DDL in execution order. Mutating the result

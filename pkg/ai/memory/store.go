@@ -6,8 +6,10 @@
 //  2. **过期与互相矛盾要报出来，不得静默取最新** —— 把两条相反的旧经验
 //     按时间戳挑一条用，等于用「新」冒充「对」。
 //
-// 首个切片是进程内存储：持久化需要的 ai.experiences 表要按 db-schema.md 的
-// 变更流程走，不在本次范围内（边界见 reports/v2/COVERAGE.d/v41-debate-memory.md）。
+// 两种存储共用同一套口径（本文件是规则的唯一出处）：进程内 Store 与
+// pkg/aistore.ExperienceStore（ai.experience 持久化，跨重启可查）。持久化
+// 实现必须调用这里的 ValidateEntry / EntryID / DetectConflicts，而不是自己
+// 再写一遍 —— 两份规则一定会漂移，而漂移的方向通常是「库里宽松、内存严格」。
 package memory
 
 import (
@@ -166,17 +168,8 @@ func (s *Store) WithClock(f func() time.Time) *Store {
 //
 // 拒绝而不是「补默认值」：补一个假的来源，等于把不可复核的东西伪装成可复核。
 func (s *Store) Put(_ context.Context, e Entry) (string, error) {
-	if err := e.Provenance.Validate(); err != nil {
+	if err := ValidateEntry(e); err != nil {
 		return "", err
-	}
-	if strings.TrimSpace(e.ClaimKey) == "" {
-		return "", ErrMissingClaimKey
-	}
-	if strings.TrimSpace(e.Explanation) == "" {
-		return "", ErrMissingExplanation
-	}
-	if e.Outcome != OutcomeSuccess && e.Outcome != OutcomeFailure {
-		return "", fmt.Errorf("%w: %q", ErrUnknownOutcome, e.Outcome)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,7 +177,7 @@ func (s *Store) Put(_ context.Context, e Entry) (string, error) {
 		e.RecordedAt = s.clock()
 	}
 	if e.ID == "" {
-		e.ID = entryID(e)
+		e.ID = EntryID(e)
 	}
 	if _, exists := s.entries[e.ID]; !exists {
 		s.order = append(s.order, e.ID)
@@ -193,8 +186,28 @@ func (s *Store) Put(_ context.Context, e Entry) (string, error) {
 	return e.ID, nil
 }
 
-// entryID 由条目内容派生，保证同样的经验重复写入不会产生两条不同 ID。
-func entryID(e Entry) string {
+// ValidateEntry 是入库前的唯一口径（内存与持久化共用）。
+//
+// 失败即拒绝，不替调用方补默认值：补一个假的来源，等于把不可复核的东西
+// 伪装成可复核。
+func ValidateEntry(e Entry) error {
+	if err := e.Provenance.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(e.ClaimKey) == "" {
+		return ErrMissingClaimKey
+	}
+	if strings.TrimSpace(e.Explanation) == "" {
+		return ErrMissingExplanation
+	}
+	if e.Outcome != OutcomeSuccess && e.Outcome != OutcomeFailure {
+		return fmt.Errorf("%w: %q", ErrUnknownOutcome, e.Outcome)
+	}
+	return nil
+}
+
+// EntryID 由条目内容派生，保证同样的经验重复写入不会产生两条不同 ID。
+func EntryID(e Entry) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|%s|%s|%s|%s|%d",
 		e.ClaimKey, e.Regime, e.Outcome, e.Provenance.Source, e.Provenance.RefID, e.RecordedAt.UnixNano())
@@ -230,7 +243,7 @@ func (s *Store) Recall(_ context.Context, q Query) (RecallResult, error) {
 	sort.SliceStable(selected, func(i, j int) bool {
 		return selected[i].RecordedAt.After(selected[j].RecordedAt)
 	})
-	out.Conflicts = conflicts(selected)
+	out.Conflicts = DetectConflicts(selected)
 	out.Entries = selected
 	if q.Limit > 0 && len(out.Entries) > q.Limit {
 		out.Entries = out.Entries[:q.Limit]
@@ -251,11 +264,14 @@ func (s *Store) Conflicts(_ context.Context, now time.Time) ([]Conflict, error) 
 			alive = append(alive, e)
 		}
 	}
-	return conflicts(alive), nil
+	return DetectConflicts(alive), nil
 }
 
-// conflicts 把同一 ClaimKey 下成功与失败并存的条目折成一个分组。
-func conflicts(entries []Entry) []Conflict {
+// DetectConflicts 把同一 ClaimKey 下成功与失败并存的条目折成一个分组。
+//
+// 内存实现与 ai.experience 持久化实现共用它：矛盾检出不是「另写一条 SQL」，
+// 而是同一口径 —— 否则重启后的事实会与重启前不一致。
+func DetectConflicts(entries []Entry) []Conflict {
 	byKey := map[string][]Entry{}
 	keys := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -295,11 +311,8 @@ func conflicts(entries []Entry) []Conflict {
 //
 // 引用的条目必须真实存在：允许引用不存在的 ID，等于允许伪造归因。
 func (s *Store) RecordDecision(_ context.Context, d Decision) error {
-	if strings.TrimSpace(d.ID) == "" {
-		return fmt.Errorf("%w: 决策缺少 ID", ErrEmptyDecision)
-	}
-	if len(d.EntryIDs) == 0 {
-		return ErrEmptyDecision
+	if err := ValidateDecision(d); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -311,7 +324,7 @@ func (s *Store) RecordDecision(_ context.Context, d Decision) error {
 	if d.At.IsZero() {
 		d.At = s.clock()
 	}
-	if prev, ok := s.decisions[d.ID]; ok && !sameIDs(prev.EntryIDs, d.EntryIDs) {
+	if prev, ok := s.decisions[d.ID]; ok && !SameIDs(prev.EntryIDs, d.EntryIDs) {
 		return fmt.Errorf("%w: 决策 %q 已记录为 %v，本次为 %v",
 			ErrDecisionConflict, d.ID, prev.EntryIDs, d.EntryIDs)
 	}
@@ -353,7 +366,24 @@ func (s *Store) EntriesFor(_ context.Context, decisionID string) ([]Entry, error
 	return out, nil
 }
 
-func sameIDs(a, b []string) bool {
+// ValidateDecision 是决策入库前的唯一口径（内存与持久化共用）。
+func ValidateDecision(d Decision) error {
+	if strings.TrimSpace(d.ID) == "" {
+		return fmt.Errorf("%w: 决策缺少 ID", ErrEmptyDecision)
+	}
+	if len(d.EntryIDs) == 0 {
+		return ErrEmptyDecision
+	}
+	for _, id := range d.EntryIDs {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("%w: 决策 %q 含空记忆引用", ErrEmptyDecision, d.ID)
+		}
+	}
+	return nil
+}
+
+// SameIDs 判两组记忆引用是否是同一个集合（顺序无关、重复无关）。
+func SameIDs(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}

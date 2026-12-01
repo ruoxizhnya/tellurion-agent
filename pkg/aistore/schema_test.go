@@ -12,7 +12,10 @@ import (
 
 var (
 	createTableRE = regexp.MustCompile(`(?s)^CREATE TABLE IF NOT EXISTS (\S+) \((.*)\)$`)
-	createIndexRE = regexp.MustCompile(`^CREATE INDEX IF NOT EXISTS (\S+) ON (\S+)\(`)
+	// 索引名后面允许一个可选的 `USING <method>`：GIN（数组包含查询）与 btree
+	// 一样属于 DDL 语法，且 `USING` 之后到 `(` 之前不出现表名 —— 放行它不会削弱
+	// 「索引只能建在 ai.* 上」这条判断（表名仍从 m[2] 取）。
+	createIndexRE = regexp.MustCompile(`^CREATE INDEX IF NOT EXISTS (\S+) ON (\S+)(?:\s+USING\s+[A-Za-z]+)?\s*\(`)
 	alterTableRE  = regexp.MustCompile(`^ALTER TABLE (\S+)`)
 )
 
