@@ -1,7 +1,7 @@
 ---
 status: active
 last-verified: 2026-12-01
-verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience`（经验记忆：provenance/claim_key/解释准入；过期不删、召回进 Expired；同 ClaimKey 成功与失败并存报 Conflicts）与 `ai.experience_decisions`（决策 → 记忆引用归因账本，决策 ID 唯一且归属不可改写）；真库腿「写入 → 关池 → 新池召回」在隔离栈 `127.0.0.1:15432` 实跑通过；此前 V-40.P6（E-V40-4）—— 新增本仓自持表 `ai.skill_runs`（技能调用审计流水，成败都记、只落摘要与版本坐标；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 V-39.P5（E-V39-4）—— 新增本仓自持表 `ai.mcp_tool_calls`（MCP 工具调用审计流水，成败都记、只落入参摘要；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 AGENT-LLM-BUDGET-GATE 新增 `ai.ai_costs`；AGENT-INTERVENTION-ADOPTION-LEDGER 新增 `ai.adoption_ledger`；QT-32-B `ai.generation_chain` 加资产坐标四列
+verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience`（经验记忆：provenance/claim_key/解释准入；过期不删、召回进 Expired；同 ClaimKey 成功与失败并存报 Conflicts）与 `ai.experience_decisions`（决策 → 记忆引用归因账本，决策 ID 唯一且归属不可改写）；真库腿「写入 → 关池 → 新池召回」在隔离栈 `127.0.0.1:15432` 实跑通过；同轮的实现取舍（`createIndexRE` 放宽 `USING <method>` 但表名捕获组与 `ai.*` 归属断言不变；`entry_ids TEXT[] + GIN` 不建子表、引用完整性靠写面同事务校验）补记在 §4；此前 V-40.P6（E-V40-4）—— 新增本仓自持表 `ai.skill_runs`（技能调用审计流水，成败都记、只落摘要与版本坐标；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 V-39.P5（E-V39-4）—— 新增本仓自持表 `ai.mcp_tool_calls`（MCP 工具调用审计流水，成败都记、只落入参摘要；真库腿在隔离栈 `127.0.0.1:15432` 实跑通过）；此前 AGENT-LLM-BUDGET-GATE 新增 `ai.ai_costs`；AGENT-INTERVENTION-ADOPTION-LEDGER 新增 `ai.adoption_ledger`；QT-32-B `ai.generation_chain` 加资产坐标四列
 ---
 
 # DB Schema — tellurion-agent
@@ -31,7 +31,7 @@ verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience
 | `ai.explore_marks` | **explore 结果流上的人工轻量标注（G4）** | **AGENT-EXPLORE-INTERVENTIONS 新增（2026-11-12），本仓自持、core 无对应表**。一行 = 一次「派生子 run / 提升权重」标注；列：`run_id`·`attempt_seq`（与 `ai.experiments` 同坐标）/ `kind`（`derive｜promote`，DDL CHECK 闭合词表）/ `note`（自由文本）/ `actor` / `experiment_id`（join 回那次尝试）/ `created_at`；索引 `(run_id, attempt_seq)`。**不是裁决**：不参与校准、不覆盖历史，同一坐标允许重复标记。写面要求内存运行态里 run 与 seq 都存在（重启后旧 run 不可再标） |
 | `ai.mcp_tool_calls` | **MCP 工具调用审计流水** | **V-39.P5（E-V39-4）新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一次 MCP 调用尝试，**成败都记**（`outcome` 词表 `ok｜error｜denied｜unsupported｜quota_rejected`，DDL CHECK 闭合）；列：`capability`（调用主体）/ `tool` / `args_digest`（入参规范化 JSON 的 SHA-256，**不落原文**）/ `error_text` / `duration_ms` / `called_at`；索引 `(capability, called_at)`。唯一写入口 `pkg/aistore.RecordMCPToolCall`，闸门在 `pkg/ai.AuditGate`（限额+审计同一入口：超限阻断也留证，审计写不进去则本次结果不算交付） |
 | `ai.experience` | **经验记忆（V-41 P4 持久化腿）** | **V-41 P4/P5 新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一条经验记忆；列：`claim_key`（「这条记忆在讲哪件事」的对齐键，矛盾检出靠它）/ `regime`（空 = 未分状态）/ `outcome`（`success｜failure`，DDL CHECK 闭合）/ `explanation`（说清为什么）/ `prov_source`·`prov_ref_id`（provenance：**说不清来源的不入库**）/ `prov_run_id`·`prov_at`·`prov_note` / `recorded_at` / `valid_until`（NULL = 不过期；**过期不删**，召回时进 `Expired` 且不参与矛盾判定）。索引 `(claim_key, recorded_at DESC)` 与 `(regime, recorded_at DESC)`。唯一写入口 `pkg/aistore.ExperienceStore.Put`；准入、ID 派生与矛盾检出**复用** `pkg/ai/memory` 的 `ValidateEntry`/`EntryID`/`DetectConflicts`，持久化实现不另写一套规则 |
-| `ai.experience_decisions` | **决策 → 记忆引用归因账本** | **V-41 P5 新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一个决策坐标（`run_id#seq`），回答「哪条记忆影响了哪个决策」；列：`decision_id`（主键，**归属不可改写**：同一 ID 换一组引用即判冲突）/ `run_id`·`seq` / `summary`（当时的理由摘要）/ `entry_ids`（`TEXT[]`，必须指向已存在的经验行，写面同事务校验）/ `created_at`。索引 `(run_id, seq)` 与 `GIN(entry_ids)`（反向查「这条记忆影响了哪些决策」）。唯一写入口 `pkg/aistore.ExperienceStore.RecordDecision` |
+| `ai.experience_decisions` | **决策 → 记忆引用归因账本** | **V-41 P5 新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一个决策坐标（`run_id#seq`），回答「哪条记忆影响了哪个决策」；列：`decision_id`（主键，**归属不可改写**：同一 ID 换一组引用即判冲突）/ `run_id`·`seq` / `summary`（当时的理由摘要）/ `entry_ids`（`TEXT[]`，必须指向已存在的经验行，写面同事务校验）/ `created_at`。索引 `(run_id, seq)` 与 `GIN(entry_ids)`（反向查「这条记忆影响了哪些决策」；为什么用 `TEXT[]` 而不建子表、代价是什么，见 §4.2）。唯一写入口 `pkg/aistore.ExperienceStore.RecordDecision` |
 | `ai.skill_runs` | **技能调用审计流水** | **V-40.P6（E-V40-4）新增（2026-12-01），本仓自持、core 无对应表**。一行 = 一次技能调用尝试，**成败都记**（`outcome` 词表 `ok｜error｜rejected｜spec_invalid｜output_invalid`，DDL CHECK 闭合；`rejected` 含「覆盖锁定参数」与「调用不合契约」）；列：`skill_name` / `skill_version` / `run_id` / `fingerprint`（版本指纹 = skill/版本/工具/模型/参数摘要）/ `inputs_digest`·`output_digest`（SHA-256，**不落原文**；无产物则空）/ `tool`（技能**绑定**的执行体，被拒绝时也记，不是成功调用流水）/ `data_version`（空 = 未登记）/ `model_version` / `error_text` / `duration_ms` / `started_at`；索引 `(skill_name, started_at)` 与 `(run_id)`。唯一写入口 `pkg/aistore.RecordSkillRun`，闸门在 `pkg/ai/skill.Host`（每次调用都留证，审计写不进去则本次结果不算交付）。摘要列用 `VARCHAR(64)` 而非 `CHAR(64)`：`CHAR` 会把空串补成 64 个空格，读面看到的就是「有摘要但没有内容」的假证据 |
 
 > **`ai.generation_chain` 的三条边界**（决策全文见 [`docs/adr/0002`](adr/0002-AI-生成链留痕归本仓-闸门结论不归本仓.md)）：
@@ -60,7 +60,47 @@ verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience
 4. **停写后旧表零增长**：`public.experiments` 行数与序列不再前进，由 `cmd/ai` 的真库腿 `TestStopWrite_LegacyExperimentsFrozen` 与 `internal/repoguard` 的 import 护栏共同钉住。
 5. 实验记录必须能回答"用哪份策略 / 数据 / 规则"（三 hash，X0）。
 
-## 4. 建表与迁移
+## 4. 实现取舍（V-41 持久化腿，两条判断的理由）
+
+这两条是权衡后的选择，不是「先这么写、以后再说」。写在这里是为了让下一个人直接
+看到代价，而不是凭代码猜。
+
+### 4.1 `schema_test.createIndexRE` 放宽 `USING <method>` —— 宽的是索引方法，不是表归属
+
+`ai.experience_decisions.entry_ids` 是 `TEXT[]`，反向查「这条记忆影响了哪些决策」用
+`GIN (entry_ids)` 上的 `@>`。GIN 与 btree 一样是合法 DDL，但旧正则
+`^CREATE INDEX IF NOT EXISTS (\S+) ON (\S+)\s*\(` 不认中间的 `USING gin`，
+`TestStatements_OnlyTouchAISchema` 会把这条索引误判成「无法解析为建索引语句」而红。
+
+现在正则尾部是 `(?:\s+USING\s+[A-Za-z]+)?\s*\(`：
+
+- 表名仍取 `m[2]`（`ON` 之后那一段），**捕获组位置没变**；
+- `USING` 到 `(` 之间不出现表名，放行它不会让任何非 `ai.*` 的表混进归属判断；
+- 这条正则只服务于「归属判断」，不是通用 SQL 解析器 —— 不假装能做，也不去解析
+  索引表达式。
+
+**代价**：表名之后的形态不再由这条正则校验（例如函数式索引、`WHERE` 部分索引）。
+所以护栏靠第二道：`TestStatements_OnlyTouchAISchema` 对 `m[2]` 的 `ai.` 前缀断言 +
+启动期真库迁移。放宽正则不等于放宽归属。
+
+### 4.2 决策归因用 `TEXT[]` + GIN，不建子表
+
+`ai.experience_decisions.entry_ids` 存一条决策引用的一小组记忆条目 ID，反向查询用
+`entry_ids @> ARRAY[$1]`：
+
+- **为什么不建 `experience_decision_entries` 子表**：一条决策引用的条目是个位数，
+  正向读 `entry_ids`、反向 `@>` 都能走完；子表只多一个写者、多一次 join，**不增加
+  任何今天答不了的问题**。等真出现「按引用关系做聚合/排序/跨决策统计」的需求再立单
+  拆表 —— 那时才有理由。
+- **代价说清楚**：数组列**不能建外键**。条目存在性在
+  `pkg/aistore.ExperienceStore.RecordDecision` 的同一事务里校验（引用不存在的记忆
+  一律拒绝），不是靠数据库约束；「同一 `decision_id` 换一组引用即判冲突」同样在
+  写面用显式比较保证。这是本仓唯一一处「引用完整性靠写面校验」的地方，登记在此
+  免得被当成疏漏。
+- 过期条目**不删行**（召回时进 `Expired`），所以引用它的决策不会因为过期而失去
+  可解释性 —— 「当时为什么这么判」的证据必须留着。
+
+## 5. 建表与迁移
 
 **现状（必须先知道）**：本仓的迁移是「**启动时按序执行一组幂等 DDL**」——唯一真相是 [`pkg/aistore/schema.go`](../pkg/aistore/schema.go) 的 `statements` 数组（`kit/db.Migrate` 在服务启动时逐条跑）；**没有版本表、没有 down、没有执行记录**（与 core 同口径，理由见 core 的 `migrations/README.md`）。core 的 `pkg/storage/postgres.go` 已随 `SVC-CORE-AI-RETIRE`（2026-11-10）删除这七张表的 DDL；core 的 `migrations/` 与 `docs/migrations/` 只是 core 自己的历史镜像，与本仓无关。
 
@@ -73,7 +113,7 @@ verified-by: V-41 P4/P5 持久化腿 —— 新增本仓自持表 `ai.experience
 - 跨 schema 取数只走**只读视图或 API**；出现 `join` 别人的表就是边界腐化的第一信号。
 - 结构变更的同步义务：本文件 + `docs/ARCHITECTURE.md` 的「数据归属」节必须同一次提交里更新。
 
-## 5. 待定 / 已知未落项（如实登记，不写成已完成）
+## 6. 待定 / 已知未落项（如实登记，不写成已完成）
 
 1. ✅ **已收口（QT-17 ⑤，2026-10-25）：基因池读写已切 `ai.*`**。本条原先记录的事故面——SQL 用未限定表名、经 core 的 `store.DB()` 按 `search_path` 落到 `public.*`——已消除：`pkg/ai/gene_pool` 的 18 处表引用全部写成 `ai.factor_genes` / `ai.strategy_genes`，`cmd/ai/main.go` 改注入 `aistore.Store.Pool()`。护栏两条：`TestSQL_TableRefsAreSchemaQualified`（静态，只解析字符串字面量）与 `TestPools_WriteOnlyAiSchema`（真库腿，写后 `public.*` 同 id 行必须为 0）。旧表 `public.factor_genes` / `public.strategy_genes` **停写**（切换前真库两表各 0 行，无脏数据），core 侧 DDL 已于 2026-11-10 随 `SVC-CORE-AI-RETIRE` 删除。
 2. **`research.*` 的「停写」是无操作，且表已退役**：全工作区不存在 `research.profile/conclusion/question` 的生产写入方；core 的只读实现 `pkg/storage/research.go` 与三表 DDL 已于 2026-11-10 随 `SVC-CORE-AI-RETIRE` 删除，真库 0 行（历史数据未删，留给运维归档）。此前本文与 `docs/TASKS.md` 写的「写方在 core / core 侧停写是它的待办」**与代码事实不符**，已在本版订正。因此这三表不存在「停写」动作，只存在「将来接写时直写 `ai.*`」的约束。

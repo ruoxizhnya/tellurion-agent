@@ -28,10 +28,31 @@ period: 2026-12
 | `V-41 · I-V41.P4/P5`（E-V41-3） | 经验库 provenance + 过期/矛盾检出 + 决策归因 | 2026-12-01 | `9e5c174` | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
 | contracts `v0.17.0` 三态迁移 | 窗口 `int→*int`、`Sentiment`/`MaxDrawdownDate` 转指针，nil 不折成 0 | 2026-12-01 | 见提交 | [mutation.log](../../reports/v2/v017-contracts-migration.log) |
 | `V-41` 记忆持久化腿 | `ai.experience` + `ai.experience_decisions`；重启后过期/矛盾/归因仍成立 | 2026-12-01 | 见提交 | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
+| `V-41` 委员会生产接线 | 委员会按本轮真实产物开会；`Admission` 三态；未装配即报错 | 2026-12-01 | 见提交 | [E-V41-2](../../reports/v2/E-V41-2/mutation.log) |
 
 ---
 
 ## 2026-12-01 收口
+
+### V-41 委员会生产接线（`I-V41.P3`）✅ 2026-12-01
+
+> 档 3（实现）· 来源：V-41 首切片自登记的边界「委员会结论的生产来源尚未接线」· 依赖：`pkg/ai/debate` 协议与 `pkg/ai/loop` 门槛
+
+- **① 目标**：把交易委员会从「调用方给结论」接成生产可用——结论由本轮真实产物（回测结果引用 / 验证裁决 / 因子证据）产生；生产路径上 `Admission` 不得是「跳过」；缺证据就拒绝而不是跳过；「跳过」「拒绝」「通过」在返回值上不可互推；未装配委员会要明确报「未装配」。
+- **② 上下文**：`loop.Config.Debate` 由调用方给，探索 handler 不产出结论，于是生产上 `Admit(nil)` 返回 `Passed=true, Skipped=true`，而 `Run` 只在 `!Passed` 时拒绝 ⇒ 实际等于「无委员会 ⇒ 通过」。开跑前没有任何回测/裁决/因子产物，门槛若仍放在开跑前，只能拿参数估计冒充证据或拒掉每一条新方向。
+- **③ 要求**：① 委员会只读本轮**已产出**的产物坐标（`backtest:<id>` / `experiment:<id>`、`verdict:experiment:<id>`、`experiment:<id>#factors`），不能用开跑前的参数估计代替；② 必需证据（回测引用 + 验证裁决）缺任何一项 ⇒ 结论强制 `inconclusive`（「无法评估」），上层据此拒绝；③ 三态用必填字段表达（`state=passed/rejected/not_convened`），零值不属于任何一态，`Passed()` 只认显式 `passed`；④ 未装配 ⇒ `ErrCommitteeNotWired`（`Run` 一次都不跑）+ handler `Start` 503；⑤ 破坏验证「无委员会 ⇒ 通过」写回必须红。
+- **④ 约束与非目标**：不改 contracts；真 walk-forward OOS 报告不在探索链路产出（需要显式 purge/embargo，工具层不代填默认值），`Docket.OOS` 只留字段与消费路径；门槛时点从「开跑前」修正为「交付前」——拒绝的是交付不是事实（`Tries` 仍保留可回查）。
+- **⑤ 验收**：`go test ./pkg/ai/debate -run TestCommittee -v`（证据齐 ⇒ support；删掉回测产物 ⇒ `inconclusive` 并点名；坐标抹掉/模型自述不算证据；因子席缺席进 `Dropped`）；`go test ./pkg/ai/loop -run TestDebateGate -v`（`passed/rejected/not_convened` 三态、未装配 `ErrCommitteeNotWired`、零值不等于通过、产物被删掉判不了）；`go test ./cmd/ai -run TestExploreHandler -v`（生产状态带 `admission=passed`；未装配 503）。全量 `go test ./... -count=1`（不带 DSN）退出 0。两条破坏验证（M1 `Admit(nil)` 改回 `passed`；M2 摘掉「必需证据缺失 ⇒ inconclusive」）在临时副本先红、逐字节还原复绿，见 `reports/v2/E-V41-2/mutation.log` M4/M5。
+- **⑥ 边界**：真 OOS 结论仍缺席（`Docket.OOS` 当前无人传）；因子证据不是必需证据——候选没声明因子时反方席按缺席记，因为「意图解析没抽到指标」不该冒充「证据缺失」；证据引用只保证「可回查」，不替人判断策略可不可以下注（委员会 `support` 的语义是「证据齐备、可以继续」，决策权仍在人）。
+
+- **施工记录（2026-12-01）**：
+  - `pkg/ai/debate/protocol.go`：新增 `SourceFactor` 证据来源（因子证据单列，不并进行情）。
+  - `pkg/ai/debate/committee.go`：`Docket`（只收产物坐标 + 缺席说明）+ `Committee`（分析师/风控/反方三席按对应证据发言；必需证据缺席强制 `inconclusive` 并逐项点名；`Notes` 进结论理由）。
+  - `pkg/ai/loop/committee.go`：`Committee` 接口 + `ErrCommitteeNotWired` + `buildDocket`（从 `Best` 的 `ExperimentID` / `Result.ID` / `Verdict` / `Intent.Indicators` 组装；拿不到坐标就不放证据，改为 Notes）。
+  - `pkg/ai/loop/gate.go`：`Admission` 改必填三态 `state`（去 `passed`/`skipped` 两个 bool）；`Admit(nil)` ⇒ `not_convened` 且 `Passed()==false`。
+  - `pkg/ai/loop/loop.go`：`NewController` 默认装配 `debate.Committee{}`、`WithCommittee` 可换/清空；`Run` 先查装配，跑完循环后开会并写 `Admission`；0 次尝试（开跑前被叫停）记 `not_convened` 而不是通过。
+  - `cmd/ai/handlers_explore.go`：默认装配委员会、未装配 `Start` 503、状态响应带 `admission`、被拒时跳过因果叙述。
+  - `docs/db-schema.md` §4：补记上一单两个判断（`createIndexRE` 放宽 `USING <method>` 的边界；`entry_ids TEXT[] + GIN` 不建子表的理由与代价）。
 
 ### V-41 记忆持久化腿（`I-V41.P4/P5`）✅ 2026-12-01
 

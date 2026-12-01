@@ -19,3 +19,20 @@
 - 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/手搓的结论不能夹带无证据论点 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.056s
 - 还原：SHA256 `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（改动前）== `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（还原后），逐字节一致
 - 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-2 · M4] 把「无委员会 ⇒ 通过」写回去（生产接线的破坏验证）
+- 文件：`pkg/ai/loop\gate.go`
+- 改动：`State: AdmissionNotConvened,` → `State: AdmissionPassed,`（`Admit(nil)` 的兜底态改回「通过」）
+- 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/委员会没产出结论时按未开会处理，不得等于通过 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.058s
+- 还原：SHA256 `1c1a2e622a57c7acb686d7edce2a9903567abfbd6cdcca3730e6f120f225746c`（改动前）== `1c1a2e622a57c7acb686d7edce2a9903567abfbd6cdcca3730e6f120f225746c`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-2 · M5] 摘掉「必需证据缺失 ⇒ 无法评估」规则（删产物也照样通过）
+- 文件：`pkg/ai/debate\committee.go`
+- 改动：`if len(missing) > 0 {` → `if false {`（回测引用/验证裁决缺席时不再强制 `inconclusive`）
+- 破坏后：`go test ./pkg/ai/debate ./pkg/ai/loop -run "TestCommittee|TestDebateGate" -count=1` EXIT=1；FAIL 行：--- FAIL: TestCommittee_删掉产物就判不了 (0.00s) / --- FAIL: TestCommittee_坐标被抹掉不算证据 (0.00s) / --- FAIL: TestCommittee_模型自述不是证据 (0.00s) / FAIL	tellurion-agent/pkg/ai/debate	0.063s / --- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/产物被删掉后委员会判不了 (0.00s) / FAIL	tellurion-agent/pkg/ai/loop	0.060s
+- 还原：SHA256 `a9d89067276546ca1492aa0b76b48c24d895270d6c9ca5f0f08d8ff7484358c2`（改动前）== `a9d89067276546ca1492aa0b76b48c24d895270d6c9ca5f0f08d8ff7484358c2`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+> M4/M5 在 `%TEMP%\tellurion-agent-mut` 的临时副本里做（robocopy 排除 `.git`），
+> 工作区未被改写；两条都是「先红 → 逐字节还原 → 复绿」。
