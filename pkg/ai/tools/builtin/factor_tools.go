@@ -45,6 +45,13 @@ type ValidateFactorTool struct {
 
 var _ tools.Tool = (*ValidateFactorTool)(nil)
 
+var _ tools.NetworkDeclarer = (*ValidateFactorTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：表达式校验用的分析服务。
+func (t *ValidateFactorTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.c)
+}
+
 // NewValidateFactorTool constructs a ValidateFactorTool backed by c.
 // Panics if c is nil — wiring bug, fail loud at startup.
 func NewValidateFactorTool(c *client.ExpressionClient) *ValidateFactorTool {
@@ -255,6 +262,13 @@ type ComputeFactorICTool struct {
 }
 
 var _ tools.Tool = (*ComputeFactorICTool)(nil)
+
+var _ tools.NetworkDeclarer = (*ComputeFactorICTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：factor client 指向的分析服务。
+func (t *ComputeFactorICTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.c)
+}
 
 // NewComputeFactorICTool constructs a ComputeFactorICTool backed by c.
 // Panics if c is nil — wiring bug, fail loud at startup.

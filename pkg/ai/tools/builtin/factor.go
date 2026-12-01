@@ -23,8 +23,14 @@ type FactorComputeTool struct {
 }
 
 var (
-	_ tools.Tool = (*FactorComputeTool)(nil)
+	_ tools.Tool            = (*FactorComputeTool)(nil)
+	_ tools.NetworkDeclarer = (*FactorComputeTool)(nil)
 )
+
+// DeclareNetwork 声明本工具的出网目标：factor client 指向的分析服务。
+func (t *FactorComputeTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.c)
+}
 
 // NewFactorComputeTool constructs a FactorComputeTool backed by c.
 // Panics if c is nil — wiring bug, fail loud at startup.
@@ -124,6 +130,13 @@ type FactorEvaluateTool struct {
 }
 
 var _ tools.Tool = (*FactorEvaluateTool)(nil)
+
+var _ tools.NetworkDeclarer = (*FactorEvaluateTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：factor client 指向的分析服务。
+func (t *FactorEvaluateTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.c)
+}
 
 // NewFactorEvaluateTool constructs a FactorEvaluateTool backed by c.
 // Panics if c is nil.

@@ -35,7 +35,8 @@
 
 - **判定**：在范围内。这些 client 是工具真正取数/回测/校验的出口——`backtest.run`、`walk_forward_validate`、`factor.compute`、`validate_factor`、`strategy.list`、`get_market_regime` 都经它们发 HTTP。把它们排除在外，等于只护住了 data 旁路、没护住主路。
 - **做法**：6 个面向工具的 client 增加 `WithTransport(http.RoundTripper)` 构造选项（`BacktestClient / FactorClient / ExpressionClient / StrategyClient / RiskClient / ReferenceDataClient`）；`cmd/ai/builders.go` 用同一份闸门装配工具侧实例；`BacktestClient.CloneWithTransport` 把「工具用」与「流水线/explore 用」分成两个实例——同一个 core 端点，两种调用面，按实例而不是按调用点切换。`WithTransport(nil)` 保持标准库默认（审计面不可用时的降级，与「整套 MCP 审计关闭」同态）。
+- **工具侧声明同步补齐**：接上闸门后，工具若还「没有声明」就会被自己拒掉，因此同一批工具补了 `DeclareNetwork()`——`backtest.run` / `walk_forward_validate` / `factor.compute|evaluate|ic` / `factor.validate` / `strategy.list|get` / `get_market_regime`，声明取自各自依赖 client 的 `NetworkTargets()`；`HTTPBacktestRunner` 声明 **core + data 两条腿**（universe 别名解析会先打 data）。依赖报不出目标 ⇒ 空声明 ⇒ 运行期拒绝（fail-closed），不存在「没声明等于不限」。
 - **范围边界（写清由谁管）**：本条只管**工具执行期间的出网**。不在范围内的：Copilot 资产登记（`asset_registrar.go` 的 `StrategyAssetClient`，非工具调用）、LLM 供应商调用、pipeline/explore 对 core 的调用——它们没有「哪个工具」这个坐标，归各自的 client 凭证与部署网络策略管；若要把「进程内所有出网」都声明化，需要另立模型（不属于 V-39）。
-- **判据**：`TestWithTransport_AllToolFacingClients`（六个 client 都接受注入、不注入保持默认）、`TestTransportGuardDeniesUndeclared`（无许可拒绝 + 留痕 + 零连接）、`TestCloneWithTransport`（副本挂闸门、原实例不受影响）。改坏即红：任一 client 构造器不应用 transport、或 `CloneWithTransport` 把闸门挂回原实例，对应用例失败。
+- **判据**：`TestWithTransport_AllToolFacingClients`（六个 client 都接受注入、不注入保持默认）、`TestTransportGuardDeniesUndeclared`（无许可拒绝 + 留痕 + 零连接）、`TestCloneWithTransport`（副本挂闸门、原实例不受影响）、`TestRunnerNetworkTargets`（回测工具声明 core + data 两条腿）、`TestToolDeclareNetwork_*`（工具声明取自 client 端点；端点解析不出主机 ⇒ 空声明即拒）。改坏即红：任一 client 构造器不应用 transport、`CloneWithTransport` 把闸门挂回原实例、或工具声明不再取自依赖，对应用例失败。
 
 **替代关系**：不替代本仓既有 ADR；不改 V-39 的 kit/core 腿——`AGENT-V2-W5-MCP-SANDBOX-NETWORK-DECLARATION`（`I-V39.P4` / `E-V39-3`）仍 ⏸，本条不声称 `E-V39-3` 通过。

@@ -40,6 +40,13 @@ type StrategyListTool struct {
 
 var _ tools.Tool = (*StrategyListTool)(nil)
 
+var _ tools.NetworkDeclarer = (*StrategyListTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：策略目录读面。
+func (t *StrategyListTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.catalog)
+}
+
 // NewStrategyListTool constructs a StrategyListTool backed by the given
 // catalog. Panics on nil — fail-loud at wiring time (composition root), not at
 // first Execute call.
@@ -90,6 +97,13 @@ type StrategyGetTool struct {
 }
 
 var _ tools.Tool = (*StrategyGetTool)(nil)
+
+var _ tools.NetworkDeclarer = (*StrategyGetTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：策略目录读面。
+func (t *StrategyGetTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.catalog)
+}
 
 // NewStrategyGetTool constructs a StrategyGetTool backed by the given catalog.
 // Panics on nil — fail-loud at wiring time (composition root).

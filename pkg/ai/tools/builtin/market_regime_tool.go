@@ -91,6 +91,13 @@ type GetMarketRegimeTool struct {
 
 var _ tools.Tool = (*GetMarketRegimeTool)(nil)
 
+var _ tools.NetworkDeclarer = (*GetMarketRegimeTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：市场状态读面。
+func (t *GetMarketRegimeTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.regime)
+}
+
 // NewGetMarketRegimeTool constructs a GetMarketRegimeTool backed by the given
 // regime client. Panics on nil — fail-loud at wiring time (composition root),
 // not at first Execute call.

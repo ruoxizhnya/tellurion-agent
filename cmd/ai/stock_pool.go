@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/ai/tools/builtin"
 )
 
@@ -57,6 +58,19 @@ func NewStockPoolResolver(src indexConstituentSource) *StockPoolResolver {
 		panic("cmd/ai: NewStockPoolResolver called with nil indexConstituentSource")
 	}
 	return &StockPoolResolver{src: src}
+}
+
+// NetworkTargets 返回解析器会打到的目标（data-service 读面）。
+//
+// 读面是接口注入的：实现方若报不出自己的目标，这里返回空——调用方的出网
+// 声明就缺这一条，运行期会被闸门拒绝（fail-closed），而不是悄悄放行。
+func (r *StockPoolResolver) NetworkTargets() []tools.NetworkTarget {
+	if src, ok := r.src.(interface {
+		NetworkTargets() []tools.NetworkTarget
+	}); ok {
+		return src.NetworkTargets()
+	}
+	return nil
 }
 
 // Resolve 返回本次回测应当提交的显式股票池。

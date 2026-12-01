@@ -15,6 +15,7 @@ import (
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/ai/tools/builtin"
 )
 
@@ -97,11 +98,16 @@ func (r *HTTPBacktestRunner) run(
 	if err != nil {
 		return nil, err
 	}
+	// 本金（AD-3）：本层只搬运 pipeline 从 YAML 声明下传的那份值，不补默认值。
+	// 没声明时这里拿到 0，client.RunBacktest 会在出网前拒绝并点名缺什么 ——
+	// 工具侧（backtest.run 直接调这个适配器）没有 YAML，走的就是这条 fail-closed。
+	initialCapital, _ := client.InitialCapitalFromContext(ctx)
 	req := client.BacktestRequest{
 		Strategy:       strategyName,
 		StockPool:      pool,
 		StartDate:      startDate,
 		EndDate:        endDate,
+		InitialCapital: initialCapital,
 		StrategyParams: strategyParams,
 		LockedParams:   locked,
 	}
@@ -135,8 +141,19 @@ func NewHTTPWalkForwardRunner(c *client.BacktestClient) *HTTPWalkForwardRunner {
 	return &HTTPWalkForwardRunner{c: c}
 }
 
-// RunWalkForward 实现 builtin.WalkForwardRunner。
-//
+// NetworkTargets 返回本 runner 的出网声明（只打 core 分析服务）。
+func (r *HTTPWalkForwardRunner) NetworkTargets() []tools.NetworkTarget {
+	return r.c.NetworkTargets()
+}
+
+// NetworkTargets 返回一次回测可能触达的目标：core 分析服务 + 别名解析用的
+// data 服务（universe 是别名时，runner 会先打 data 再打 core）。
+func (r *HTTPBacktestRunner) NetworkTargets() []tools.NetworkTarget {
+	targets := append([]tools.NetworkTarget(nil), r.c.NetworkTargets()...)
+	return append(targets, r.pools.NetworkTargets()...)
+}
+
+// RunWalkForward 实现 builtin.WalkForwardRunner。//
 // core 的 DTO 没有 index_code：与旧进程内适配器一致，stockPool 原样提交。
 // band 来自调用方显式输入，这里不补默认值；core 缺隔离带会 400（无报告）。
 func (r *HTTPWalkForwardRunner) RunWalkForward(

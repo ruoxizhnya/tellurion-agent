@@ -154,6 +154,13 @@ type WalkForwardValidateTool struct {
 
 var _ tools.Tool = (*WalkForwardValidateTool)(nil)
 
+var _ tools.NetworkDeclarer = (*WalkForwardValidateTool)(nil)
+
+// DeclareNetwork 声明本工具的出网目标：walk-forward runner 背后的 core。
+func (t *WalkForwardValidateTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.runner)
+}
+
 // NewWalkForwardValidateTool constructs a WalkForwardValidateTool backed
 // by runner. Panics if runner is nil — wiring bug, fail loud at startup.
 func NewWalkForwardValidateTool(runner WalkForwardRunner) *WalkForwardValidateTool {

@@ -84,11 +84,18 @@ func (t *BacktestTool) LockedParamKeys() []string {
 
 // Compile-time assertions that BacktestTool satisfies the Tool facets.
 var (
-	_ tools.ToolCore       = (*BacktestTool)(nil)
-	_ tools.SchemaProvider = (*BacktestTool)(nil)
-	_ tools.Executable     = (*BacktestTool)(nil)
-	_ tools.Tool           = (*BacktestTool)(nil)
+	_ tools.ToolCore        = (*BacktestTool)(nil)
+	_ tools.SchemaProvider  = (*BacktestTool)(nil)
+	_ tools.Executable      = (*BacktestTool)(nil)
+	_ tools.Tool            = (*BacktestTool)(nil)
+	_ tools.NetworkDeclarer = (*BacktestTool)(nil)
 )
+
+// DeclareNetwork 声明本工具的出网目标：runner 背后的 core 分析服务，
+// 以及 universe 别名解析用到的 data 读面。
+func (t *BacktestTool) DeclareNetwork() []tools.NetworkTarget {
+	return networkTargetsOf(t.runner)
+}
 
 // NewBacktestTool constructs a BacktestTool that delegates to runner.
 // Panics if runner is nil — a Tool with no delegate is a programming

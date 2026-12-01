@@ -24,10 +24,13 @@ go test ./pkg/ai/tools -run TestNetwork -count=1
 go test ./pkg/ai/mcp -run TestNetworkDeclaration -count=1
 go test ./pkg/ai/tools/builtin -run 'TestDataToolsNetworkDeclaration|TestDataSourceClientUnparseableBaseURLDeclaresNothing' -v
 go test ./pkg/ai/client -run 'TestWithTransport|TestTransportGuard|TestCloneWithTransport' -count=1 -v
-go test ./cmd/ai -run 'TestToolCallerIdentity|TestToolNetworkDenialIsAudited' -count=1 -v
+go test ./pkg/ai/tools/builtin -run 'TestNetworkTargetsOf|TestToolDeclareNetwork' -count=1 -v
+go test ./cmd/ai -run 'TestRunnerNetworkTargets|TestToolCallerIdentity|TestToolNetworkDenialIsAudited' -count=1 -v
 go test ./pkg/ai/... ./cmd/ai/... -count=1
 go test ./... -count=1
 ```
+
+> **2026-12-01 07:44 复跑说明**：本仓当时有**另一个并行会话**正在改 `initial_capital`（`pkg/ai/pipeline`、`pkg/ai/agents`、`pkg/ai/client` 的部分 `_test.go` 与其新增测试），其半成品把全量套件里的 `TestHTTPBacktestRunner_*` 打红；本条涉及的所有包/用例（上面前五条）全部绿。全量套件需在该并行改动落地后重跑，不走本条判据。
 
 覆盖：声明形状与精确匹配（协议/主机/端口三项任一不同即拒）、坏声明不参与匹配、未实现接口 ≠ 不受限、入参目标越界/相对地址拒绝、Registry 执行前拒绝且工具零执行、无许可/未声明/声明外三类拒绝、命中放行、留痕四要素（capability / tool / 目标 / 时刻）、工具吞掉错误仍留痕、留痕失败不把拒绝变成放行。
 
@@ -54,6 +57,7 @@ M1/M4 分别对应交代单的两条反例：「未声明即放行」与「拒�
 - `mcp.Server.CallTool`：把 capability 绑进 context，运行期拒绝也能回答「谁」。
 - `ai.AuditGate`：`RecordNetworkDenial` 落 `ai.mcp_tool_calls(outcome=denied)`；`Call` 把 `*tools.NetworkDenial` 映射为 `denied`。
 - `cmd/ai/builders.go`：data 三工具 + factor / expression / strategy / risk 的工具侧 client 全部挂闸门（Agent 侧出网主路，不只是 data 旁路）；`cmd/ai/main.go` 用 `CloneWithTransport` 给回测/walk-forward 分出工具实例，流水线/explore 保持不带闸门的实例；`cmd/ai/main.go` 的非工具读取（成分股别名、交易日历）不挂闸门。
+- 工具侧声明同步补齐：`backtest.run` / `walk_forward_validate` / `factor.compute|evaluate|ic` / `factor.validate` / `strategy.list|get` / `get_market_regime` 实现 `DeclareNetwork()`，取自依赖 client 的 `NetworkTargets()`；回测 runner 声明 core + data 两条腿（别名解析先打 data）。依赖报不出目标 ⇒ 空声明 ⇒ 拒绝。
 - `cmd/ai/handlers_tools.go`：`POST /api/tools/:name` 执行前确定可审计主体（enforced→JWT claims、open→`http-tools:open`），取不到主体直接 503，不再有无主体执行路径。
 
 ## 5. 缺口收口（2026-12-01 第二轮）
