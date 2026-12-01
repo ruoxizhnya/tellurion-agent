@@ -38,7 +38,7 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **③ 判据**：`go test ./pkg/ai/tools -run TestNoExecutablePayload -v`（14 子用例；「命中即不落副作用」用带调用计数的 fakeTool，**先断言计数 0 再断言错误**）。
 - **④ 裁决**：检测是**特征串拒绝式**，不做完备注入检测（base64 / 跨字段拼接 / 近义词可绕过，边界写在注释里）；闸门只覆盖经 `Registry.Execute` 的调用，直连 `Tool.Execute` 不在闸门内（已登记为残留）。
 - **实测**：`go build/vet/test ./... -count=1 -p 1` 全 0；总覆盖 65.1%（门 60%），`pkg/ai/tools` 93.8%。
-- **⑤ 证据**：`reports/v2/E-V02-1/mutation-agent.log`（把闸门改成只记日志继续执行 ⇒ exit 1，红在副作用计数断言；还原 SHA256 一致后 exit 0）。
+- **⑤ 证据**：`reports/v2/E-V02-1/mutation.log`（把闸门改成只记日志继续执行 ⇒ exit 1，红在副作用计数断言；还原 SHA256 一致后 exit 0）。
 
 ### AGENT-COPILOT-WORKING-DIR · 容器里 `copilot.working_dir` 为空，代码生成必被沙箱拒绝 [P1] ⛔
 

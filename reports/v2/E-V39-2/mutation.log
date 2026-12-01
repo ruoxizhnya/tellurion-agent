@@ -23,3 +23,26 @@ E-V39-2 · schema 入参校验（V-39.P2）
     载荷用例（TestNoExecutablePayload）与 Registry 用例原先用「必填 x」的 fake 工具
     跑任意入参；schema 校验上线后夹具按入参铺开（payload_test.go: probeSchema），
     断言未放宽；tools_test.go 两条 Execute 用例补上契约内的入参。
+
+W1-00 证据门禁接入补验（2026-12-01，W1-00-EVIDENCE-GATE）
+================================================================
+门禁规则 R-E 要「改坏失败证据 + 还原前后两处 SHA256 + 逐字节一致声明 + 复绿退出码」，
+本日志原先只记到 exit 码，缺后两项。补验在**独立 worktree**
+（`git worktree add --detach C:\Users\ruoxi\AppData\Local\Temp\wt-w100-agent HEAD`，
+HEAD=57e215b）重做 A 轮，共享工作树只保留终态：
+
+  A' · pkg/ai/tools/schema.go:92 ValidateArgs 函数体首行插入 `return nil`
+      go test ./pkg/ai/tools -run TestSchemaValidation -count=1
+      ⇒ FAIL（TestSchemaValidation/Tool 声明了未知类型则拒绝而不是放行：
+        An error is expected but got nil）
+      MUTATION_A_EXIT=1（非 0）
+
+  还原（`git checkout -- pkg/ai/tools/schema.go`）与哈希：
+      schema.go 改动前 SHA256 = A3E00B462C27E75EA1DB69FCEFF5AE678E6C794F378BBCE1DBCD7C616DE0620E
+      schema.go 还原后 SHA256 = A3E00B462C27E75EA1DB69FCEFF5AE678E6C794F378BBCE1DBCD7C616DE0620E
+      两处 SHA256 **逐字节一致**（byte-identical）。
+
+  复绿：
+      go test ./pkg/ai/tools -run TestSchemaValidation -count=1
+      ok  	tellurion-agent/pkg/ai/tools	0.056s
+      RESTORED_A_EXIT=0（exit 0）

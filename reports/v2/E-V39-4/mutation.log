@@ -27,3 +27,26 @@ E-V39-4 · 工具调用审计与限额（V-39.P5）
 结论
     「审计不能因为调用失败就丢」「超限阻断也要留证」两条由测试直接钉住；
     改坏即红、还原即绿。
+
+W1-00 证据门禁接入补验（2026-12-01，W1-00-EVIDENCE-GATE）
+================================================================
+门禁规则 R-E 要「改坏失败证据 + 还原前后两处 SHA256 + 逐字节一致声明 + 复绿退出码」，
+本日志原先只记到 exit 码，缺后两项。补验在**独立 worktree**
+（`git worktree add --detach C:\Users\ruoxi\AppData\Local\Temp\wt-w100-agent HEAD`，
+HEAD=57e215b）重做 D 轮，共享工作树只保留终态：
+
+  D' · pkg/ai/mcp_audit.go 的 AuditGate.Call：`result, callErr := fn(ctx)` 之后插入
+       `if callErr != nil { return result, callErr }`（失败即返回，跳过 Record）
+      go test ./pkg/ai -run TestMCPAudit -count=1
+      ⇒ FAIL（TestMCPAudit/审计写入失败时结果不算交付：Should be true）
+      MUTATION_D_EXIT=1（非 0）
+
+  还原（`git checkout -- pkg/ai/mcp_audit.go`）与哈希：
+      mcp_audit.go 改动前 SHA256 = CE842FC76FA5047CB84E9F062232019D9D180791492678118DEA6BA84BA98F17
+      mcp_audit.go 还原后 SHA256 = CE842FC76FA5047CB84E9F062232019D9D180791492678118DEA6BA84BA98F17
+      两处 SHA256 **逐字节一致**（byte-identical）。
+
+  复绿：
+      go test ./pkg/ai -run TestMCPAudit -count=1
+      ok  	tellurion-agent/pkg/ai	0.053s
+      RESTORED_D_EXIT=0（exit 0）
