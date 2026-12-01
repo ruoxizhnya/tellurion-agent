@@ -61,3 +61,77 @@ E-V40-1 · 回测参数锁（**agent 腿**；core 腿在 tellurion 仓 `cmd/anal
     core 侧的闸门与 {params_unlocked, locked_params_invalid, locked_params_drift}
     的产出由 tellurion 仓 `go test ./cmd/analysis -run TestLockedParams` 负责，
     本日志只覆盖 agent 腿。
+
+================================================================
+校验腿（L3/L4 公式校验发起的回测）· 追加 2026-12-01，提交 a2b2e4b
+================================================================
+
+锁值来源裁决（主任 2026-12-01）：**被校验对象的声明**（策略产物 /
+`SkillSpec.LockedParams`），不是工具层默认值，也不是校验器自己编一个。
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/agents -run 'TestValidate.*LockedParams' -v
+
+实测（2026-12-01，提交 a2b2e4b）
+    L3（TestValidate_L3LockedParamsCarried）：声明 next_open / 0.001 / 0.0003
+    ⇒ httptest 报文体里 locked_params 三键逐项相等，LockStatus=locked、Passed=true。
+    L3/L4 未声明（...Unverifiable）：回测服务调用计数 **0**（请求不发出），
+    Errors 带「无法校验：策略未声明锁定口径」并点名三个键；只声明 fill_timing 时
+    只点名 slippage_rate / commission_rate。这是校验报告结论，不是 warning。
+    L3/L4 drift（...DriftNotRetried）：core 回 400 locked_params_drift ⇒
+    错误 Is 到 client.ErrLockedParamsDrift、Retryable()==false、请求计数 1
+    （不重试），LockStatus=drift 且结论进 Errors（Passed=false），不进 Warnings。
+    L4 另外钉住：每个 walk-forward 窗口都走带锁入口；只实现 BacktestRunner 的
+    执行体 fail-closed（0 次调用 + 「不支持 RunBacktestWithLockedParams」）。
+
+破坏验证（独立 worktree：`git worktree add --detach %TEMP%\wt-v40c a2b2e4b`）
+
+  A · pkg/ai/agents/validate.go 的 L3 请求体：`LockedParams: locked` → `nil`
+      go test ./pkg/ai/agents -run TestValidate_L3LockedParamsCarried -count=1
+      ⇒ FAIL：Expected value not to be nil /「校验回测请求体必须带 locked_params」
+      MUTATION_A_EXIT=1
+      改动前 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      还原后 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_A_EXIT=0（ok tellurion-agent/pkg/ai/agents）
+
+  B · pkg/ai/agents/validate.go 的 L3 缺声明闸门：`if len(issues) > 0` →
+      `if false && len(issues) > 0`（照发无锁请求）
+      go test ./pkg/ai/agents -run TestValidate_L3LockedParamsUnverifiable -count=1
+      ⇒ FAIL：两个子用例都红 ——
+          --- FAIL: .../完全没声明：Should be zero, but was 1（没有锁定声明时不得发出回测请求）；
+              且 Errors 为空（「无法校验」「fill_timing」「slippage_rate」「commission_rate」均未出现）
+          --- FAIL: .../只声明了一部分：Should be zero, but was 1（声明不完整同样不得发请求）
+      MUTATION_B_EXIT=1
+      改动前 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      还原后 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_B_EXIT=0（ok tellurion-agent/pkg/ai/agents）
+
+  C · pkg/ai/agents/validate.go 的 L3 drift 分支：`if errors.Is(err,
+      client.ErrLockedParamsDrift)` → `if false && errors.Is(...)`
+      （drift 落进「Backtest failed」warning）
+      go test ./pkg/ai/agents -run TestValidate_L3LockedParamsDriftNotRetried -count=1
+      ⇒ FAIL：LockStatus 不是 drift；Errors 里没有「锁定口径漂移」「不可重试」；
+        Warnings 里出现 [Backtest failed: ... (code=locked_params_drift): ...]
+        —— 正是「把锁被覆盖降级成普通失败」的失败模式
+      MUTATION_C_EXIT=1
+      改动前 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      还原后 SHA256 = 01336BD5D229D2867FD9D11F7927CF15C96CF415798A7CEC95C20A883CB9E904
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_C_EXIT=0（ok tellurion-agent/pkg/ai/agents）
+
+  D · pkg/ai/agents/validate_l4.go 的窗口调用：
+      `lockedRunner.RunBacktestWithLockedParams(...)` → `lockedRunner.RunBacktest(...)`
+      go test ./pkg/ai/agents -run TestValidate_L4LockedParamsCarried -count=1
+      ⇒ FAIL：Should NOT be empty, but was [] /「walk-forward 的每个窗口都必须走带锁入口」
+      MUTATION_D_EXIT=1
+      改动前 SHA256 = FF48EC49E07572F68E790AFBC7704AEF608A13B2AAAB3E785201429E08E25E72
+      还原后 SHA256 = FF48EC49E07572F68E790AFBC7704AEF608A13B2AAAB3E785201429E08E25E72
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_D_EXIT=0（ok tellurion-agent/pkg/ai/agents）
+
+结论（校验腿）
+    「带锁」「不发无锁请求」「drift 不可重试」三件事在 L3/L4 各有可破坏的判据：
+    改坏即红、还原即绿（哈希逐字节一致）。
+    本日志仍只覆盖 agent 腿；core 的闸门产出由 tellurion 仓负责。

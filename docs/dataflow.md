@@ -101,7 +101,7 @@ POST /api/copilot/generate
 
 ### Skill 契约调用（V-40 / E-V40-2、E-V40-3、E-V40-4）
 
-> 现状：契约是 **agent 内部契约**（`pkg/ai/skill`），不是跨仓 wire —— contracts 无 `SkillSpec`/`SkillRun`，core 回测入口不收 `locked_params`，analytics 无 `SkillReport`。队列宿主在 orch，均挂起（见 `docs/TASKS.md` 的三条 ⏸）。
+> 现状：契约是 **agent 内部契约**（`pkg/ai/skill`），不是跨仓 wire —— contracts 无 `SkillSpec`/`SkillRun`，analytics 无 `SkillReport`。队列宿主在 orch，均挂起（见 `docs/TASKS.md` 的三条 ⏸）。
 
 顺序（每一步的拒绝都写一行 `ai.skill_runs`）：
 
@@ -127,6 +127,14 @@ agent 侧的顺序：
 
 **`locked_params_drift` 不是普通 4xx**：它意味着锁被绕过或部署口径漂移（声明值 ≠ 实际生效值），同一请求重试只会重复踩线并把根因藏起来 —— 调用方必须按 `errors.Is(err, ErrLockedParamsDrift)` 分类并**停止重试**、上报口径不一致。
 
+#### 校验回测（L3/L4 公式校验自己发起的回测）
+
+锁值来源同理：**被校验对象的声明**（策略产物 / `SkillSpec.LockedParams`）。校验器不代填默认值，也不从部署配置里猜一份 —— 否则「锁定」会变成校验器自己的自述，还会掩盖「策略没声明测量口径」这个事实。入口是 `ValidateWithDeclaration(ctx, formula, level, declaration)`；不带声明的 `Validate` 等同于「没有声明」。三种情形：
+
+1. **有声明**：`resolveLockDeclaration` 逐项解析三键（`fill_timing` 必须在 `contracts.FillTiming` 枚举内，费率必须是有限数值），组装成 `client.LockedParams`；L3 的请求体带 `locked_params`，L4 的**每个 walk-forward 窗口**都走 `LockedBacktestRunner.RunBacktestWithLockedParams`。`LockStatus=locked`。
+2. **没声明 / 声明不全**：**不发请求**（发出去只会换回固定 400 `params_unlocked` / `locked_params_invalid`）。结论是「无法校验：策略未声明锁定口径（缺少 …）」并点名缺哪几个键，落在 `ValidationResult.LockIssues` + `Errors`、`LockStatus=unverifiable`、`Passed=false` —— 这是校验报告的结论，不是一条可以忽略的 warning，也不是工具错误。L3 已判 unverifiable 时 L4 不再重跑同一个坏口径。
+3. **drift**：core 回 `locked_params_drift` ⇒ `LockStatus=drift`、错误按 `errors.Is(err, ErrLockedParamsDrift)` 分类、写进 `Errors` 而不是 `Warnings`、**不重试**（walk-forward 的粘性 `runErr` 也会立即停住后续窗口）。
+
 ## 3. 失败模式（每一处 fail-closed 都要能指名）
 
 | 失败点 | 症状 | 兜底 |
@@ -146,6 +154,7 @@ agent 侧的顺序：
 | **技能缺版本坐标 / 审计写不进去** | `ErrNotReproducible` / `ErrSkillAuditUnavailable`（V-40.P5/P6） | 不凑哈希、不当成「成功且无审计」；结果不交付 |
 | **技能未声明回测锁定参数** | `ErrSkillUnlocked`（V-40.P2 agent 腿）：宿主在 `tools.Registry` 之前拒绝 | **不发出无锁请求**：缺 `fill_timing`/`slippage_rate`/`commission_rate` 任一即拒，审计记 `spec_invalid`；宁可本地失败，也不把「技能声明缺锁」记成「core 拒绝了一次运行」 |
 | **core 报 `locked_params_drift`** | `ErrLockedParamsDrift`（`Retryable()==false`） | **不静默重试**：这是锁被覆盖 / 配置漂移，重试只会重复踩线；按口径不一致上报，而不是当参数错误吞掉 |
+| **校验回测（L3/L4）没有锁定声明** | `ValidateWithDeclaration` 在发请求前判 `LockStatus=unverifiable`（V-40.P2 校验腿） | **不发无锁请求**：报告写「无法校验：策略未声明锁定口径（缺少 …）」+ `LockIssues`、`Passed=false`；这是校验结论，不当工具错误吞掉，也不降级成 warning |
 | **AI 产物编译通过但没过 promote 闸门** | 链停在 `blocked_reason=promote_gate`，job 终态 `sandbox_rejected` | **不猜策略名、不本地兜底**：坐标由资产服务签发（QT-32-B）后仍不自动放行 —— promote 是人的闸门。资产服务那侧的 resolve/promote 才是判据来源 |
 | **资产服务不可达 / 登记被拒 / 编译作业 failed** | job 终态 `sandbox_rejected`；`build_state` 保留 `passed`（编译确实过了），`blocked_reason` 留空，`build_error` 点名「资产登记失败」+ 上游诊断 | **没有坐标就不算登记成功**：不静默降级成「先跑起来再说」，也不把登记失败伪造成闸门拦下 |
 | **留痕落点没装 / 写不进去** | job 终态 `sandbox_rejected`，错误点名 `chain sink not configured` 或 `ai.generation_chain` | LLM **一次都不调**：宁可这次不做，也不产出一份事后查不到的生成 |

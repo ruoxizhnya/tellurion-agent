@@ -21,6 +21,7 @@ period: 2026-12
 | `V-40 · I-V40.P5`（E-V40-3） | 版本与复现指纹（skill/工具/模型/参数） | 2026-12-01 | `211903e` | [E-V40-3](../../reports/v2/E-V40-3/mutation.log) |
 | `V-40 · I-V40.P6`（E-V40-4） | 技能审计 `ai.skill_runs`（成败都记） | 2026-12-01 | `e78fd59`（表/写入口）+ `211903e`（宿主侧） | [E-V40-4](../../reports/v2/E-V40-4/mutation.log) |
 | `V-40 · I-V40.P2`（E-V40-1 agent 腿） | 回测请求携带 `locked_params` + 三码分类 | 2026-12-01 | `1ac6aef` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
+| `V-40 · I-V40.P2`（E-V40-1 校验腿） | L3/L4 校验回测带锁；未声明即不发请求 | 2026-12-01 | `a2b2e4b` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 
 ---
 
@@ -135,3 +136,11 @@ period: 2026-12
 - **③ 判据**：`go test ./pkg/ai/tools/builtin -run 'TestBacktestTool_(LockedParamKeys|RejectsWithoutLockedParams|RejectsRunnerWithoutLockSupport)|TestBacktestSkill_|TestBacktestTool_Execute_HappyPath' -v`、`go test ./pkg/ai/client -run 'TestRunBacktest_(LockedParamsRejections|SendsLockedParams|UnknownRejectionCode|ServerErrorIsRetryable)' -v` 全绿。
 - **④ 裁决与约束**：锁值**唯一来源**是 `SkillSpec.LockedParams`，工具层与 client 都不代填默认值；技能没声明锁 ⇒ 宿主在执行前以 `ErrSkillUnlocked` 拒绝（审计 `spec_invalid`），请求不发出；只实现 `contracts.BacktestRunner` 的执行体 fail-closed（`contracts` 是冻结面，不为锁改签名）；三码互不混淆，`locked_params_drift` 的 `Retryable()==false`，**不得静默重试**（语义是锁被覆盖 / 部署口径漂移）；5xx 仍可重试。
 - **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（三条破坏：锁值不下发 / 跳过锁定声明检查 / drift 并进 invalid ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。core 腿的闸门由 `tellurion` 仓 `TestLockedParams` 负责，本仓不合并声称。
+
+### `V-40 · I-V40.P2` · 校验回测带锁（agent 校验腿）✅ 2026-12-01（`a2b2e4b`）
+
+- **① 目标**：L3/L4 公式校验自己发起的回测也必须带 `locked_params`（不带就是稳定 400 `params_unlocked`，等于把 agent 的自检回路关掉）；锁值来源由主任裁决为**被校验对象的声明**（策略产物 / `SkillSpec.LockedParams`），不是工具层默认值，也不是校验器自编值。
+- **② 落点**：`pkg/ai/agents/validate_lock.go`（`RequiredLockedParamKeys`、`resolveLockDeclaration`，三键取值逐项从声明解析并点名缺项）；`pkg/ai/agents/validate.go`（`ValidateWithDeclaration` + `ValidationResult.LockStatus/LockedParams/LockIssues`；L3 请求带锁、drift/缺声明分支）；`pkg/ai/agents/validate_l4.go`（`LockedBacktestRunner`、`httpBacktestRunner.RunBacktestWithLockedParams`，`runWalkForward` 逐窗口走带锁入口）；`pkg/ai/agents/validate_locked_params_test.go`。
+- **③ 判据**：`go test ./pkg/ai/agents -run 'TestValidate.*LockedParams' -v`（7 个用例 / 8 子用例全绿）：有声明 ⇒ httptest 报文体 `locked_params` 三键与声明逐项相等、`LockStatus=locked`；没声明/只声明一部分 ⇒ 回测调用计数 **0**、`LockStatus=unverifiable`、`Errors` 点名缺失键；drift ⇒ `errors.Is(err, ErrLockedParamsDrift)`、`Retryable()==false`、计数 1、`LockStatus=drift` 且进 `Errors` 不进 `Warnings`；L4 每窗口带锁，只实现 `BacktestRunner` 的执行体 fail-closed。
+- **④ 裁决与约束**：`Validate` 仍是兼容入口，内部按「没有声明」处理 —— 因此 level ≥ L3 时不再发无锁请求，而是给出「无法校验」结论；要真跑回测校验必须用 `ValidateWithDeclaration` 给出对象声明。校验器不代填默认值（那会让「锁定」变成自述，并掩盖策略未声明口径这件事）。声明不完整属于**校验报告结论**，不当作工具错误吞掉，也不降级成 warning。L3 判过 unverifiable/drift 后 L4 不再重跑同一个坏口径。
+- **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（校验腿四条破坏：L3 请求不带锁 / 跳过缺声明闸门 / drift 降级成 warning / L4 走无锁入口 ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。core 侧闸门产出仍由 `tellurion` 仓负责，本仓不合并声称。
