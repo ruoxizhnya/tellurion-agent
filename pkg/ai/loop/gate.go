@@ -65,6 +65,13 @@ func (DebateGate) Admit(c *debate.Conclusion) Admission {
 
 	adm := Admission{Topic: c.Topic, Verdict: c.Verdict, Evidence: len(c.Evidence)}
 	var reasons []string
+	// 复检 `Admitted`：结论可能是从 JSON 解出来的，不是每条都经过 Conclude。
+	// 只信字段等于让「没有证据的论点」绕过辩论层唯一的证据闸门。
+	for i, a := range c.Admitted {
+		if err := a.Validate(); err != nil {
+			reasons = append(reasons, fmt.Sprintf("结论含不合格论点（#%d 角色 %q）：%v", i, a.Role, err))
+		}
+	}
 	for _, d := range c.RoleViolations() {
 		reasons = append(reasons, "角色越界：角色 "+string(d.Role)+" 的论点被拒（"+d.Reason+"）")
 	}

@@ -108,6 +108,28 @@ func TestDebateGate(t *testing.T) {
 		assert.Empty(t, runner.calls)
 	})
 
+	t.Run("手搓的结论不能夹带无证据论点", func(t *testing.T) {
+		// 模拟「结论由 JSON 解出、没经过 Record.Conclude」：顶层字段都齐，
+		// 但 Admitted 里混进一条没有证据的论点。
+		c := debate.Conclusion{
+			Topic:   "动量策略",
+			Verdict: debate.VerdictSupport,
+			Votes:   debate.Vote{Support: 1},
+			Admitted: []debate.Argument{
+				{Role: debate.RoleAnalyst, Claim: "模型说能赚", Stance: debate.StanceSupport},
+			},
+			Evidence: []debate.Evidence{{Source: debate.SourceBacktest, RefID: "bt-1"}},
+		}
+		runner := &fakeTryRunner{}
+		_, err := NewController(runner, &scriptedProposer{}, nil).Run(ctx,
+			Config{RunID: "run-forged", Description: "动量策略", MaxTries: 1, Debate: &c})
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "结论含不合格论点")
+		assert.Contains(t, err.Error(), "没有引用任何证据")
+		assert.Empty(t, runner.calls)
+	})
+
 	t.Run("没有辩论结论时如实记 Skipped 而不是通过", func(t *testing.T) {
 		runner := &fakeTryRunner{}
 		out, err := NewController(runner, &scriptedProposer{}, nil).Run(ctx,

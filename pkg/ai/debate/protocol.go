@@ -210,12 +210,23 @@ type Record struct {
 	Arguments []Argument `json:"arguments"`
 }
 
+// Validate 校验单条论点能否作为结论的一部分（与 `Record.Admit` 同一套规则）。
+//
+// 它存在的理由是消费端：结论可能由 JSON 直接解出来，而不是经 Conclude 生成。
+// 只信 `Admitted` 字段等于让「没有证据的论点」绕过本包唯一的证据闸门。
+func (a Argument) Validate() error {
+	_, err := admitArgument(a)
+	return err
+}
+
 // Admit 判定单条论点能否进入结论。能则返回 nil。
 //
 // 判定顺序有意固定：先看观点本身是否成形（空论点 / 坏立场），再看角色与
 // 动作，最后看证据。这样一条越界论点的拒绝理由永远是「角色越界」，不会被
 // 「证据缺失」掩盖 —— 前者是安全问题，后者是质量问题。
-func (r *Record) Admit(a Argument) (DropKind, error) {
+func (r *Record) Admit(a Argument) (DropKind, error) { return admitArgument(a) }
+
+func admitArgument(a Argument) (DropKind, error) {
 	if strings.TrimSpace(a.Claim) == "" {
 		return DropEmptyClaim, ErrEmptyClaim
 	}
