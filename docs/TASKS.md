@@ -33,6 +33,17 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **⑤ 验收（E-V39-3）**：`go test ./sandbox/runner -run TestCapabilityDeclared -v` 在 kit 仓命中真实用例（不是零匹配绿）；声明值可被调用方读到且与实测能力一致。
 - **⑥ 重开条件**：kit 发布带 `network=unsupported` 声明（或真的实现网络隔离）的版本 → 本仓升 kit、补装配侧断言，另立单执行。在此之前本仓**不得**声称 `E-V39-3` 通过。
 
+### AGENT-V2-W5-VALIDATE-LOCKED-PARAMS · L2/L4 校验回测也要带 `locked_params` [P1] ⬜ 待裁决（锁值来源）
+
+> 设计点 `I-V40.P2`（agent 剩余腿；工具腿已于 2026-12-01 收口，见 `docs/archive/tasks-archive-2026-12.md`）· 证据项 `E-V40-1` · 归属：本仓 `pkg/ai/agents`
+
+- **① 目标**：L2/L4 公式校验发起的回测请求同样携带 `locked_params`，否则对面 core 一律 400 `params_unlocked`。
+- **② 实测现状（2026-12-01）**：`pkg/ai/agents/validate.go:366` 与 `pkg/ai/agents/validate_l4.go:104` 各自构造 `client.BacktestRequest` 且**不带锁**；client 已把 `params_unlocked` 分类成 `ErrLockedParamsMissing`，所以这两条腿对上新 core 会稳定失败，而不是静默放行。校验回测当初没有锁不是设计选择，是被 core 新闸门暴露出来的历史遗留。
+- **③ 为什么现在不做**：锁值来源需要一个决定 —— 用部署配置（与生产回测同一套口径）还是校验专用固定口径；这属于口径治理，不能由施工方顺手在代码里再写一份默认值（那正好是「别在工具层另造默认值」要禁止的事）。
+- **④ 交接给谁**：主任定锁值来源；实现落本仓 `pkg/ai/agents`（复用 `client.LockedParams`，不新造形状）。若 core 提供「读取当前生效口径」的接口，优先取实值而不是靠猜。
+- **⑤ 判据**：`go test ./pkg/ai/agents -run 'TestValidate.*LockedParams' -v` 命中真实用例（校验回测请求体带三键，缺一则本地拒绝）。口径未定前**不得**声称 `E-V40-1` 在 agent 全量收口。
+- **⑥ 重开条件**：主任裁定锁值来源（配置键 / 校验口径 / core 口径查询接口）→ 立单实现并补证据。
+
 ### AGENT-V2-W5-SKILL-HOST-ORCH · 技能执行宿主（队列 / 重试 / 告警）[P2] ⏸ 挂起（落点在 tellurion-orchestration）
 
 > 设计点 `I-V40.P3` · 证据项 `E-V40-3`（宿主腿）· 归属：`tellurion-orchestration`（`internal/queue/worker.go`）
