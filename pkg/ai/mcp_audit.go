@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/aistore"
 )
 
@@ -107,6 +108,12 @@ func (g *AuditGate) Call(
 	outcome := MCPOutcomeOK
 	if callErr != nil {
 		outcome = MCPOutcomeError
+		// 出网拒绝是策略拒绝，不是「工具执行失败」：outcome 记 denied，
+		// 让审计读面能把「越权」与「下游报错」分开统计。
+		var denial *tools.NetworkDenial
+		if errors.As(callErr, &denial) {
+			outcome = MCPOutcomeDenied
+		}
 	}
 	if auditErr := g.Record(ctx, meta, outcome, callErr, g.now().Sub(start)); auditErr != nil {
 		// 审计没写下去：不把结果当成已交付。callErr 若存在也一并带出。
@@ -145,8 +152,39 @@ func (g *AuditGate) Record(
 	return nil
 }
 
-// DigestArgs 返回入参的 SHA-256 摘要（规范化 JSON 后计算）。
+// RecordNetworkDenial 是 tools.NetworkDenialSink 的实现：运行期出网拒绝的留痕。
 //
+// 「谁」来自 context（MCP Server 在 CallTool 里绑定 capability），「哪个工具 /
+// 想访问什么 / 何时被拒」来自 *tools.NetworkDenial。主体缺失时**不伪造**一个
+// 主体名：返回 ErrMCPAuditUnavailable，让拒绝错误里带上「这次没记下来」，
+// 而不是写一行 capability="unknown" 的假证据。
+func (g *AuditGate) RecordNetworkDenial(ctx context.Context, denial *tools.NetworkDenial) error {
+	if g == nil || g.sink == nil {
+		return fmt.Errorf("%w：审计 sink 未装配", ErrMCPAuditUnavailable)
+	}
+	if denial == nil {
+		return fmt.Errorf("%w：拒绝记录为空", ErrMCPAuditUnavailable)
+	}
+	capability := tools.NetworkCallerFrom(ctx)
+	if capability == "" {
+		return fmt.Errorf("%w：出网拒绝缺少调用主体（tool=%q, target=%q）",
+			ErrMCPAuditUnavailable, denial.Tool, denial.Target)
+	}
+	call := aistore.MCPToolCall{
+		Capability: capability,
+		Tool:       denial.Tool,
+		Outcome:    aistore.MCPOutcomeDenied,
+		ErrorText:  denial.Error(),
+		CalledAt:   denial.At,
+	}
+	if err := g.sink.RecordMCPToolCall(ctx, call); err != nil {
+		return fmt.Errorf("%w（capability=%q, tool=%q, target=%q）: %w",
+			ErrMCPAuditUnavailable, capability, denial.Tool, denial.Target, err)
+	}
+	return nil
+}
+
+// DigestArgs 返回入参的 SHA-256 摘要（规范化 JSON 后计算）。//
 // encoding/json 对 map 的键排序，因此同一份入参得到同一个摘要。包含无法
 // JSON 化的值（函数、通道等）时返回 "<unhashable>"：审计照写，但如实标明
 // 摘要不可得，不伪造一个看起来正常的哈希。

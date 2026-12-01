@@ -25,6 +25,9 @@ type DataSourceClient struct {
 	baseURL string
 	token   string
 	http    *http.Client
+	// targets 是构造期从 baseURL 解析出的出网目标（协议/主机/端口）。
+	// 运行期不变：工具能访问哪里是**装配事实**，不是调用参数。
+	targets []tools.NetworkTarget
 }
 
 // DataSourceOption 配置 DataSourceClient（目前只有服务凭证一项）。
@@ -53,10 +56,20 @@ func NewDataSourceClient(baseURL string, hc *http.Client, opts ...DataSourceOpti
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	c := &DataSourceClient{baseURL: strings.TrimRight(baseURL, "/"), http: hc}
+	// 出网声明取自 baseURL：data 工具只会访问这一个目标。baseURL 解析不出
+	// 主机 ⇒ targets 为空，工具就「什么都没声明」，运行期一律被拒（fail-closed）。
+	if u, err := url.Parse(c.baseURL); err == nil && u.Host != "" {
+		c.targets = []tools.NetworkTarget{tools.TargetFromURL(u)}
+	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	return c
+}
+
+// NetworkTargets 返回本客户端的出网声明（构造期解析的结果，返回副本）。
+func (c *DataSourceClient) NetworkTargets() []tools.NetworkTarget {
+	return append([]tools.NetworkTarget(nil), c.targets...)
 }
 
 // doGet performs a GET request and decodes the JSON response into out.
@@ -199,6 +212,7 @@ type DataOHLCVTool struct {
 }
 
 var _ tools.Tool = (*DataOHLCVTool)(nil)
+var _ tools.NetworkDeclarer = (*DataOHLCVTool)(nil)
 
 // NewDataOHLCVTool constructs a DataOHLCVTool backed by the given
 // data-service client. Panics if c is nil.
@@ -210,6 +224,9 @@ func NewDataOHLCVTool(c *DataSourceClient) *DataOHLCVTool {
 }
 
 func (t *DataOHLCVTool) Name() string { return "data.ohlcv" }
+
+// DeclareNetwork 声明本工具的出网目标：构造期绑定的 data-service 地址。
+func (t *DataOHLCVTool) DeclareNetwork() []tools.NetworkTarget { return t.c.NetworkTargets() }
 
 func (t *DataOHLCVTool) Description() string {
 	return "Fetch daily OHLCV (candlestick) data for a single stock symbol over a date range. Returns open/high/low/close/volume/turnover per trading day. Dates are inclusive."
@@ -294,6 +311,7 @@ type DataStocksTool struct {
 }
 
 var _ tools.Tool = (*DataStocksTool)(nil)
+var _ tools.NetworkDeclarer = (*DataStocksTool)(nil)
 
 // NewDataStocksTool constructs a DataStocksTool. Panics if c is nil.
 func NewDataStocksTool(c *DataSourceClient) *DataStocksTool {
@@ -304,6 +322,9 @@ func NewDataStocksTool(c *DataSourceClient) *DataStocksTool {
 }
 
 func (t *DataStocksTool) Name() string { return "data.stocks" }
+
+// DeclareNetwork 声明本工具的出网目标：构造期绑定的 data-service 地址。
+func (t *DataStocksTool) DeclareNetwork() []tools.NetworkTarget { return t.c.NetworkTargets() }
 
 func (t *DataStocksTool) Description() string {
 	return "Fetch stock metadata. If 'symbol' is provided, returns that single stock; otherwise returns the full stock list. Each record contains symbol, name, exchange, market, sector, market cap, and status."
@@ -379,6 +400,7 @@ type DataFundamentalsTool struct {
 }
 
 var _ tools.Tool = (*DataFundamentalsTool)(nil)
+var _ tools.NetworkDeclarer = (*DataFundamentalsTool)(nil)
 
 // NewDataFundamentalsTool constructs a DataFundamentalsTool. Panics if c is nil.
 func NewDataFundamentalsTool(c *DataSourceClient) *DataFundamentalsTool {
@@ -389,6 +411,9 @@ func NewDataFundamentalsTool(c *DataSourceClient) *DataFundamentalsTool {
 }
 
 func (t *DataFundamentalsTool) Name() string { return "data.fundamentals" }
+
+// DeclareNetwork 声明本工具的出网目标：构造期绑定的 data-service 地址。
+func (t *DataFundamentalsTool) DeclareNetwork() []tools.NetworkTarget { return t.c.NetworkTargets() }
 
 func (t *DataFundamentalsTool) Description() string {
 	return "Fetch fundamental data (PE, PB, ROE, ROA, margins, revenue, etc.) for a single stock. Optionally filter by date range; if omitted, returns the latest snapshot."

@@ -243,8 +243,23 @@ func BuildToolsRegistry(
 	// ── Group 3: Data fetch (S7-P3-3) ───────────────────────────────
 	// 与 main.go 的 DataSourceClient 用同一份凭证（data_service.token）：
 	// data 读面在真鉴权栈下要求 service|viewer|trader|admin 之一。
+	//
+	// 出网闸门（V-39.P3/P6）：data 三工具是只读 MCP 面里直接发 HTTP 的工具组，
+	// 它们的 client 必须挂在 tools.NetworkGuard 上——工具声明什么就只能连什么；
+	// 未声明 / 声明外 / 没有 permit 都在连接前被拒，并由审计闸门留痕。
+	// main.go 的 dataClient（成分股别名、交易日历）不挂闸门：那两条不是工具
+	// 调用，没有「哪个工具」可言，闸门在那里没有判定依据。
+	dataHTTPClient := outboundHTTPClient
+	if aiStore != nil {
+		gate, gateErr := ai.NewAuditGate(aiStore, nil)
+		if gateErr != nil {
+			logger.Fatal().Err(gateErr).Msg("failed to build mcp audit gate for data tools")
+		}
+		dataHTTPClient = tools.NewNetworkGuard(outboundHTTPClient.Transport, gate).
+			HTTPClient(outboundHTTPClient.Timeout)
+	}
 	dataClient := builtin.NewDataSourceClient(
-		dataServiceBaseURL(v), outboundHTTPClient,
+		dataServiceBaseURL(v), dataHTTPClient,
 		builtin.WithServiceToken(v.GetString("data_service.token")))
 	if err := reg.Register(builtin.NewDataOHLCVTool(dataClient)); err != nil {
 		logger.Fatal().Err(err).Msg("failed to register data.ohlcv tool")

@@ -157,6 +157,10 @@ func (s *Server) CallTool(
 ) (interface{}, error) {
 	meta := ai.MCPCallMeta{Capability: capability, Tool: tool, Args: args}
 
+	// 出网拒绝留痕要回答「谁」：capability 是主体坐标，绑定进 context 供
+	// tools.NetworkGuard 在运行期落审计行（工具名与目标闸门自己知道）。
+	ctx = tools.WithNetworkCaller(ctx, capability)
+
 	b, err := s.binding(capability)
 	if err != nil {
 		return nil, s.reject(ctx, meta, ai.MCPOutcomeDenied, err)

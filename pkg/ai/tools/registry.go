@@ -135,5 +135,13 @@ func (r *Registry) Execute(ctx context.Context, name string, args map[string]int
 			return nil, err
 		}
 	}
-	return exec.Execute(ctx, args)
+	// 出网声明（V-39.P3/P6）：把工具自己的声明绑进 context，运行期的
+	// NetworkGuard 只认这份许可；「没有声明」绑定的是 declared=false，
+	// 不是「不限」。同时先拦调用方塞进 URL 类入参里的目标（SSRF 的静态
+	// 一半），拒绝发生在 Execute 之前，工具一行代码都不执行。
+	targets, declared := DeclaredNetworkTargets(t)
+	if err := CheckNetworkArgs(name, targets, declared, args); err != nil {
+		return nil, err
+	}
+	return exec.Execute(WithNetworkPermit(ctx, name, targets, declared), args)
 }
