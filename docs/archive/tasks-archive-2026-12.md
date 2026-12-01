@@ -261,7 +261,7 @@ period: 2026-12
 - **④ 裁决与约束**：声明只来自 run 级配置，用户没配就是没配，代码不补默认值；`level ≥ L3` 的校验必须 `LockStatus==locked` 才算通过，`unverifiable`/`drift`/未执行回测一律 rejected 并把原因写进 `DiscoveryResult.Errors`；`DiscoveryResult.Unverifiable` 只统计「口径不可校验」，drift 单列而不并进。
 - **⑤ 证据**：`reports/v2/E-V40-1/mutation.log`（pipeline 腿三条破坏：不可校验当通过 / 丢 run 级声明 / 产物不记口径 ⇒ 各红，还原复绿，前后 SHA256 逐字节一致）。
 
-### `AGENT-V2-V40-EXPLORE-LOCKED-PARAMS` · 无人干预探索没有 `locked_params` 声明面 ✅ 2026-12-01（`c2f9ca7` + `980958d`）
+### `AGENT-V2-V40-EXPLORE-LOCKED-PARAMS` · 无人干预探索没有 `locked_params` 声明面 ✅ 2026-12-01（`c2f9ca7` + `44b4abc`）
 
 - **① 判定（原文）**：core 自 `754cfd9` 起对 `POST /api/backtest` 强制 `locked_params`（缺块 ⇒ 400 `params_unlocked`，不执行、不落库）。本仓探索链路 `handler → loop → pipeline.runBacktest → HTTPBacktestRunner.RunBacktestWithParams` **没有任何锁声明面**：`pkg/ai/loop`、`pkg/ai/pipeline`、`config/ai-service.yaml` 里都搜不到锁相关字段，YAML 的 `backtest:` 段只有 `commission_rate` / `slippage_rate`，没有 `fill_timing`。于是本金修好之后，无人干预探索的第一次回测就换成 `params_unlocked` —— 链路仍然一步都跑不下去。
 - **② 修复前证据**：`ai.experiments` 10（run `f32af4fa`）：`initial_capital 必填…得到 0`；11/12/13/14（run `94b605e1` / `b527e832` / `c70bec66` / `e089ff8a`，镜像按 `d7df2e3` 等构建）：全部 `failed`，错误换成 `params_unlocked`。出网体取证：`"initial_capital":1000000` 在、锁不在。同栈 core 探针：带锁不带本金 ⇒ 400 本金；带锁 + 1e6 ⇒ 200 到终态 `invalid`（三值 `next_open`/`0.001`/`0.0003` 被接受）⇒ core 无问题。
