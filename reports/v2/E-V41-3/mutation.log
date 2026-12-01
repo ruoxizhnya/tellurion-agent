@@ -26,3 +26,17 @@
 - 破坏后：`go test ./pkg/ai/loop -run TestMemoryInLoop -count=1` EXIT=1；FAIL 行：--- FAIL: TestMemoryInLoop (0.00s) / --- FAIL: TestMemoryInLoop/归因写不进去就不开跑 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.059s
 - 还原：SHA256 `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（改动前）== `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（还原后），逐字节一致
 - 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-3 · P1] 持久化召回不再拆分过期条目（过期混进可用集）
+- 文件：`pkg/aistore/experience.go`（持久化腿）
+- 改动：`		if e.Expired(now) {⏎			out.Expired = append(out.Expired, e)⏎			continue⏎		}` → `		if e.Expired(now) && false {⏎			out.Expired = append(out.Expired, e)⏎			continue⏎		}`
+- 破坏后：`TEST_DATABASE_DSN=<隔离栈> go test ./pkg/aistore -run TestExperienceStore_SurvivesRestart -count=1` EXIT=1；FAIL 行：--- FAIL: TestExperienceStore_SurvivesRestart (0.17s) / Error Trace:	C:/Users/ruoxi/AppData/Local/Temp/wt-v41persist/pkg/aistore/experience_integration_test.go:136 / Error:      	"[{mem-2d5f9b80bed1 itest-v41|1796099804521332900 trend failure OOS 段失效，回撤超限 {experiment 1796099804521332900-2 itest-v41-1796099804521332900 2026-12-01 12:30:00 +0100 CET } 2026-12-01 12:30:00 +0100 CET <nil>} {mem-c90a87a26a48 itest-v41|1796099804521332900 trend success 训练期 IC 稳定 {experiment 1796099804521332900-1 itest-v41-1796099804521332900 2026-12-01 12:00:00 +0100 CET } 2026-12-01 12:00:00 +0100 CET <nil>} {mem-4cf2800692c6 itest-v41|1796099804521332900 old-regime success 旧制度下的结论，已过期 {backtest 1796099804521332900-3  2026-11-29 13:00:00 +0100 CET } 2026-11-29 13:00:00 +0100 CET 2026-11-29 13:00:00 +0100 CET}]" should have 2 item(s), but has 3 / FAIL / FAIL	tellurion-agent/pkg/aistore	0.231s
+- 还原：SHA256 `f654a2f76b562b6e418c0c6a91985eba95b6bf15ed458fc99a0633773ec10bbb`（改动前）== `f654a2f76b562b6e418c0c6a91985eba95b6bf15ed458fc99a0633773ec10bbb`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-3 · P2] 持久化召回不再检出矛盾（等价于静默取一条用）
+- 文件：`pkg/aistore/experience.go`（持久化腿）
+- 改动：`out.Conflicts = memory.DetectConflicts(alive)` → `out.Conflicts = nil`
+- 破坏后：`TEST_DATABASE_DSN=<隔离栈> go test ./pkg/aistore -run TestExperienceStore_SurvivesRestart -count=1` EXIT=1；FAIL 行：--- FAIL: TestExperienceStore_SurvivesRestart (0.13s) / Error Trace:	C:/Users/ruoxi/AppData/Local/Temp/wt-v41persist/pkg/aistore/experience_integration_test.go:144 / Error:      	"[]" should have 1 item(s), but has 0 / FAIL / FAIL	tellurion-agent/pkg/aistore	0.187s
+- 还原：SHA256 `f654a2f76b562b6e418c0c6a91985eba95b6bf15ed458fc99a0633773ec10bbb`（改动前）== `f654a2f76b562b6e418c0c6a91985eba95b6bf15ed458fc99a0633773ec10bbb`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）

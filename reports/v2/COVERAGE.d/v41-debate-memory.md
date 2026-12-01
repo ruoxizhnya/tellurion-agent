@@ -3,6 +3,7 @@
 - 会话/任务：`I-V41.P1/P2`（角色与协议）、`I-V41.P4/P5`（经验库与跨轮次）、`I-V41.P3`（loop 证据门槛）
 - 登记日：2026-12-01
 - 文件域：`pkg/ai/debate/**`、`pkg/ai/memory/**`、`pkg/ai/loop/{loop,proposer,gate}.go`、
+  `pkg/aistore/{experience.go,schema.go,schema_test.go}`、`docs/db-schema.md`、
   `reports/v2/E-V41-1/mutation.log`、`reports/v2/E-V41-2/mutation.log`、`reports/v2/E-V41-3/mutation.log`、本文件
 - 提交：`9e5c174`（入口）、`2990692`（门槛复检结论内论点）
 
@@ -35,6 +36,7 @@
     `run#seq` 决策可反查）/ `读不到经验降级为无记忆`（写明降级原因，不阻塞）/ `没有任何可用经验时写明` /
     `矛盾经验同时带出并点名` / `归因写不进去就不开跑`（fail-closed）。
   - 破坏验证见 `reports/v2/E-V41-3/mutation.log`（四条：跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）。
+  - 持久化腿（`ai.experience` / `ai.experience_decisions`）：`TEST_DATABASE_DSN=<隔离栈> go test ./pkg/aistore -run TestExperienceStore_SurvivesRestart -v` —— 写入 → 关池 → 新池（模拟重启）召回，过期进 `Expired`、同 `ClaimKey` 成功与失败进 `Conflicts`（双方条目都返回）、`DecisionsFor`/`EntriesFor` 双向可查，四条拒绝路径（缺 provenance / claim_key / 解释、引用不存在记忆、改写归属）仍生效；破坏验证见 `reports/v2/E-V41-3/mutation.log` 的持久化节（过期拆分摘掉 / 矛盾检出摘掉，各一条）。
 
 ## 边界与未覆盖（如实登记，不合并声称）
 
@@ -43,9 +45,10 @@
   `directive` 组拒绝（`TestNoExecutablePayload`）。辩论层另加一条：任何角色都不许发起 `override_risk` / `place_order` /
   `change_risk_limit`（`TestRoles/执行类动作在任何角色下都越界`）。**重开条件**：一旦本仓登记下单/风控类工具，必须先在
   `sideEffectRegistry` 显式定为 `admin` 并补「执行被拒绝」断言，否则 `E-V41-2` 的 P6 腿不得声称覆盖。
-- **经验库首个切片是进程内存储**（`memory.NewStore`）。持久化需要 `ai.experiences` 表，按 `docs/db-schema.md` 变更流程走，
-  本轮不动 schema；`Store` 的方法都带 `ctx`，接远端实现时不需要改签名。**重开条件**：需要跨进程复用记忆时，先落表与迁移，
-  再补真库腿（`TestExperienceStore` 的进程内用例不足以证明落库）。
+- **经验库已落持久化**（`ai.experience` / `ai.experience_decisions`，`pkg/aistore.ExperienceStore`），跨重启用新连接池验证；
+  仍**不做**：过期条目的后台清理（只在召回时判定，不删行）、向量/全文检索、跨决策共享的引用子表。**重开条件**：需要按向量召回
+  或需要 TTL 物理清理时另立单 —— 现在不要在「过期不删」上补一个定时任务，那会让「为什么当时这么判」失去证据。
+- **内存实现 `memory.Store` 仍保留**：未连库的测试与离线场景用它，规则与持久化实现共用 `pkg/ai/memory` 的导出函数。
 - **委员会结论的生产来源尚未接线**：`loop.Config.Debate` 目前由调用方给；handler 还不产出辩论结论，因此生产路径上
   `Admission.Skipped=true`（可见地「没门槛」，不是「过门槛」）。**重开条件**：handler 产出委员会结论后，把
   `Config.Debate` 接上并把 `Skipped` 从常态变成例外；接线前不得把 V-41 的准入判据说成已覆盖生产链路。

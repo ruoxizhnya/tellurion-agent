@@ -27,10 +27,29 @@ period: 2026-12
 | `V-41 · I-V41.P3`（E-V41-2） | loop 证据门槛：未过门槛拒绝开跑并给理由 | 2026-12-01 | `9e5c174` | [E-V41-2](../../reports/v2/E-V41-2/mutation.log) |
 | `V-41 · I-V41.P4/P5`（E-V41-3） | 经验库 provenance + 过期/矛盾检出 + 决策归因 | 2026-12-01 | `9e5c174` | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
 | contracts `v0.17.0` 三态迁移 | 窗口 `int→*int`、`Sentiment`/`MaxDrawdownDate` 转指针，nil 不折成 0 | 2026-12-01 | 见提交 | [mutation.log](../../reports/v2/v017-contracts-migration.log) |
+| `V-41` 记忆持久化腿 | `ai.experience` + `ai.experience_decisions`；重启后过期/矛盾/归因仍成立 | 2026-12-01 | 见提交 | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
 
 ---
 
 ## 2026-12-01 收口
+
+### V-41 记忆持久化腿（`I-V41.P4/P5`）✅ 2026-12-01
+
+> 档 3（实现）· 来源：V-41 首切片后的续单「记忆要跨重启可查」· 依赖：`pkg/ai/memory` 内存实现与 `pkg/aistore` 迁移入口
+
+- **① 目标**：把「进程内首切片」补成真库持久化——写入后重启（新连接）仍能召回；过期与矛盾在持久化后仍被检出；归因（哪条记忆影响了哪个决策）不断。
+- **② 上下文**：首切片的 `memory.Store` 只有内存 map，重启即失忆；`pkg/aistore` 已有 core 式幂等迁移与 `agentOwnedTables` 豁免名单；`docs/db-schema.md` 是本仓表结构变更权威。
+- **③ 要求**：① 新增 `ai.experience`（条目）与 `ai.experience_decisions`（归因）；② 准入、ID 派生、矛盾检出**复用** `pkg/ai/memory` 的导出函数，持久化实现不重写规则；③ 过期条目不出现在 `Entries`、但必须出现在 `Expired`；同 `ClaimKey` 成功与失败并存必须出现在 `Conflicts` 且双方条目都返回；④ 决策引用必须真实存在，同一决策 ID 的归属集合不可改写；⑤ 判据是「写入 → 重启（新连接池）→ 召回」三件事都成立。
+- **④ 约束与非目标**：不改 contracts；过期条目**不物理删除**（它要能解释「当时为什么这么判」）；`ai.experience` 不做向量检索，不做 TTL 定时清理（过期只在召回时判定，不靠后台任务）。
+- **⑤ 验收**：`TEST_DATABASE_DSN=<隔离栈> go test ./pkg/aistore -run TestExperienceStore_SurvivesRestart -v` 通过（同一用例内先写、关池、再开池召回）；过期条目进 `Expired`、两条可用条目进 `Entries` 且按时间倒序、`Conflicts` 恰一组且不含过期条目；`DecisionsFor` / `EntriesFor` 在重启后双向可查；缺 provenance / `claim_key` / 解释与「引用不存在的记忆」「改写归属」全部拒绝。两条破坏验证（持久化召回不再拆分过期 / 不再检出矛盾）在临时副本改坏即红、逐字节还原复绿，见 `reports/v2/E-V41-3/mutation.log` 持久化节。
+- **⑥ 边界**：`ai.experience_decisions` 用 `TEXT[]` + GIN 而不是子表（一条决策引用个位数条目，暂无跨决策共享引用表的需求）；混合检索（向量/全文）不在本轮；`schema_test` 的索引解析放宽了一个可选的 `USING <method>`（否则 GIN 索引会被判「无法解析」）——判断内容仍是「索引只能建在 `ai.*` 上」，所有权边界未松动。
+
+- **施工记录（2026-12-01）**：
+  - `pkg/ai/memory/store.go`：抽出并导出 `ValidateEntry` / `EntryID` / `DetectConflicts` / `ValidateDecision` / `SameIDs`，内存实现改为调用它们（规则单一出处）。
+  - `pkg/aistore/schema.go`：新增两张表 DDL 与索引（`(claim_key, recorded_at DESC)`、`(regime, recorded_at DESC)`、`(run_id, seq)`、GIN `entry_ids`），登记进 `Tables` 与 `agentOwnedTables`。
+  - `pkg/aistore/experience.go`：`ExperienceStore` 六个方法；`Put` 复用 `memory.ValidateEntry`；`Recall` 在 Go 侧拆分过期/可用（SQL 里过滤会让「过期被排除」静默消失）；`RecordDecision` 在单事务内校验引用存在与归属一致。
+  - `pkg/aistore/experience_integration_test.go`：写入 → 关池 → 新池召回；含过期、矛盾、归因与四条拒绝路径。
+  - `pkg/aistore/schema_test.go`：`createIndexRE` 允许 `USING GIN`（语法放行，不放松 schema 归属判断）。
 
 ### contracts `v0.17.0` 三态迁移（AD-1…AD-11）✅ 2026-12-01
 
