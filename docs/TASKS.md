@@ -39,6 +39,7 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **④ 交接给谁**：kit 维护者在 runner 上加 `network=unsupported` 声明与 `TestCapabilityDeclared`；core 侧 `pkg/sandbox` 补读写/进程限制并沿用同一份声明口径。两者落完后，本仓在装配处标注「出网不可信」并补一条 agent 侧断言（另立单）。
 - **⑤ 验收（E-V39-3）**：`go test ./sandbox/runner -run TestCapabilityDeclared -v` 在 kit 仓命中真实用例（不是零匹配绿）；声明值可被调用方读到且与实测能力一致。
 - **⑥ 重开条件**：kit 发布带 `network=unsupported` 声明（或真的实现网络隔离）的版本 → 本仓升 kit、补装配侧断言，另立单执行。在此之前本仓**不得**声称 `E-V39-3` 通过。
+- **agent 侧补充（2026-12-01）**：MCP 工具自身的**出网声明**（声明形状 / 校验点 / 留痕表三处设计未写死）已按 [`ADR-0004`](adr/0004-mcp-tool-egress-declaration.md) 在 agent 落地，证据见 `reports/v2/E-V39-2/network-declaration.md`。那与本条（kit/core 沙箱 runner 的能力声明）是两条腿：本条维持 ⏸，`E-V39-3` 仍不声称通过。
 
 ### AGENT-V2-W5-SKILL-HOST-ORCH · 技能执行宿主（队列 / 重试 / 告警）[P2] ⏸ 挂起（落点在 tellurion-orchestration）
 
