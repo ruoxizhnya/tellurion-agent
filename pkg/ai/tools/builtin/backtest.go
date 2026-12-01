@@ -37,7 +37,8 @@ import (
 //
 // Tool name: "backtest.run"
 // Input: strategy_name, stock_pool, start_date, end_date（策略与区间）
-//        + fill_timing / slippage_rate / commission_rate（**测量口径，必须锁定**）
+//   - fill_timing / slippage_rate / commission_rate（**测量口径，必须锁定**）
+//
 // Output: *domain.BacktestResult (JSON-serializable)
 //
 // V-40：core 的回测入口要求每次请求都带 `locked_params` 且与实际口径逐项

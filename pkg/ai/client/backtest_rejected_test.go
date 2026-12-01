@@ -23,21 +23,21 @@ func TestRunBacktest_LockedParamsRejections(t *testing.T) {
 		other []error
 	}{
 		{
-			name: "params_unlocked",
-			code: LockCodeParamsUnlocked,
-			want: ErrLockedParamsMissing,
+			name:  "params_unlocked",
+			code:  LockCodeParamsUnlocked,
+			want:  ErrLockedParamsMissing,
 			other: []error{ErrLockedParamsInvalid, ErrLockedParamsDrift},
 		},
 		{
-			name: "locked_params_invalid",
-			code: LockCodeLockedParamsInvalid,
-			want: ErrLockedParamsInvalid,
+			name:  "locked_params_invalid",
+			code:  LockCodeLockedParamsInvalid,
+			want:  ErrLockedParamsInvalid,
 			other: []error{ErrLockedParamsMissing, ErrLockedParamsDrift},
 		},
 		{
-			name: "locked_params_drift",
-			code: LockCodeLockedParamsDrift,
-			want: ErrLockedParamsDrift,
+			name:  "locked_params_drift",
+			code:  LockCodeLockedParamsDrift,
+			want:  ErrLockedParamsDrift,
 			other: []error{ErrLockedParamsMissing, ErrLockedParamsInvalid},
 		},
 	}
