@@ -3,7 +3,7 @@
 - 会话/任务：`I-V41.P1/P2`（角色与协议）、`I-V41.P4/P5`（经验库与跨轮次）、`I-V41.P3`（loop 证据门槛）
 - 登记日：2026-12-01
 - 文件域：`pkg/ai/debate/**`、`pkg/ai/memory/**`、`pkg/ai/loop/{loop,proposer,gate}.go`、
-  `reports/v2/E-V41-{1,2,3}/mutation.log`、本文件
+  `reports/v2/E-V41-1/mutation.log`、`reports/v2/E-V41-2/mutation.log`、`reports/v2/E-V41-3/mutation.log`、本文件
 - 提交：`9e5c174`（入口）、`2990692`（门槛复检结论内论点）
 
 ## [T] 单测证据
@@ -16,14 +16,14 @@
   - `go test ./pkg/ai/debate -run TestProtocol -v`：`没有证据的论点不进结论也不计票` / `模型自述不是证据`
     （`SourceModelClaim` 有独立拒绝分类）/ `只有摘要没有引用 ID 不算证据` / `无证据的反对票不改变结论` /
     `结论证据来自准入论点并去重定序` / `双方都带证据时留下未解分歧`（`Disagreement` 带双方 `Position` 与各自证据）。
-  - 破坏验证见 `reports/v2/E-V41-{1}/mutation.log`（两条：去掉证据闸门 / 放开执行类动作与越权角色）。
+  - 破坏验证见 `reports/v2/E-V41-1/mutation.log`（两条：去掉证据闸门 / 放开执行类动作与越权角色）。
 
 - `E-V41-2`（`I-V41.P3`）— 未过门槛拒绝开跑并给理由：
   - `go test ./pkg/ai/loop -run TestDebateGate -v`：`带证据的结论准行并记下准入结果`（`Admission.Passed` / `Evidence` /
     `Verdict` 可追）/ `没有证据的结论拒绝开跑`（`errors.Is(err, ErrDebateGateClosed)`，理由含「结论不可下」「没有引用任何证据」，
     runner 调用次数 0）/ `角色越界一次就否掉整条结论` / `双方都带证据的未解分歧不能放行` / `有证据的反对结论拒绝开跑` /
     `没有辩论结论时如实记 Skipped 而不是通过`（`Admission.Skipped=true` 与 `Passed=true` 分开记）。
-  - 破坏验证见 `reports/v2/E-V41-{2}/mutation.log`（三条：结论不可下当放行 / 门槛只提示不拒绝 / 门槛不复检结论内论点的证据）。
+  - 破坏验证见 `reports/v2/E-V41-2/mutation.log`（三条：结论不可下当放行 / 门槛只提示不拒绝 / 门槛不复检结论内论点的证据）。
 
 - `E-V41-3`（`I-V41.P4/P5`）— 经验条目带 provenance 且过期/矛盾可检出：
   - `go test ./pkg/ai/memory -run TestExperienceStore -v`：`没有 provenance 不入库`（三种缺失形态，且坏条目不入库）/
@@ -34,7 +34,7 @@
   - `go test ./pkg/ai/loop -run TestMemoryInLoop -v`：`经验进入建议、假设与归因账本`（`Attempt.MemoryRefs` +
     `run#seq` 决策可反查）/ `读不到经验降级为无记忆`（写明降级原因，不阻塞）/ `没有任何可用经验时写明` /
     `矛盾经验同时带出并点名` / `归因写不进去就不开跑`（fail-closed）。
-  - 破坏验证见 `reports/v2/E-V41-{3}/mutation.log`（四条：跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）。
+  - 破坏验证见 `reports/v2/E-V41-3/mutation.log`（四条：跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）。
 
 ## 边界与未覆盖（如实登记，不合并声称）
 
