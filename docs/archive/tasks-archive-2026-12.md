@@ -39,10 +39,10 @@ period: 2026-12
 - **② 上下文**：本仓原先**没有** `pkg/ai/debate` 与 `pkg/ai/memory`；`pkg/ai/loop` 有控制器与提议者但没有记忆输入、也没有任何准入门槛。设计表登记 `E-V41-1/2/3` 三条判据「门禁未建」。
 - **③ 要求**：① `debate.Role`/`Action` 用表描述「谁能说什么」，`override_risk`/`place_order`/`change_risk_limit` 在任何角色下一律越界；② `Evidence` 必须带来源类别与可回查引用 ID，`model_claim` 单列拒绝；③ `Record.Conclude` 是纯函数，`Admitted` 只含带证据且合法的论点，结论证据是它们的去重并集，双方都带证据时留 `Disagreement{Unresolved:true}`；④ `memory.Store.Put` 缺 provenance/`claim_key`/解释一律拒绝；`Recall` 把过期条目放进 `Expired`、把同 `ClaimKey` 下成功与失败并存的分组放进 `Conflicts` 且两条都返回；⑤ `RecordDecision` 拒绝引用不存在的记忆与空引用，同一决策改归属判冲突；⑥ `loop.MemoryProposer` 把召回写进假设与 `Attempt.MemoryRefs`，读不到降级为「无记忆」并留痕；⑦ `loop.DebateGate` 对无证据/角色越界/未解分歧/结论为反对拒绝开跑，理由逐条收齐；无辩论结论时 `Admission.Skipped=true`。
 - **④ 约束与非目标**：不改 `contracts`；不加数据库表（经验库首个切片进程内，方法均带 `ctx` 以便将来接远端）；不让记忆改搜索结果（只影响理由与归因）；`I-V41.P6` 不新增门禁（本仓无下单/风控类工具，既有 `Classify` 对未登记工具 fail-closed 为 `admin`）。
-- **⑤ 验收**：判据 `go test ./pkg/ai/debate -run TestRoles|TestProtocol -v`、`go test ./pkg/ai/memory -run TestExperienceStore -v`、`go test ./pkg/ai/loop -run TestDebateGate|TestMemoryInLoop -v` 全绿；八条破坏验证（去掉证据闸门 / 放开执行类动作 / 结论不可下当放行 / 门槛只提示不拒绝 / 跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）在临时副本改坏即红、逐字节还原复绿，SHA256 前后一致，见 `reports/v2/E-V41-{1,2,3}/mutation.log`；全量 `go build ./... && go vet ./... && go test ./... -count=1 -p 1` 退出 0，`gofmt -l .` 为空。
+- **⑤ 验收**：判据 `go test ./pkg/ai/debate -run TestRoles|TestProtocol -v`、`go test ./pkg/ai/memory -run TestExperienceStore -v`、`go test ./pkg/ai/loop -run TestDebateGate|TestMemoryInLoop -v` 全绿；九条破坏验证（去掉证据闸门 / 放开执行类动作 / 结论不可下当放行 / 门槛只提示不拒绝 / 门槛不复检结论内论点 / 跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）在临时副本改坏即红、逐字节还原复绿，SHA256 前后一致，见 `reports/v2/E-V41-{1,2,3}/mutation.log`；全量 `go build ./... && go vet ./... && go test ./... -count=1 -p 1` 退出 0，`gofmt -l .` 为空。
 - **⑥ 边界**：委员会结论的生产来源尚未接线（handler 还不产出结论，生产路径上 `Admission.Skipped=true` 可见）；经验库持久化需按 `docs/db-schema.md` 流程加 `ai.experiences` 表；`I-V41.P6` 的 tools 腿留给「登记下单类工具」那一刻（重开条件见 `reports/v2/COVERAGE.d/v41-debate-memory.md`）。
 
-- **施工记录（2026-12-01，提交 `9e5c174`）**：
+- **施工记录（2026-12-01，提交 `9e5c174` 入口 + `2990692` 门槛复检）**：
   - `pkg/ai/debate/roles.go`：`Role`（analyst/risk/adversary/chair）× `Action` 表；`executionActions` 是「任何角色都不许」的全局禁表；`Authorize` 先判未知角色、再判执行类动作、最后判角色权限，越界一律 `*RoleViolation`（可 `errors.Is` 到 `ErrRoleOutOfBounds`，理由点名角色与动作）。
   - `pkg/ai/debate/protocol.go`：`Evidence`（来源类别 + 引用 ID + 可选摘要）、`Argument`、`Record.Admit`（顺序：空论点 → 立场 → 角色/动作 → 证据）、`Record.Conclude`（纯函数；`Dropped` 逐条记原因；证据去重定序；平票与无准入一律 `inconclusive`；双方都有证据记 `Unresolved` 分歧）。
   - `pkg/ai/memory/store.go`：`Entry`（`ClaimKey`/`Regime`/`Outcome`/`Explanation`/`Provenance`/`ValidUntil`）、`Store.Put`/`Recall`/`Conflicts`/`RecordDecision`/`DecisionsFor`/`EntriesFor`；条目 ID 由内容派生，重复写入不产生两条。
@@ -50,6 +50,8 @@ period: 2026-12
   - `pkg/ai/loop/gate.go`：`Admission`/`GateRejection`/`DebateGate`。
   - `pkg/ai/loop/loop.go`：`Config.Debate` 进门前判定、`RunResult.Admission` 记准入结果、`Attempt.MemoryRefs` 记记忆坐标、归因写失败即停。
   - 测试：`pkg/ai/debate/{roles,protocol}_test.go`、`pkg/ai/memory/store_test.go`、`pkg/ai/loop/{gate,memory}_test.go`；破坏验证用临时副本（非 worktree，因新文件未提交）逐条改坏/还原，日志见三份 `mutation.log`。
+  - 收口后自审补一条（提交 `2990692`）：`DebateGate` 原先只信 `Conclusion.Admitted` 字段，结论若由 JSON 解出（不经 `Record.Conclude`）就能夹带无证据论点。现改为逐条复检（`Argument.Validate`，与 `Record.Admit` 同一套规则），不合格即拒绝开跑；新增用例 `TestDebateGate/手搓的结论不能夹带无证据论点` 与对应破坏验证 M3。
+  - 台账侧修一处真实漂移：登记文件里 `reports/v2/E-V41-1/mutation.log` 这类写法会让 `internal/repoguard` 的 R-F（同一 E-ID 在一份文件里只能登记一次）报红，改用 `E-V41-{1}` 花括号引用后复绿。这不是测试噪音 —— 它正是「同一 E-ID 被重复登记」的守卫在工作。
 
 ### `AGENT-DATA-SERVICE-TOKEN` · `DataSourceClient` 读 data-service 的服务凭证 [P1] ✅ 2026-12-01
 

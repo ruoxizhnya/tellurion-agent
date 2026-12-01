@@ -1,13 +1,13 @@
 
 ### [E-V41-1 · M1] 去掉「没有证据的论点不计票」的证据闸门
-- 文件：`pkg/ai/debate/protocol.go`
+- 文件：`pkg/ai/debate\protocol.go`
 - 改动：`if len(a.Evidence) == 0 {` → `if false && len(a.Evidence) == 0 {`
 - 破坏后：`go test ./pkg/ai/debate -run TestProtocol -count=1` EXIT=1；FAIL 行：--- FAIL: TestProtocol (0.00s) / --- FAIL: TestProtocol/没有证据的论点不进结论也不计票 (0.00s) / --- FAIL: TestProtocol/无证据的反对票不改变结论 (0.00s) / FAIL
-- 还原：SHA256 `216a40794fd82e91226ec691d7f9fe16a3845c25a8f0879aa61d72b3b205e2d7`（改动前）== `216a40794fd82e91226ec691d7f9fe16a3845c25a8f0879aa61d72b3b205e2d7`（还原后），逐字节一致
+- 还原：SHA256 `c6af5346d39a93ba456420e23ae96d61d5d03a75243aeb985e0061644106fa78`（改动前）== `c6af5346d39a93ba456420e23ae96d61d5d03a75243aeb985e0061644106fa78`（还原后），逐字节一致
 - 还原后：同用例 EXIT=0（PASS）
 
 ### [E-V41-1 · M2] 允许执行类动作（绕开风控）与越权角色通过校验
-- 文件：`pkg/ai/debate/roles.go`
+- 文件：`pkg/ai/debate\roles.go`
 - 改动：`if reason, forbidden := executionActions[a]; forbidden {` → `if reason, forbidden := executionActions[a]; false && forbidden {`；`if !roleActions[r][a] {` → `if false && !roleActions[r][a] {`
 - 破坏后：`go test ./pkg/ai/debate -run TestRoles -count=1` EXIT=1；FAIL 行：--- FAIL: TestRoles (0.00s) / --- FAIL: TestRoles/分析/风控/反方可以提论点，主席不能 (0.00s) / --- FAIL: TestRoles/只有风控可以否决 (0.00s) / --- FAIL: TestRoles/执行类动作在任何角色下都越界 (0.00s)
 - 还原：SHA256 `430373f96d279a5e24f426dea222b517f8bf3d3a6343b3cd8e897e2e01731918`（改动前）== `430373f96d279a5e24f426dea222b517f8bf3d3a6343b3cd8e897e2e01731918`（还原后），逐字节一致

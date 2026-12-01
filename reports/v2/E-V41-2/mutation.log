@@ -1,14 +1,21 @@
 
 ### [E-V41-2 · M1] 把「结论不可下」当成可放行
-- 文件：`pkg/ai/loop/gate.go`
+- 文件：`pkg/ai/loop\gate.go`
 - 改动：`case debate.VerdictInconclusive:` → `case debate.Verdict("__never__"):`
-- 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/没有证据的结论拒绝开跑 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.074s
-- 还原：SHA256 `8508c1eaef1dfdf0c03c5cc5996c7c65705cd06829dfb37cdf4d26c94a784864`（改动前）== `8508c1eaef1dfdf0c03c5cc5996c7c65705cd06829dfb37cdf4d26c94a784864`（还原后），逐字节一致
+- 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/没有证据的结论拒绝开跑 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.056s
+- 还原：SHA256 `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（改动前）== `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（还原后），逐字节一致
 - 还原后：同用例 EXIT=0（PASS）
 
 ### [E-V41-2 · M2] 门槛只提示不拒绝（拒绝之后仍然开跑）
-- 文件：`pkg/ai/loop/loop.go`
+- 文件：`pkg/ai/loop\loop.go`
 - 改动：`if !adm.Passed {` → `if false && !adm.Passed {`
 - 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/没有证据的结论拒绝开跑 (0.00s) / --- FAIL: TestDebateGate/角色越界一次就否掉整条结论 (0.00s) / --- FAIL: TestDebateGate/双方都带证据的未解分歧不能放行 (0.00s)
 - 还原：SHA256 `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（改动前）== `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-2 · M3] 门槛不复检结论内论点的证据（信任手搓/JSON 解出的 Admitted）
+- 文件：`pkg/ai/loop\gate.go`
+- 改动：`if err := a.Validate(); err != nil {` → `if err := a.Validate(); false && err != nil {`
+- 破坏后：`go test ./pkg/ai/loop -run TestDebateGate -count=1` EXIT=1；FAIL 行：--- FAIL: TestDebateGate (0.00s) / --- FAIL: TestDebateGate/手搓的结论不能夹带无证据论点 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.056s
+- 还原：SHA256 `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（改动前）== `6dc0b0eb27cbd66eeb8f933d59198b3fff88360f6069bb676d342f802dd67e8c`（还原后），逐字节一致
 - 还原后：同用例 EXIT=0（PASS）
