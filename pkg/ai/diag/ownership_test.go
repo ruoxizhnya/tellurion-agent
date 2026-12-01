@@ -85,8 +85,9 @@ func TestErrorOwnership(t *testing.T) {
 
 		cl := client.NewBacktestClient(srv.URL, client.WithInsecureLoopback())
 		_, err := cl.RunBacktest(ctx, client.BacktestRequest{
-			Strategy:     "momentum",
-			LockedParams: &client.LockedParams{FillTiming: "next_open", SlippageRate: 0.001, CommissionRate: 0.0003},
+			Strategy:       "momentum",
+			InitialCapital: 1_000_000,
+			LockedParams:   &client.LockedParams{FillTiming: "next_open", SlippageRate: 0.001, CommissionRate: 0.0003},
 		})
 		owned := assertOwned(t, err, diag.OwnerPlatform)
 		assert.Contains(t, owned.Subject(), "locked_params", "要点名对不上的那组字段")

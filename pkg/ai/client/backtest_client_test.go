@@ -123,7 +123,7 @@ func TestRunBacktest_ThreeStatusesAreDistinguishable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, c := newStub(t, tc.body)
-			outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+			outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 
 			if outcome == nil {
 				t.Fatalf("拿到响应就必须有 outcome，got nil（err=%v）", err)
@@ -148,7 +148,7 @@ func TestRunBacktest_ThreeStatusesAreDistinguishable(t *testing.T) {
 // 它们是 invalid 语义的**说明**，不是第四种状态 —— 不可当成功、也不当故障重试。
 func TestRunBacktest_InvalidReasonCodesAreStable(t *testing.T) {
 	_, c := newStub(t, invalidFlatBody)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err != nil {
 		t.Fatalf("invalid 不是故障，不该有 error，got %v", err)
 	}
@@ -177,7 +177,7 @@ func TestRunBacktest_InvalidReasonCodesAreStable(t *testing.T) {
 // 不被猜成已知语义（猜 = 把「没记的说成记了」）。
 func TestRunBacktest_UnknownInvalidReasonIsPreserved(t *testing.T) {
 	_, c := newStub(t, `{"id":"bt-4","status":"invalid","invalid_reasons":["future_code"]}`)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err != nil {
 		t.Fatalf("invalid 不该是故障，got %v", err)
 	}
@@ -196,7 +196,7 @@ func TestRunBacktest_UnknownInvalidReasonIsPreserved(t *testing.T) {
 // （errors.Is(ErrBacktestFailed)），这样「不把 failed 误当可重试」有机械判据。
 func TestRunBacktest_FailedIsSemanticFailure(t *testing.T) {
 	_, c := newStub(t, failedFlatBody)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err == nil {
 		t.Fatal("failed 必须带出 error（既有调用点靠它中止）")
 	}
@@ -218,7 +218,7 @@ func TestRunBacktest_FailedIsSemanticFailure(t *testing.T) {
 // 历史落盘结果没记状态，把「没记」写成「记了 completed」就是伪造判据（K9 同一条理由）。
 func TestRunBacktest_EmptyStatusFailsClosed(t *testing.T) {
 	_, c := newStub(t, `{"status":"","sharpe_ratio":2.0}`)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err == nil {
 		t.Fatal("空 status 必须 fail-closed")
 	}
@@ -234,7 +234,7 @@ func TestRunBacktest_EmptyStatusFailsClosed(t *testing.T) {
 // 三值之外的字符串（哪怕看着像「跑完了」）一律拒绝，不映射、不猜。
 func TestRunBacktest_FourthValueIsNotInvented(t *testing.T) {
 	_, c := newStub(t, `{"status":"done","sharpe_ratio":2.0}`)
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err == nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err == nil {
 		t.Fatal("done 不是 K9 的取值，必须报错而不是当成 completed")
 	}
 }
@@ -243,7 +243,7 @@ func TestRunBacktest_FourthValueIsNotInvented(t *testing.T) {
 // 旧代码会 (nil, nil) 返回，调用方要么 deref nil 要么把「还没跑」当「跑完了」。
 func TestRunBacktest_PendingJobIsNotSuccess(t *testing.T) {
 	_, c := newStub(t, `{"status":"pending","job_id":"job-77"}`)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err == nil {
 		t.Fatal("pending 不是结果，必须报错")
 	}
@@ -257,15 +257,17 @@ func TestRunBacktest_PendingJobIsNotSuccess(t *testing.T) {
 
 // TestRunBacktest_RequestMatchesCoreContract 钉住请求侧契约（REV-01-A ①）：
 // 发出去的 JSON 键集必须就是 contracts.BacktestRequest 的 `strategy` / `stock_pool` /
-// `start_date` / `end_date`，**不许**再出现 `strategy_name`（core 只认 strategy，
-// 写错就是恒 400）。这条断言看的是线上的原始 body，不是结构体。
+// `start_date` / `end_date` / `initial_capital`（AD-3 起必填），**不许**再出现
+// `strategy_name`（core 只认 strategy，写错就是恒 400）。这条断言看的是线上的原始 body，
+// 不是结构体。
 func TestRunBacktest_RequestMatchesCoreContract(t *testing.T) {
 	stub, c := newStub(t, completedFlatBody)
 	_, err := c.RunBacktest(context.Background(), BacktestRequest{
-		Strategy:  "momentum",
-		StockPool: []string{"600000.SH"},
-		StartDate: "2024-01-01",
-		EndDate:   "2024-06-01",
+		Strategy:       "momentum",
+		StockPool:      []string{"600000.SH"},
+		StartDate:      "2024-01-01",
+		EndDate:        "2024-06-01",
+		InitialCapital: testCapital,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -279,7 +281,7 @@ func TestRunBacktest_RequestMatchesCoreContract(t *testing.T) {
 	if err := json.Unmarshal(req.Body, &body); err != nil {
 		t.Fatalf("请求体不是 JSON：%v（body=%s）", err, req.Body)
 	}
-	want := []string{"strategy", "stock_pool", "start_date", "end_date"}
+	want := []string{"strategy", "stock_pool", "start_date", "end_date", "initial_capital"}
 	if len(body) != len(want) {
 		t.Errorf("请求键集应与契约一致：want %v got %v", want, keysOf(body))
 	}
@@ -323,7 +325,7 @@ func keysOf(m map[string]json.RawMessage) []string {
 func TestRunBacktest_MissingMaxDrawdownDateStaysNil(t *testing.T) {
 	_, c := newStub(t, `{"id":"bt-9","status":"completed","strategy":"momentum",
 		"start_date":"2024-01-01","end_date":"2024-06-01","sharpe_ratio":0,"max_drawdown":0}`)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +342,7 @@ func TestRunBacktest_MissingMaxDrawdownDateStaysNil(t *testing.T) {
 // 这条腿就是那次「Result 恒 nil」的回归。
 func TestRunBacktest_FlatResponseDecodesMetrics(t *testing.T) {
 	_, c := newStub(t, completedFlatBody)
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +373,7 @@ func TestRunBacktest_FlatResponseDecodesMetrics(t *testing.T) {
 // TestRunBacktest_UnparseableDateFailsClosed：读不懂的日期不许落零值（零值 = 1970 年，伪造数据）。
 func TestRunBacktest_UnparseableDateFailsClosed(t *testing.T) {
 	_, c := newStub(t, `{"id":"bt-5","status":"completed","start_date":"01/02/2024","sharpe_ratio":1}`)
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err == nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err == nil {
 		t.Fatal("日期形状不对必须报错，不许静默落零值")
 	}
 }
@@ -380,7 +382,7 @@ func TestRunBacktest_HTTPErrorHasNoOutcome(t *testing.T) {
 	stub, c := newStub(t, `{"error":"invalid request body"}`)
 	stub.setStatus(http.StatusBadRequest)
 
-	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "m"})
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "m", InitialCapital: testCapital})
 	if err == nil {
 		t.Fatal("4xx 必须报错")
 	}

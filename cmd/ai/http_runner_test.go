@@ -26,6 +26,14 @@ type runnerStub struct {
 	reqs   []map[string]any
 }
 
+// declaredCapitalCtx 是测试里的**显式**本金声明（AD-3 起 core 必填）。
+//
+// 走的是生产同一条通道：pipeline 把 YAML 的 backtest.initial_capital 放进 ctx，
+// 适配器原样搬进请求体。用例自己给值，不靠任何默认值。
+func declaredCapitalCtx(capital float64) context.Context {
+	return client.WithInitialCapital(context.Background(), capital)
+}
+
 func newRunnerStub(t *testing.T, body string) (*runnerStub, *HTTPBacktestRunner) {
 	t.Helper()
 	stub := &runnerStub{body: body, status: http.StatusOK}
@@ -58,7 +66,7 @@ func TestHTTPBacktestRunner_SubmitsResolvedPoolAndParams(t *testing.T) {
 	stub, runner := newRunnerStub(t, runnerCompletedBody)
 
 	res, err := runner.RunBacktestWithParams(
-		context.Background(), "expression_template",
+		declaredCapitalCtx(1_000_000), "expression_template",
 		map[string]any{"signal_expr": "cs_rank(close) > 0.8"},
 		[]string{"csi300"}, "2026-10-30", "2026-11-13",
 	)
@@ -77,6 +85,37 @@ func TestHTTPBacktestRunner_SubmitsResolvedPoolAndParams(t *testing.T) {
 	assert.Equal(t, "cs_rank(close) > 0.8", params["signal_expr"])
 }
 
+// TestHTTPBacktestRunner_CarriesDeclaredInitialCapital 钉住本金（AD-3）在这一层
+// 的形状：适配器只**搬运** ctx 里那份声明，出网体里 initial_capital 就是它。
+// 用例给一个不等于生成器默认值的数（250000），防止「碰巧等于 1e6」蒙混过关。
+func TestHTTPBacktestRunner_CarriesDeclaredInitialCapital(t *testing.T) {
+	stub, runner := newRunnerStub(t, runnerCompletedBody)
+
+	_, err := runner.RunBacktestWithParams(
+		declaredCapitalCtx(250_000), "expression_template",
+		map[string]any{"signal_expr": "cs_rank(close) > 0.8"},
+		[]string{"600000.SH"}, "2026-10-30", "2026-11-13",
+	)
+	require.NoError(t, err)
+	require.Len(t, stub.reqs, 1)
+	assert.Equal(t, 250_000.0, stub.reqs[0]["initial_capital"],
+		"出网体的本金必须是声明的那个值，不许被本层改写或代填")
+}
+
+// TestHTTPBacktestRunner_WithoutDeclaredCapitalFailClosed：没有声明（ctx 里没有
+// 本金）就一次请求都不发，并点名缺的是哪一项 —— 这正是工具侧（backtest.run
+// 没有 YAML）的合法结局：缺声明就停，不发明一个 1e6。
+func TestHTTPBacktestRunner_WithoutDeclaredCapitalFailClosed(t *testing.T) {
+	stub, runner := newRunnerStub(t, runnerCompletedBody)
+
+	_, err := runner.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2026-10-30", "2026-11-13")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, client.ErrInitialCapitalInvalid),
+		"必须按 ErrInitialCapitalInvalid 分类：%v", err)
+	assert.Contains(t, err.Error(), "initial_capital")
+	assert.Empty(t, stub.reqs, "缺本金声明时不得向 core 发任何请求")
+}
+
 // TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore：解析失败必须在
 // 出网前就失败 —— 发出去只会换回一个看不出根因的 invalid。
 func TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore(t *testing.T) {
@@ -86,7 +125,7 @@ func TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore(t *testing.T) {
 		NewStockPoolResolver(&fakeConstituentSource{err: errors.New("data-service down")}),
 	)
 
-	_, err := runner.RunBacktest(context.Background(), "momentum", []string{"csi300"}, "2026-10-30", "2026-11-13")
+	_, err := runner.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"csi300"}, "2026-10-30", "2026-11-13")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "data-service down")
 	assert.Empty(t, stub.reqs, "解析失败时不得向 core 发任何请求")
@@ -102,7 +141,7 @@ func TestHTTPBacktestRunner_InvalidKeepsResult(t *testing.T) {
 		"start_date":"2024-01-01","end_date":"2024-06-01",
 		"invalid_reasons":["zero_trades"]}`)
 
-	res, err := runner.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2024-01-01", "2024-06-01")
+	res, err := runner.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2024-01-01", "2024-06-01")
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.Equal(t, []string{"zero_trades"}, res.InvalidReasons)
@@ -113,7 +152,7 @@ func TestHTTPBacktestRunner_InvalidKeepsResult(t *testing.T) {
 func TestHTTPBacktestRunner_FailedIsError(t *testing.T) {
 	_, runner := newRunnerStub(t, `{"id":"bt-3","status":"failed","error":"calendar unavailable"}`)
 
-	_, err := runner.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2024-01-01", "2024-06-01")
+	_, err := runner.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2024-01-01", "2024-06-01")
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "calendar unavailable"), "下游原因要保留: %v", err)
 }

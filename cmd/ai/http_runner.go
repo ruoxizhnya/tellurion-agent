@@ -98,13 +98,16 @@ func (r *HTTPBacktestRunner) run(
 	if err != nil {
 		return nil, err
 	}
-	// 本金（initial_capital）由另一路改动接入：本提交只保留出网声明，
-	// 不携带未落地的半成品（否则 HEAD 会依赖未提交的 client API 而不可构建）。
+	// 本金（AD-3）：本层只搬运 pipeline 从 YAML 声明下传的那份值，不补默认值。
+	// 没声明时这里拿到 0，client.RunBacktest 会在出网前拒绝并点名缺什么 ——
+	// 工具侧（backtest.run 直接调这个适配器）没有 YAML，走的就是这条 fail-closed。
+	initialCapital, _ := client.InitialCapitalFromContext(ctx)
 	req := client.BacktestRequest{
 		Strategy:       strategyName,
 		StockPool:      pool,
 		StartDate:      startDate,
 		EndDate:        endDate,
+		InitialCapital: initialCapital,
 		StrategyParams: strategyParams,
 		LockedParams:   locked,
 	}

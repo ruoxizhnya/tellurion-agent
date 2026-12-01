@@ -291,6 +291,7 @@ func TestBacktestClient_ForwardsInboundToken(t *testing.T) {
 	_, err := c.RunBacktest(ctx, BacktestRequest{
 		Strategy: "momentum", StockPool: []string{"600000.SH"},
 		StartDate: "2024-01-01", EndDate: "2024-06-01",
+		InitialCapital: testCapital,
 	})
 	if err != nil {
 		t.Fatalf("RunBacktest: %v", err)
@@ -307,6 +308,7 @@ func TestBacktestClient_NoTokenFailsClosed(t *testing.T) {
 	_, err := c.RunBacktest(context.Background(), BacktestRequest{
 		Strategy: "momentum", StockPool: []string{"600000.SH"},
 		StartDate: "2024-01-01", EndDate: "2024-06-01",
+		InitialCapital: testCapital,
 	})
 	if err == nil {
 		t.Fatal("没有凭证时必须 fail-closed")

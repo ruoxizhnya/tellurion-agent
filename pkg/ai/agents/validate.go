@@ -425,12 +425,16 @@ func (a *ValidateAgent) validateL3(ctx context.Context, result *ValidationResult
 	// S7-P0-3 (ODR-043-3): use the configurable A-share stock pool
 	// (defaultStockPool) instead of the former hardcoded US tickers
 	// which could not resolve in the A-share backtest engine.
+	// 本金（AD-3）：取调用方声明的值（client.WithInitialCapital），
+	// 本层不补默认值 —— 缺声明时 client 会在出网前拒绝并点名。
+	initialCapital, _ := client.InitialCapitalFromContext(ctx)
 	req := client.BacktestRequest{
-		Strategy:     result.Formula,
-		StockPool:    a.defaultStockPool,
-		StartDate:    "2023-01-01",
-		EndDate:      "2024-01-01",
-		LockedParams: locked,
+		Strategy:       result.Formula,
+		StockPool:      a.defaultStockPool,
+		StartDate:      "2023-01-01",
+		EndDate:        "2024-01-01",
+		InitialCapital: initialCapital,
+		LockedParams:   locked,
 	}
 
 	outcome, err := a.btClient.RunBacktest(ctx, req)

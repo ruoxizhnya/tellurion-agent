@@ -89,11 +89,14 @@ func (p *StrategyPipeline) Run(ctx context.Context, config StrategyPipelineConfi
 
 	// Phase 4: Run backtest if configured
 	if config.RunBacktest && p.btClient != nil {
+		// 本金（AD-3）：只取调用方声明的值，本层不补默认值。
+		initialCapital, _ := client.InitialCapitalFromContext(ctx)
 		btReq := client.BacktestRequest{
-			Strategy:  template.Name,
-			StockPool: config.StockPool,
-			StartDate: config.StartDate,
-			EndDate:   config.EndDate,
+			Strategy:       template.Name,
+			StockPool:      config.StockPool,
+			StartDate:      config.StartDate,
+			EndDate:        config.EndDate,
+			InitialCapital: initialCapital,
 		}
 
 		outcome, err := p.btClient.RunBacktest(ctx, btReq)

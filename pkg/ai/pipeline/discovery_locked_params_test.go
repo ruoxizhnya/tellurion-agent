@@ -76,6 +76,12 @@ func runLockedDeclaration() map[string]interface{} {
 	}
 }
 
+// declaredCapitalCtx 是测试里的**显式**本金声明（AD-3 起 core 必填）：
+// 走生产同一条通道（client.WithInitialCapital），用例自己给值。
+func declaredCapitalCtx(capital float64) context.Context {
+	return client.WithInitialCapital(context.Background(), capital)
+}
+
 func newPipelineValidateAgent(bt *client.BacktestClient) *agents.ValidateAgent {
 	agent := agents.NewValidateAgentWithBacktest(pipelineExprValidator{}, bt)
 	agent.SetFactorSampler(pipelineSampler{})
@@ -97,7 +103,7 @@ func TestDiscoveryValidateFactors_L3CarriesRunLockedParams(t *testing.T) {
 	genes := newLockedGenes()
 
 	validated, rejected, unverifiable, issues := p.validateFactors(
-		context.Background(), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
+		declaredCapitalCtx(1_000_000), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
 
 	assert.Equal(t, 1, validated)
 	assert.Zero(t, rejected)
@@ -122,7 +128,7 @@ func TestDiscoveryValidateFactors_L4CarriesRunLockedParams(t *testing.T) {
 	genes := newLockedGenes()
 
 	validated, rejected, _, issues := p.validateFactors(
-		context.Background(), genes, agents.L4WalkForward, 0, runLockedDeclaration())
+		declaredCapitalCtx(1_000_000), genes, agents.L4WalkForward, 0, runLockedDeclaration())
 
 	assert.Equal(t, 1, validated, "带锁且无漂移的 walk-forward 应通过：issues=%v", issues)
 	assert.Zero(t, rejected)
@@ -146,7 +152,7 @@ func TestDiscoveryValidateFactors_UnverifiableIsNotPassed(t *testing.T) {
 	genes := newLockedGenes()
 
 	validated, rejected, unverifiable, issues := p.validateFactors(
-		context.Background(), genes, agents.L3StandardBacktest, 0, nil)
+		declaredCapitalCtx(1_000_000), genes, agents.L3StandardBacktest, 0, nil)
 
 	assert.Zero(t, validated, "没有锁定口径的策略不许通过校验阶段")
 	assert.Equal(t, 1, rejected)
@@ -175,7 +181,7 @@ func TestDiscoveryValidateFactors_NoBacktestLegIsNotPassed(t *testing.T) {
 	genes := newLockedGenes()
 
 	validated, rejected, unverifiable, issues := p.validateFactors(
-		context.Background(), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
+		declaredCapitalCtx(1_000_000), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
 
 	assert.Zero(t, validated, "没有真实执行回测的 L3 不算通过")
 	assert.Equal(t, 1, rejected)
@@ -190,7 +196,7 @@ func TestDiscoveryValidateFactors_DriftIsNotPassed(t *testing.T) {
 	genes := newLockedGenes()
 
 	validated, rejected, unverifiable, issues := p.validateFactors(
-		context.Background(), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
+		declaredCapitalCtx(1_000_000), genes, agents.L3StandardBacktest, 0, runLockedDeclaration())
 
 	assert.Zero(t, validated, "drift 不许当通过")
 	assert.Equal(t, 1, rejected)

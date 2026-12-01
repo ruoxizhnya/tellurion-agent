@@ -32,6 +32,12 @@ func lockedDeclaration() map[string]interface{} {
 	}
 }
 
+// declaredCapitalCtx 是测试里的**显式**本金声明（AD-3 起 core 必填）：
+// 走生产同一条通道（client.WithInitialCapital），用例自己给值，不靠默认值。
+func declaredCapitalCtx(capital float64) context.Context {
+	return client.WithInitialCapital(context.Background(), capital)
+}
+
 func assertDeclarationOnWire(t *testing.T, got *client.LockedParams) {
 	t.Helper()
 	require.NotNil(t, got, "校验回测请求体必须带 locked_params")
@@ -103,7 +109,7 @@ func TestValidate_L3LockedParamsCarried(t *testing.T) {
 	agent := newL3Agent(t, bt)
 
 	result, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L3StandardBacktest, lockedDeclaration())
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L3StandardBacktest, lockedDeclaration())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -129,7 +135,7 @@ func TestValidate_L3LockedParamsUnverifiable(t *testing.T) {
 		agent := newL3Agent(t, bt)
 
 		result, err := agent.ValidateWithDeclaration(
-			context.Background(), "ts_mean(close, 5)", L3StandardBacktest, nil)
+			declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L3StandardBacktest, nil)
 		require.NoError(t, err)
 		require.NotNil(t, result)
 
@@ -151,7 +157,7 @@ func TestValidate_L3LockedParamsUnverifiable(t *testing.T) {
 		agent := newL3Agent(t, bt)
 
 		result, err := agent.ValidateWithDeclaration(
-			context.Background(), "ts_mean(close, 5)", L3StandardBacktest,
+			declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L3StandardBacktest,
 			map[string]interface{}{"fill_timing": "next_open"})
 		require.NoError(t, err)
 
@@ -179,7 +185,7 @@ func TestValidate_L3LockedParamsDriftNotRetried(t *testing.T) {
 	}
 	agent := newL3Agent(t, bt)
 
-	err := agent.validateL3(context.Background(), result)
+	err := agent.validateL3(declaredCapitalCtx(1_000_000), result)
 	require.Error(t, err, "drift 必须作为错误返回，不能静默吞掉")
 	assert.True(t, errors.Is(err, client.ErrLockedParamsDrift), "必须能按 drift 分类：%v", err)
 	assert.Equal(t, 1, srv.Calls(), "drift 不允许重试同一个请求")
@@ -193,7 +199,7 @@ func TestValidate_L3LockedParamsDriftNotRetried(t *testing.T) {
 
 	// 走完整入口时 Passed 也必须为 false（Errors 非空）。
 	full, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L3StandardBacktest, lockedDeclaration())
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L3StandardBacktest, lockedDeclaration())
 	require.NoError(t, err)
 	assert.False(t, full.Passed, "drift 的校验结论不能是 passed")
 	assert.Equal(t, 2, srv.Calls(), "第二次调用同样只发一次请求")
@@ -251,7 +257,7 @@ func TestValidate_L4LockedParamsCarried(t *testing.T) {
 	agent := newL4Agent(t, runner)
 
 	result, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -273,7 +279,7 @@ func TestValidate_L4LockedParamsUnverifiable(t *testing.T) {
 	agent := newL4Agent(t, runner)
 
 	result, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L4WalkForward, nil)
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L4WalkForward, nil)
 	require.NoError(t, err)
 
 	assert.Zero(t, runner.Calls(), "没有锁定声明时不得发起 walk-forward 回测")
@@ -289,7 +295,7 @@ func TestValidate_L4LockedParamsDriftNotRetried(t *testing.T) {
 	agent := newL4Agent(t, runner)
 
 	result, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, runner.Calls(), "drift 后不得再打下一个窗口（runErr 粘性 + 分类 drift）")
@@ -311,7 +317,7 @@ func TestValidate_L4LockedParamsUnsupportedRunnerFailsClosed(t *testing.T) {
 	agent := newL4Agent(t, runner)
 
 	result, err := agent.ValidateWithDeclaration(
-		context.Background(), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
+		declaredCapitalCtx(1_000_000), "ts_mean(close, 5)", L4WalkForward, lockedDeclaration())
 	require.NoError(t, err)
 
 	assert.Zero(t, runner.calls, "不能退化成无锁调用")

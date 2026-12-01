@@ -117,11 +117,15 @@ func NewHTTPBacktestRunner(c *client.BacktestClient) BacktestRunner {
 }
 
 func (r *httpBacktestRunner) RunBacktest(ctx context.Context, formula string, stockPool []string, startDate, endDate string) (BacktestMetrics, error) {
+	// 本金（AD-3）：只搬运调用方声明的值（见 client.WithInitialCapital），
+	// 本层不补默认值。
+	initialCapital, _ := client.InitialCapitalFromContext(ctx)
 	outcome, err := r.c.RunBacktest(ctx, client.BacktestRequest{
-		Strategy:  formula,
-		StockPool: stockPool,
-		StartDate: startDate,
-		EndDate:   endDate,
+		Strategy:       formula,
+		StockPool:      stockPool,
+		StartDate:      startDate,
+		EndDate:        endDate,
+		InitialCapital: initialCapital,
 	})
 	if err != nil {
 		return BacktestMetrics{}, err
@@ -138,12 +142,14 @@ func (r *httpBacktestRunner) RunBacktestWithLockedParams(
 	startDate, endDate string,
 	locked client.LockedParams,
 ) (BacktestMetrics, error) {
+	initialCapital, _ := client.InitialCapitalFromContext(ctx)
 	outcome, err := r.c.RunBacktest(ctx, client.BacktestRequest{
-		Strategy:     formula,
-		StockPool:    stockPool,
-		StartDate:    startDate,
-		EndDate:      endDate,
-		LockedParams: &locked,
+		Strategy:       formula,
+		StockPool:      stockPool,
+		StartDate:      startDate,
+		EndDate:        endDate,
+		InitialCapital: initialCapital,
+		LockedParams:   &locked,
 	})
 	if err != nil {
 		return BacktestMetrics{}, err

@@ -16,6 +16,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/ruoxizhnya/tellurion-contracts/engine"
 	"tellurion-agent/pkg/ai"
+	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/intent"
 	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
@@ -824,6 +825,13 @@ func (p *Pipeline) runBacktest(
 	runner BacktestRunner,
 	result *Result,
 ) (*domain.BacktestResult, error) {
+	// 本金（AD-3）在这里**唯一一次**从 YAML 声明下传：core 自 AD-3 起把
+	// initial_capital 变成必填（未填与 0 都拒，不再兜 1e6），而下游端口是跨仓
+	// 冻结的签名，装不下这个参数 —— 所以用运行期声明通道（见
+	// client.WithInitialCapital）。本函数不填默认值：YAML 没声明就是 0，
+	// 由 client 在出网前拒绝并点名缺什么。
+	ctx = client.WithInitialCapital(ctx, declaredInitialCapital(resolved))
+
 	var (
 		btResult *domain.BacktestResult
 		err      error
@@ -839,6 +847,19 @@ func (p *Pipeline) runBacktest(
 	}
 
 	return btResult, nil
+}
+
+// declaredInitialCapital 读本次运行 YAML 里声明的本金（`backtest.initial_capital`）。
+//
+// 这是 agent 侧本金的**唯一来源**：生成器把意图的本金落成 YAML 里的显式声明
+// （未指定时 1e6，写在 result.YAMLConfig 里、人能审阅），ExecuteFromYAML 的
+// 调用方则直接给出。解析不出来（resolved/Config 为 nil）时返回 0 —— 交给
+// client.RunBacktest 的出网闸门拒绝，不在这里补一个「看起来正常」的数。
+func declaredInitialCapital(resolved *yamlgen.ResolvedStrategy) float64 {
+	if resolved == nil || resolved.Config == nil {
+		return 0
+	}
+	return resolved.Config.Backtest.InitialCapital
 }
 
 // recordBacktestOutcome 把一次回测结果收进 pipeline（OBS-01）。

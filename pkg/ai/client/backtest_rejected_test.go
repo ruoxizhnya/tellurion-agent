@@ -55,8 +55,9 @@ func TestRunBacktest_LockedParamsRejections(t *testing.T) {
 
 			cl := NewBacktestClient(srv.URL, WithInsecureLoopback())
 			_, err := cl.RunBacktest(context.Background(), BacktestRequest{
-				Strategy:     "momentum",
-				LockedParams: &LockedParams{FillTiming: "next_open", SlippageRate: 0.001, CommissionRate: 0.0003},
+				Strategy:       "momentum",
+				InitialCapital: testCapital,
+				LockedParams:   &LockedParams{FillTiming: "next_open", SlippageRate: 0.001, CommissionRate: 0.0003},
 			})
 			require.Error(t, err)
 
@@ -90,8 +91,9 @@ func TestRunBacktest_SendsLockedParams(t *testing.T) {
 
 	cl := NewBacktestClient(srv.URL, WithInsecureLoopback())
 	_, err := cl.RunBacktest(context.Background(), BacktestRequest{
-		Strategy:     "momentum",
-		LockedParams: &LockedParams{FillTiming: "same_close", SlippageRate: 0, CommissionRate: 0.0003},
+		Strategy:       "momentum",
+		InitialCapital: testCapital,
+		LockedParams:   &LockedParams{FillTiming: "same_close", SlippageRate: 0, CommissionRate: 0.0003},
 	})
 	require.NoError(t, err)
 
@@ -112,7 +114,7 @@ func TestRunBacktest_UnknownRejectionCode(t *testing.T) {
 	defer srv.Close()
 
 	cl := NewBacktestClient(srv.URL, WithInsecureLoopback())
-	_, err := cl.RunBacktest(context.Background(), BacktestRequest{Strategy: "nope"})
+	_, err := cl.RunBacktest(context.Background(), BacktestRequest{Strategy: "nope", InitialCapital: testCapital})
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrBacktestRejected))
 	assert.False(t, errors.Is(err, ErrLockedParamsMissing))
@@ -129,7 +131,7 @@ func TestRunBacktest_ServerErrorIsRetryable(t *testing.T) {
 	defer srv.Close()
 
 	cl := NewBacktestClient(srv.URL, WithInsecureLoopback())
-	_, err := cl.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	_, err := cl.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	require.Error(t, err)
 
 	var rejected *BacktestRejectedError

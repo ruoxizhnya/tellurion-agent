@@ -19,7 +19,7 @@ func TestAuth_NoCredentialsFailsClosed(t *testing.T) {
 	c := NewBacktestClient(rawURL)
 
 	ctx := context.Background()
-	if outcome, err := c.RunBacktest(ctx, BacktestRequest{Strategy: "momentum"}); err == nil {
+	if outcome, err := c.RunBacktest(ctx, BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err == nil {
 		t.Errorf("无凭证时必须拒绝，got outcome=%+v", outcome)
 	} else if !strings.Contains(err.Error(), "fail-closed") {
 		t.Errorf("错误要说明默认 fail-closed，got %v", err)
@@ -35,7 +35,7 @@ func TestAuth_NoCredentialsFailsClosed(t *testing.T) {
 // TestAuth_InsecureLoopbackOptIn：显式开启后，loopback 开发模式可用（这是本地唯一允许的匿名路径）。
 func TestAuth_InsecureLoopbackOptIn(t *testing.T) {
 	stub, c := newStub(t, completedFlatBody)
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err != nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err != nil {
 		t.Fatalf("显式 loopback 开发模式应可用，got %v", err)
 	}
 	if got := stub.hits(); got != 1 {
@@ -50,7 +50,7 @@ func TestAuth_InsecureLoopbackOptIn(t *testing.T) {
 // 「本地开发」不许悄悄变成「远端降级」。
 func TestAuth_InsecureOnlyForLoopback(t *testing.T) {
 	c := NewBacktestClient("http://192.0.2.10:8085", WithInsecureLoopback())
-	_, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	_, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital})
 	if err == nil {
 		t.Fatal("非 loopback 地址 + insecure 开关必须被拒绝")
 	}
@@ -64,7 +64,7 @@ func TestAuth_BearerTokenIsSent(t *testing.T) {
 	stub, rawURL := newStubServer(t, completedFlatBody)
 	c := NewBacktestClient(rawURL, WithBearerToken("jwt-abc"))
 
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err != nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := stub.lastRequest(t).Auth, "Bearer jwt-abc"; got != want {
@@ -77,7 +77,7 @@ func TestAuth_TokenPrecedenceOverInsecure(t *testing.T) {
 	stub, rawURL := newStubServer(t, completedFlatBody)
 	c := NewBacktestClient(rawURL, WithInsecureLoopback(), WithBearerToken("jwt-abc"))
 
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err != nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := stub.lastRequest(t).Auth, "Bearer jwt-abc"; got != want {
@@ -106,7 +106,7 @@ func TestAuth_ServiceTokenSentWhenNoInboundToken(t *testing.T) {
 	stub, rawURL := newStubServer(t, completedFlatBody)
 	c := NewBacktestClient(rawURL, WithTokenFromContext(), WithServiceToken("svc-agent"))
 
-	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"}); err != nil {
+	if _, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err != nil {
 		t.Fatalf("配置了服务 token 就不该 fail-closed，got %v", err)
 	}
 	if got, want := stub.lastRequest(t).Auth, "Bearer svc-agent"; got != want {
@@ -121,7 +121,7 @@ func TestAuth_InboundTokenBeatsServiceToken(t *testing.T) {
 	c := NewBacktestClient(rawURL, WithTokenFromContext(), WithServiceToken("svc-agent"))
 
 	ctx := WithBearerTokenInContext(context.Background(), "user-jwt")
-	if _, err := c.RunBacktest(ctx, BacktestRequest{Strategy: "momentum"}); err != nil {
+	if _, err := c.RunBacktest(ctx, BacktestRequest{Strategy: "momentum", InitialCapital: testCapital}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := stub.lastRequest(t).Auth, "Bearer user-jwt"; got != want {

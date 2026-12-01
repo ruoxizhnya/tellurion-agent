@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	"tellurion-agent/pkg/ai/diag"
 )
 
 // ErrBacktestFailed 标记「core 判本次 run 失败」这一**语义**失败，与传输层错误区分开：
@@ -201,6 +203,69 @@ type LockedParams struct {
 	CommissionRate float64 `json:"commission_rate"`
 }
 
+// ── 本金（initial_capital）─────────────────────────────────────────────
+//
+// AD-3 起 core 把「本金」从「有默认值 1e6」改成**必填**：未填与显式 0 都拒。
+// 于是 agent 侧必须有一份可追的声明，而不是每个调用点顺手填一个数。
+//
+// 本仓的**唯一来源**是 `pkg/ai/yaml` 生成 / 解析出的配置里的
+// `backtest.initial_capital`（意图未指定时生成器按 1e6 落成一份**可见的声明**，
+// 写在 YAML 里、进 result.YAMLConfig，人能审阅）。本包不另造常量，也不代填：
+// 缺了就是缺了，在出网之前拒绝。
+//
+// 传导为什么走 ctx：真正认识本金的是 pipeline（它解析 YAML），而下游端口
+// （contracts.BacktestRunner / builtin.WalkForwardRunner）是跨仓冻结的签名，
+// 装不下第四个参数。ctx 在本仓已是**运行期声明的既有通道**（入站 JWT、
+// `pipeline.WithStockPool` / `WithDateRange` 都走它），所以本包沿用同一形状，
+// 并且只做「搬运」——判定仍在 RunBacktest 的请求体上。
+
+// ErrInitialCapitalInvalid 标记「这次回测请求没有一份合法的本金声明」。
+//
+// 它与 ErrBacktestRejected 的区别是**请求根本没发出去**：core 没有拒绝任何东西，
+// 拒绝发生在本仓（否则就得多打一次出网，再把根因记成「core 400」）。
+var ErrInitialCapitalInvalid = errors.New("backtest: initial_capital 缺失或不是正有限值（AD-3 起必填，本包不代填默认值）")
+
+type initialCapitalContextKey struct{}
+
+// WithInitialCapital 把本次运行**声明**的本金放进 ctx。
+//
+// 只该有一个调用点：pipeline 在解析完 YAML 之后（值取自
+// `config.Backtest.InitialCapital`）。不要在装配期或每个调用点各填一份 ——
+// 那样「本金来源」就又散开了。
+func WithInitialCapital(ctx context.Context, capital float64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, initialCapitalContextKey{}, capital)
+}
+
+// InitialCapitalFromContext 读出本次运行声明的本金；没有声明时 ok=false。
+//
+// 适配器（HTTPBacktestRunner）把它原样搬进 BacktestRequest.InitialCapital，
+// 不在本函数里补默认值 —— 「没声明」必须一路传到 RunBacktest 的闸门上。
+func InitialCapitalFromContext(ctx context.Context) (float64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	capital, ok := ctx.Value(initialCapitalContextKey{}).(float64)
+	return capital, ok
+}
+
+// validateInitialCapital 是本金唯一的判定点：必须为**正有限值**。
+//
+// core 的 `BacktestRequest.Validate()` 与 engine 的入口用同一口径（未填与 0 都拒），
+// 这里提前一步、在同一个进程里拒：发出去的请求要么本金合法，要么不发。
+func validateInitialCapital(capital float64) error {
+	if capital > 0 && !math.IsNaN(capital) && !math.IsInf(capital, 0) {
+		return nil
+	}
+	return diag.WithCause(diag.OwnerPlatform, "client.RunBacktest",
+		"回测请求体字段 initial_capital",
+		fmt.Sprintf("本次请求没有一份合法的本金声明（得到 %v）：core 自 AD-3 起要求 initial_capital 为正有限值，未填与 0 都拒", capital),
+		"从本次运行的 YAML 配置 backtest.initial_capital 取本金（pipeline 经 WithInitialCapital 下传），不要另填常量或默认值",
+		ErrInitialCapitalInvalid)
+}
+
 // BacktestRequest 是 POST /api/backtest 的请求体。
 //
 // 字段名逐条对齐 core 的 `contracts.BacktestRequest`（`tellurion:docs/openapi.yaml`
@@ -212,6 +277,10 @@ type BacktestRequest struct {
 	StockPool []string `json:"stock_pool,omitempty"`
 	StartDate string   `json:"start_date"`
 	EndDate   string   `json:"end_date"`
+	// InitialCapital 是本次 run 的本金（AD-3 起 core 必填）：
+	// **不加 omitempty** —— 缺键就是缺声明，而这里要让它看得见地缺。
+	// 取值来源见 WithInitialCapital 的说明，RunBacktest 会做正有限值校验。
+	InitialCapital float64 `json:"initial_capital"`
 	// StrategyParams 是 run 级参数覆写（QT-20）。pipeline 用它提交
 	// expression_template 的表达式与仓位/风控参数，生效值仍由 core 按
 	// 「清单默认 ⊕ 覆写」解析。
@@ -488,7 +557,15 @@ func classifyStatus(o *BacktestOutcome) error {
 //
 // 返回的 *BacktestOutcome 在「拿到了响应」的所有分支上都非 nil（包括 failed），
 // 传输层 / 解码 / HTTP 4xx-5xx / 缺凭证 才是 (nil, error)。
+//
+// 本金（AD-3）在**出网之前**校验：缺声明 / 为 0 / 非有限值一律返回
+// ErrInitialCapitalInvalid 且不发请求 —— 发出去只会换回 core 的 400，
+// 还会把「本仓没声明本金」记成「core 拒绝了这次运行」。
 func (c *BacktestClient) RunBacktest(ctx context.Context, req BacktestRequest) (*BacktestOutcome, error) {
+	if err := validateInitialCapital(req.InitialCapital); err != nil {
+		return nil, err
+	}
+
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)

@@ -1,7 +1,6 @@
 package agents
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,7 +32,7 @@ func TestHTTPBacktestRunner_CompletedYieldsMetrics(t *testing.T) {
 	r := NewHTTPBacktestRunner(newBacktestClientStub(t,
 		`{"id":"bt-1","status":"completed","sharpe_ratio":1.5,"total_return":0.2}`))
 
-	m, err := r.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01")
+	m, err := r.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01")
 	if err != nil {
 		t.Fatalf("completed 是成功路径，got err=%v", err)
 	}
@@ -46,7 +45,7 @@ func TestHTTPBacktestRunner_InvalidIsNotSilentZeroMetrics(t *testing.T) {
 	r := NewHTTPBacktestRunner(newBacktestClientStub(t,
 		`{"id":"bt-2","status":"invalid","sharpe_ratio":0.1,"invalid_reasons":["no_trades"]}`))
 
-	m, err := r.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01")
+	m, err := r.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01")
 	if err == nil {
 		t.Fatalf("invalid 必须报错，不能读成成功（got metrics=%+v）", m)
 	}
@@ -65,7 +64,7 @@ func TestHTTPBacktestRunner_FailedStillErrors(t *testing.T) {
 	r := NewHTTPBacktestRunner(newBacktestClientStub(t,
 		`{"id":"bt-3","status":"failed","error":"calendar unavailable"}`))
 
-	if _, err := r.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01"); err == nil {
+	if _, err := r.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2023-01-01", "2024-01-01"); err == nil {
 		t.Fatal("failed 必须报错")
 	}
 }
