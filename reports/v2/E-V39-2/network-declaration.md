@@ -23,13 +23,15 @@
 go test ./pkg/ai/tools -run TestNetwork -count=1
 go test ./pkg/ai/mcp -run TestNetworkDeclaration -count=1
 go test ./pkg/ai/tools/builtin -run 'TestDataToolsNetworkDeclaration|TestDataSourceClientUnparseableBaseURLDeclaresNothing' -v
+go test ./pkg/ai/client -run 'TestWithTransport|TestTransportGuard|TestCloneWithTransport' -count=1 -v
+go test ./cmd/ai -run 'TestToolCallerIdentity|TestToolNetworkDenialIsAudited' -count=1 -v
 go test ./pkg/ai/... ./cmd/ai/... -count=1
 go test ./... -count=1
 ```
 
 覆盖：声明形状与精确匹配（协议/主机/端口三项任一不同即拒）、坏声明不参与匹配、未实现接口 ≠ 不受限、入参目标越界/相对地址拒绝、Registry 执行前拒绝且工具零执行、无许可/未声明/声明外三类拒绝、命中放行、留痕四要素（capability / tool / 目标 / 时刻）、工具吞掉错误仍留痕、留痕失败不把拒绝变成放行。
 
-## 3. 破坏验证（独立 worktree，HEAD=8662244〔M1–M3〕/ 72b67d9〔M4〕）
+## 3. 破坏验证（独立 worktree，HEAD=8662244〔M1–M3〕/ 72b67d9〔M4〕/ c5b47c8〔M5–M7〕）
 
 每条：改坏 → 复跑 → 复红退出码 → `git checkout -- .` 还原 → SHA256 与主工作树逐字节对照 → 复绿。
 
@@ -39,6 +41,9 @@ go test ./... -count=1
 | M2 | `netpolicy.go`：`Matches` 只比主机，忽略协议与端口（声明外访问放过去） | `TestNetworkGuard/声明外目标拒绝`、`TestNetworkDeclaration/目标按协议主机端口精确匹配`、`端口0等价于协议默认口` | 1 | `0A2BD936…52AB3E` | 0 |
 | M3 | `registry.go`：`Execute` 不再绑定出网许可（声明形同虚设） | `TestNetworkDeclaration/Registry 为工具绑定声明许可`、`未声明工具拿到的是未声明许可`；mcp 侧三条 | 1 | `0A7DB16A…1B1A94` | 0 |
 | M4 | `netguard.go`：`deny` 不再调用 `RecordNetworkDenial`（拒绝不留痕） | `TestNetworkGuard/没有许可一律拒绝`、`工具未声明时拒绝`、`声明外目标拒绝`、`拒绝留痕带调用主体`、`留痕失败不把拒绝变成放行`；mcp `工具吞掉出网错误也必须留痕` | 1 | `3775C390…101270` | 0 |
+| M5 | `handlers_tools.go`：无主体时编造 `http-tools:unknown`（伪造身份） | `TestToolCallerIdentity/enforced 且没有 claims 时不伪造主体`、`TestToolCallerIdentity_NoIdentityRefused` | 1 | `91E07F88…D15CC3` | 0 |
+| M6 | `handlers_tools.go`：执行时不绑 `WithNetworkCaller`（留痕缺主体） | `TestToolNetworkDenialIsAudited`（denied 行 0 条） | 1 | `91E07F88…D15CC3` | 0 |
+| M7 | `factor_client.go`：构造器不应用 `WithTransport`（工具侧 client 不挂闸门） | `TestWithTransport_AllToolFacingClients`、`TestTransportGuardDeniesUndeclared` | 1 | `C4D3AFCB…CB7F5E` | 0 |
 
 M1/M4 分别对应交代单的两条反例：「未声明即放行」与「拒绝不留痕」；M2 对应「声明外的访问放过去」；M3 证明声明真的接在链路上（不绑许可 = 声明失效）。
 
@@ -48,12 +53,19 @@ M1/M4 分别对应交代单的两条反例：「未声明即放行」与「拒�
 - `Registry.Execute`：载荷检测 → schema 校验 → 出网入参预检 → 绑许可 → 执行。
 - `mcp.Server.CallTool`：把 capability 绑进 context，运行期拒绝也能回答「谁」。
 - `ai.AuditGate`：`RecordNetworkDenial` 落 `ai.mcp_tool_calls(outcome=denied)`；`Call` 把 `*tools.NetworkDenial` 映射为 `denied`。
-- `cmd/ai/builders.go`：data 三工具的 client 挂闸门（声明来自构造期 baseURL）；`cmd/ai/main.go` 的非工具读取（成分股别名、交易日历）不挂闸门。
+- `cmd/ai/builders.go`：data 三工具 + factor / expression / strategy / risk 的工具侧 client 全部挂闸门（Agent 侧出网主路，不只是 data 旁路）；`cmd/ai/main.go` 用 `CloneWithTransport` 给回测/walk-forward 分出工具实例，流水线/explore 保持不带闸门的实例；`cmd/ai/main.go` 的非工具读取（成分股别名、交易日历）不挂闸门。
+- `cmd/ai/handlers_tools.go`：`POST /api/tools/:name` 执行前确定可审计主体（enforced→JWT claims、open→`http-tools:open`），取不到主体直接 503，不再有无主体执行路径。
 
-## 5. 显式缺口（未做到的那一半）
+## 5. 缺口收口（2026-12-01 第二轮）
 
-1. **`pkg/ai/client` 系列未接线**：backtest / factor / strategy / expression / risk 各自 `new http.Client`，本轮只把 data 三工具接到闸门。这些工具今天「声明接口可用、闸门未接」。补齐要给 client 加 transport 选项并在 builders 分出「工具用 / 流水线用」两个实例，另立单。
-2. **非 MCP 调用面留痕不完整**：`POST /api/tools/:name` 没有 capability，运行期拒绝仍发生（fail-closed），但 `RecordNetworkDenial` 返回 `ErrMCPAuditUnavailable`（错误里明说没记下来），**不写 `capability="unknown"` 的假证据**。补齐需要调用面主体标识，或给表加「无主体」通道。
-3. **只覆盖 HTTP(S)**：裸 TCP/UDP 不在 `NetworkTarget` 模型内。
-4. **只读 MCP Server 仍未在生产装配**（现状），本条交付机制与判据，不声称生产已启用。
-5. **装配侧条件**：`cmd/ai/builders.go` 只在 audit store 非 nil 时给 data 工具挂闸门；store 为 nil 属于「整套 MCP 审计关闭」的降级装配（`NewAuditGate` 也构造不出来），此时不单独声称出网受限。
+| 原缺口 | 结论 | 判据 |
+|---|---|---|
+| HTTP 工具入口没有 capability | **已收口**：enforced 取 JWT claims（`http-tools:user=<name>#<id>`，退 `role=<role>`）；open 记部署声明的 `http-tools:open`；取不到主体 ⇒ 503 `TOOL_CALLER_UNAVAILABLE`，不执行 | `TestToolCallerIdentity*`、`TestToolNetworkDenialIsAudited`；M5/M6 |
+| `pkg/ai/client` 系列未接闸门 | **已收口**：六个面向工具的 client 支持 `WithTransport`，builders 统一挂闸门；`BacktestClient` 分「工具用 / 流水线用」两实例 | `TestWithTransport_AllToolFacingClients`、`TestTransportGuardDeniesUndeclared`、`TestCloneWithTransport`；M7 |
+
+仍在边界外（写明归谁管，不当作「非工具路径」豁免）：
+
+1. **非工具出网**：Copilot 资产登记（`asset_registrar.go` 的 `StrategyAssetClient`）、LLM 供应商调用、pipeline/explore 对 core 的调用——它们没有「哪个工具」这个坐标，不属 V-39「MCP 工具出网」，归各自 client 凭证与部署网络策略；要把「进程内所有出网」都声明化需另立模型。
+2. **只覆盖 HTTP(S)**：裸 TCP/UDP 不在 `NetworkTarget` 模型内。
+3. **只读 MCP Server 仍未在生产装配**：本条交付机制与判据，不声称生产已启用。
+4. **装配条件**：`netGuard` 只在 audit store 非 nil 时构造（审计面不可用即整套 MCP 审计关闭的降级态），此时 `WithTransport(nil)` 保持标准库默认。
