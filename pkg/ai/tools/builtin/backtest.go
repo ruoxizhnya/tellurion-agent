@@ -378,6 +378,31 @@ func optionalInt(args map[string]interface{}, field string, defaultVal int) (int
 	}
 }
 
+// optionalIntPtr extracts an optional int field; returns nil if absent.
+//
+// 与 optionalInt 的区别是**不代填默认值**：三态字段（contracts AD-5 的窗口参数）
+// 必须让「没填」与「填了 0」在结构上分开 —— 代填默认值会把用户显式写的 0 悄悄
+// 吞成 250，正是 AD-5 要消灭的那类静默兜底。类型口径与 optionalInt 一致。
+func optionalIntPtr(args map[string]interface{}, field string) (*int, error) {
+	v, ok := args[field]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	switch n := v.(type) {
+	case int:
+		out := n
+		return &out, nil
+	case int64:
+		out := int(n)
+		return &out, nil
+	case float64:
+		out := int(n)
+		return &out, nil
+	default:
+		return nil, fmt.Errorf("%w: field %q must be an int, got %T", tools.ErrInvalidArgs, field, v)
+	}
+}
+
 // requireInt extracts a required int field. 缺失即报错 —— 用于「必须由调用方
 // 显式给出、不许代填默认值」的参数（例如 walk-forward 的隔离带）。
 // 类型口径与 optionalInt 一致（int / int64 / float64）。

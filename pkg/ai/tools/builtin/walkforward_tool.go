@@ -270,11 +270,13 @@ func (t *WalkForwardValidateTool) Execute(ctx context.Context, args map[string]i
 	if err != nil {
 		return nil, err
 	}
-	trainDays, err := optionalInt(args, "train_days", 250)
+	// 窗口参数三态（contracts AD-5）：没给 ⇒ nil，由 core 按默认 250/60 跑；
+	// 显式给了就必须为正 —— **不把 nil 代填成默认值，也不把显式 0 折成默认**。
+	trainDays, err := optionalIntPtr(args, "train_days")
 	if err != nil {
 		return nil, err
 	}
-	testDays, err := optionalInt(args, "test_days", 60)
+	testDays, err := optionalIntPtr(args, "test_days")
 	if err != nil {
 		return nil, err
 	}
@@ -289,11 +291,11 @@ func (t *WalkForwardValidateTool) Execute(ctx context.Context, args map[string]i
 		return nil, fmt.Errorf("%w；隔离带必须显式给出（purge_days + embargo_days >= 1，没有默认值）", err)
 	}
 
-	if trainDays <= 0 {
-		return nil, fmt.Errorf("%w: train_days must be positive, got %d", tools.ErrInvalidArgs, trainDays)
+	if trainDays != nil && *trainDays <= 0 {
+		return nil, fmt.Errorf("%w: train_days must be positive, got %d", tools.ErrInvalidArgs, *trainDays)
 	}
-	if testDays <= 0 {
-		return nil, fmt.Errorf("%w: test_days must be positive, got %d", tools.ErrInvalidArgs, testDays)
+	if testDays != nil && *testDays <= 0 {
+		return nil, fmt.Errorf("%w: test_days must be positive, got %d", tools.ErrInvalidArgs, *testDays)
 	}
 	if purgeDays < 0 {
 		return nil, fmt.Errorf("%w: purge_days must not be negative, got %d", tools.ErrInvalidArgs, purgeDays)
@@ -310,7 +312,12 @@ func (t *WalkForwardValidateTool) Execute(ctx context.Context, args map[string]i
 	params := domain.WalkForwardParams{
 		TrainDays: trainDays,
 		TestDays:  testDays,
-		StepDays:  testDays, // non-overlapping rolling windows
+	}
+	// 窗口不重叠是本工具的口径：给了 test_days 就把 step_days 钉成同值；
+	// 没给 test_days 时 step 也不给（core 的默认 60 与 test 默认 60 同值）。
+	if testDays != nil {
+		step := *testDays
+		params.StepDays = &step
 	}
 
 	// 与 backtest.run 同一口径：真跑之前先落一行，失败也要收尾成 failed。

@@ -391,9 +391,16 @@ func (r *BacktestResponse) toDomain() (*domain.BacktestResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	maxDD, err := parseWireDate("max_drawdown_date", r.MaxDrawdownDate)
-	if err != nil {
-		return nil, err
+	// AD-8（contracts v0.17.0）：`max_drawdown_date` 是 `*time.Time` —— 键省略
+	// 或空串 = 无回撤/未计算。**不折成零时刻**：零时刻既不是合法交易日，也会被
+	// 导出侧当真实日期渲染成 0001-01-01。
+	var maxDD *time.Time
+	if r.MaxDrawdownDate != "" {
+		parsed, err := parseWireDate("max_drawdown_date", r.MaxDrawdownDate)
+		if err != nil {
+			return nil, err
+		}
+		maxDD = &parsed
 	}
 	return &domain.BacktestResult{
 		StartDate:       start,

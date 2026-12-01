@@ -46,10 +46,13 @@ func defaultRegime() *domain.MarketRegime {
 	return &domain.MarketRegime{
 		Trend:      "bull",
 		Volatility: "medium",
-		Sentiment:  0.5,
+		Sentiment:  f64ptr(0.5),
 		Timestamp:  time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
 	}
 }
+
+// f64ptr 取地址，用于三态字段（AD-9：nil = 未计算，0 = 中性）。
+func f64ptr(v float64) *float64 { return &v }
 
 func newMarketRegimeTool(regime *mockRegimeClient) *GetMarketRegimeTool {
 	if regime == nil {
@@ -136,7 +139,7 @@ func TestGetMarketRegimeTool_Execute_DefaultSymbol(t *testing.T) {
 	regime := &mockRegimeClient{regime: &domain.MarketRegime{
 		Trend:      "bull",
 		Volatility: "low",
-		Sentiment:  0.7,
+		Sentiment:  f64ptr(0.7),
 		Timestamp:  time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
 	}}
 	tool := NewGetMarketRegimeTool(regime)
@@ -160,7 +163,8 @@ func TestGetMarketRegimeTool_Execute_DefaultSymbol(t *testing.T) {
 	assert.Equal(t, "2024-06-01", res.EndDate)
 	assert.Equal(t, "bull", res.Trend)
 	assert.Equal(t, "low", res.Volatility)
-	assert.Equal(t, 0.7, res.Sentiment)
+	require.NotNil(t, res.Sentiment, "上游算了 sentiment ⇒ 结果里必须是值")
+	assert.Equal(t, 0.7, *res.Sentiment)
 	assert.Equal(t, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), res.AsOf)
 }
 
@@ -215,8 +219,9 @@ func TestGetMarketRegimeTool_Execute_VolatilityLevels(t *testing.T) {
 
 func TestGetMarketRegimeTool_Execute_SentimentRange(t *testing.T) {
 	// Sentiment is [-1.0, 1.0] — verify extreme values pass through.
+	// AD-9：0 是「中性」而不是「没有值」，所以 0 也必须原样透传成非 nil 的 0。
 	for _, s := range []float64{-1.0, 0.0, 0.5, 1.0} {
-		regime := &mockRegimeClient{regime: &domain.MarketRegime{Sentiment: s}}
+		regime := &mockRegimeClient{regime: &domain.MarketRegime{Sentiment: f64ptr(s)}}
 		tool := NewGetMarketRegimeTool(regime)
 
 		result, err := tool.Execute(context.Background(), map[string]interface{}{
@@ -224,7 +229,49 @@ func TestGetMarketRegimeTool_Execute_SentimentRange(t *testing.T) {
 			"end_date":   "2024-01-01",
 		})
 		require.NoError(t, err)
-		assert.Equal(t, s, result.(*marketRegimeResult).Sentiment)
+		got := result.(*marketRegimeResult).Sentiment
+		require.NotNil(t, got, "s=%v 时应为值（0 不能被当成未提供）", s)
+		assert.Equal(t, s, *got)
+	}
+}
+
+// TestGetMarketRegimeTool_SentimentTriState 钉 AD-9 的三态在产物上的表现：
+// nil ⇒ 结果不带 sentiment 键（未计算）；0 ⇒ 带 0（中性）；非 0 ⇒ 带原值。
+// 判据看的是 JSON 形状，因为消费方（LLM/UI）看到的就是它。
+func TestGetMarketRegimeTool_SentimentTriState(t *testing.T) {
+	cases := []struct {
+		name      string
+		sentiment *float64
+		wantKey   bool
+		wantValue float64
+	}{
+		{"未计算 ⇒ 键省略", nil, false, 0},
+		{"中性 ⇒ 带 0", f64ptr(0), true, 0},
+		{"正值 ⇒ 原样透传", f64ptr(0.42), true, 0.42},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			regime := &mockRegimeClient{regime: &domain.MarketRegime{
+				Trend: "bull", Volatility: "low", Sentiment: tc.sentiment,
+				Timestamp: time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
+			}}
+			result, err := NewGetMarketRegimeTool(regime).Execute(context.Background(), map[string]interface{}{
+				"start_date": "2023-01-01",
+				"end_date":   "2024-01-01",
+			})
+			require.NoError(t, err)
+
+			raw, err := json.Marshal(result)
+			require.NoError(t, err)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(raw, &body))
+
+			got, present := body["sentiment"]
+			assert.Equal(t, tc.wantKey, present, "JSON: %s", raw)
+			if tc.wantKey {
+				assert.Equal(t, tc.wantValue, got, "JSON: %s", raw)
+			}
+		})
 	}
 }
 
@@ -243,7 +290,7 @@ func TestGetMarketRegimeTool_SameParamsSameDataSameRegime(t *testing.T) {
 	golden := &domain.MarketRegime{
 		Trend:      "sideways",
 		Volatility: "low",
-		Sentiment:  0.3220913107511046,
+		Sentiment:  f64ptr(0.3220913107511046),
 		Timestamp:  time.Date(2024, 9, 7, 0, 0, 0, 0, time.UTC),
 	}
 	regime := &mockRegimeClient{regime: golden}
@@ -259,7 +306,8 @@ func TestGetMarketRegimeTool_SameParamsSameDataSameRegime(t *testing.T) {
 	res := result.(*marketRegimeResult)
 	assert.Equal(t, "sideways", res.Trend)
 	assert.Equal(t, "low", res.Volatility)
-	assert.Equal(t, 0.3220913107511046, res.Sentiment)
+	require.NotNil(t, res.Sentiment)
+	assert.Equal(t, 0.3220913107511046, *res.Sentiment)
 	assert.Equal(t, golden.Timestamp, res.AsOf)
 	assert.Equal(t, "000300.SH", res.Symbol)
 	assert.Equal(t, "2024-01-01", res.StartDate)
@@ -443,7 +491,7 @@ func TestGetMarketRegimeTool_JSONMarshalable(t *testing.T) {
 	regime := &mockRegimeClient{regime: &domain.MarketRegime{
 		Trend:      "bull",
 		Volatility: "high",
-		Sentiment:  0.85,
+		Sentiment:  f64ptr(0.85),
 		Timestamp:  time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC),
 	}}
 	tool := NewGetMarketRegimeTool(regime)

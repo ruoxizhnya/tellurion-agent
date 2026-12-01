@@ -130,7 +130,7 @@ func TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint(t *testing.T) {
 	outcome, err := wf.RunWalkForward(
 		context.Background(), "expression_template", []string{"csi300"},
 		"2021-01-01", "2023-12-31",
-		domain.WalkForwardParams{TrainDays: 250, TestDays: 60, StepDays: 60},
+		domain.WalkForwardParams{TrainDays: intPtr(250), TestDays: intPtr(60), StepDays: intPtr(60)},
 		builtin.PurgeEmbargo{PurgeDays: 5, EmbargoDays: 2},
 	)
 	require.NoError(t, err)
@@ -147,9 +147,9 @@ func TestHTTPBacktestRunner_WalkForwardUsesCoarseEndpoint(t *testing.T) {
 
 	require.Len(t, stub.reqs, 1, "walk-forward 必须是一次请求，不是逐窗口调用")
 	body := stub.reqs[0]
-	// 键名是 contracts v0.13.0（本仓 pin v0.14.0）补的 json tag：snake_case。
-	// 升级前序列化的是 Go 字段名 `TrainDays`，core 的解码 DTO 只认 `train_days`，
-	// 窗口参数会被静默丢弃 —— 这里断言键名，就是在断言「参数真的到了 core」。
+	// 键名是 contracts v0.13.0 补的 json tag：snake_case。升级前序列化的是
+	// Go 字段名 `TrainDays`，core 的解码 DTO 只认 `train_days`，窗口参数会被
+	// 静默丢弃 —— 这里断言键名，就是在断言「参数真的到了 core」。
 	wfp, ok := body["walk_forward_params"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, float64(250), wfp["train_days"])
@@ -172,10 +172,13 @@ func TestHTTPWalkForwardRunner_RejectionPropagatesFieldName(t *testing.T) {
 	_, err := wf.RunWalkForward(
 		context.Background(), "expression_template", []string{"csi300"},
 		"2021-01-01", "2023-12-31",
-		domain.WalkForwardParams{TrainDays: 250, TestDays: 60, StepDays: 60},
+		domain.WalkForwardParams{TrainDays: intPtr(250), TestDays: intPtr(60), StepDays: intPtr(60)},
 		builtin.PurgeEmbargo{PurgeDays: -1, EmbargoDays: 2},
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "purge_days 不能为负")
 	assert.ErrorIs(t, err, client.ErrWalkForwardRejected)
 }
+
+// intPtr 取地址，用于三态字段（AD-5：nil = 按默认，0 = 显式给出）。
+func intPtr(v int) *int { return &v }

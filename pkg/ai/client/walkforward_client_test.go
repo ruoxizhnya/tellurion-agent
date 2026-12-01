@@ -44,7 +44,7 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 		EndDate:        "2023-12-31",
 		StrategyParams: map[string]any{"signal_expr": "close > 50"},
 		WalkForwardParams: domain.WalkForwardParams{
-			TrainDays: 250, TestDays: 60, StepDays: 60,
+			TrainDays: iptr(250), TestDays: iptr(60), StepDays: iptr(60),
 		},
 		PurgeEmbargo: PurgeEmbargo{PurgeDays: 5, EmbargoDays: 2},
 	})
@@ -78,8 +78,13 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 	// 这里钉 snake_case，钉的是「窗口参数真的到了 core」。
 	wfp, _ := body["walk_forward_params"].(map[string]any)
 	if wfp["train_days"] != float64(250) || wfp["test_days"] != float64(60) ||
-		wfp["step_days"] != float64(60) || wfp["min_train_days"] != float64(0) {
-		t.Errorf("walk_forward_params = %v，窗口参数没提交对（键必须是 snake_case；min_train_days 显式 0 不省略）", wfp)
+		wfp["step_days"] != float64(60) {
+		t.Errorf("walk_forward_params = %v，窗口参数没提交对（键必须是 snake_case）", wfp)
+	}
+	// AD-5（contracts v0.17.0）：四个窗口字段是 *int 且**没有 omitempty** ——
+	// 未提供在线上是 `null`，不是「省略键」。这里钉住这个差别，免得把两件事混成一件。
+	if v, ok := wfp["min_train_days"]; !ok || v != nil {
+		t.Errorf("min_train_days = %v（present=%v），未提供时应为 null 而不是 0", v, ok)
 	}
 	// 隔离带是 core 的必填项：键名必须逐字对齐（缺键 ⇒ core 400 且无报告）。
 	pe, ok := body["purge_embargo"].(map[string]any)
@@ -112,6 +117,76 @@ func TestRunWalkForward_RequestShapeAndDecode(t *testing.T) {
 		t.Errorf("测试窗锁自证块没透传: %+v", lc.TestWindowLock)
 	}
 }
+
+// TestRunWalkForward_WindowParamsTriState 钉 AD-5 的三态线上形状（contracts v0.17.0）：
+// 未提供 ⇒ `null`（域类型四个字段没有 omitempty，键仍在）；显式 0 ⇒ `0` 原样发出
+// （窗口 0 由 core 判 400，客户端不「兜底成正数」）；正常值 ⇒ 数字逐字段进 wire。
+// 三态的意义就在这：nil 不能折成 0，0 也不能被当成「没提供」。
+func TestRunWalkForward_WindowParamsTriState(t *testing.T) {
+	cases := []struct {
+		name   string
+		params domain.WalkForwardParams
+		want   map[string]any
+	}{
+		{
+			name:   "未提供 = null",
+			params: domain.WalkForwardParams{},
+			want: map[string]any{
+				"train_days": nil, "test_days": nil, "step_days": nil, "min_train_days": nil,
+			},
+		},
+		{
+			name:   "显式 0 原样发出",
+			params: domain.WalkForwardParams{TrainDays: iptr(0)},
+			want: map[string]any{
+				"train_days": float64(0), "test_days": nil, "step_days": nil, "min_train_days": nil,
+			},
+		},
+		{
+			name:   "逐字段进 wire",
+			params: domain.WalkForwardParams{TrainDays: iptr(180), TestDays: iptr(45), StepDays: iptr(45), MinTrainDays: iptr(120)},
+			want: map[string]any{
+				"train_days": float64(180), "test_days": float64(45),
+				"step_days": float64(45), "min_train_days": float64(120),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub, rawURL := newStubServer(t, walkForwardReportBody)
+			c := NewBacktestClient(rawURL, WithInsecureLoopback())
+			_, err := c.RunWalkForward(context.Background(), WalkForwardRequest{
+				Strategy: "s", StartDate: "2021-01-01", EndDate: "2023-12-31",
+				WalkForwardParams: tc.params,
+				PurgeEmbargo:      PurgeEmbargo{PurgeDays: 5},
+			})
+			if err != nil {
+				t.Fatalf("RunWalkForward: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(stub.lastRequest(t).Body, &body); err != nil {
+				t.Fatalf("请求体不是 JSON: %v", err)
+			}
+			wfp, ok := body["walk_forward_params"].(map[string]any)
+			if !ok {
+				t.Fatalf("请求体缺 walk_forward_params: %v", body)
+			}
+			for key, want := range tc.want {
+				got, present := wfp[key]
+				if !present {
+					t.Errorf("walk_forward_params 缺键 %q（域类型无 omitempty，nil 应发 null）: %v", key, wfp)
+					continue
+				}
+				if got != want {
+					t.Errorf("walk_forward_params[%q] = %v，want %v", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+// iptr 取地址，用于三态字段（nil 与 0 必须能分别表达）。
+func iptr(v int) *int { return &v }
 
 // TestRunWalkForward_MissingLeakageControl 钉住「响应没有自证块」不是「默认有效」：
 // 客户端只如实报告缺块（nil），是否可用由工具层按未锁定判定。

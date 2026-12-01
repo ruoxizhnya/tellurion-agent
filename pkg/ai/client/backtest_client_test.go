@@ -317,6 +317,24 @@ func keysOf(m map[string]json.RawMessage) []string {
 	return out
 }
 
+// TestRunBacktest_MissingMaxDrawdownDateStaysNil 钉 AD-8（contracts v0.17.0）：
+// core 不给 `max_drawdown_date`（无回撤 / 未计算）时结果是 nil，**不能折成零时刻**
+// —— 0001-01-01 既不是交易日，也会被导出侧当真实日期渲染。
+func TestRunBacktest_MissingMaxDrawdownDateStaysNil(t *testing.T) {
+	_, c := newStub(t, `{"id":"bt-9","status":"completed","strategy":"momentum",
+		"start_date":"2024-01-01","end_date":"2024-06-01","sharpe_ratio":0,"max_drawdown":0}`)
+	outcome, err := c.RunBacktest(context.Background(), BacktestRequest{Strategy: "momentum"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Result == nil {
+		t.Fatal("Result 不能为 nil")
+	}
+	if outcome.Result.MaxDrawdownDate != nil {
+		t.Errorf("未提供 max_drawdown_date 时应为 nil，got %v", outcome.Result.MaxDrawdownDate)
+	}
+}
+
 // TestRunBacktest_FlatResponseDecodesMetrics 钉住响应侧契约（REV-01-A ①）：
 // 平铺体里的指标 / 日期 / 票池上界必须真的落进 Result —— 旧实现只认 `result` 嵌套，
 // 这条腿就是那次「Result 恒 nil」的回归。
@@ -333,7 +351,7 @@ func TestRunBacktest_FlatResponseDecodesMetrics(t *testing.T) {
 	if res.StartDate.Format("2006-01-02") != "2024-01-01" || res.EndDate.Format("2006-01-02") != "2024-06-01" {
 		t.Errorf("起止日期要按 core 的 2006-01-02 解析，got %v / %v", res.StartDate, res.EndDate)
 	}
-	if res.MaxDrawdownDate.Format("2006-01-02") != "2024-03-15" {
+	if res.MaxDrawdownDate == nil || res.MaxDrawdownDate.Format("2006-01-02") != "2024-03-15" {
 		t.Errorf("max_drawdown_date 要解析，got %v", res.MaxDrawdownDate)
 	}
 	if res.SharpeRatio != 1.5 || res.TotalReturn != 0.2 || res.TotalTrades != 120 {

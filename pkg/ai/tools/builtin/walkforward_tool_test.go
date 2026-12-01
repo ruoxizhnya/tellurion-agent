@@ -244,10 +244,11 @@ func TestWalkForwardValidateTool_Execute_HappyPath(t *testing.T) {
 	assert.Equal(t, []string{"000001.SZ", "600000.SH"}, runner.lastPool)
 	assert.Equal(t, "2020-01-01", runner.lastStart)
 	assert.Equal(t, "2024-01-01", runner.lastEnd)
-	// Defaults: train_days=250, test_days=60, step_days=60.
-	assert.Equal(t, 250, runner.lastParams.TrainDays)
-	assert.Equal(t, 60, runner.lastParams.TestDays)
-	assert.Equal(t, 60, runner.lastParams.StepDays)
+	// AD-5（contracts v0.17.0）：窗口参数是三态，没填 ⇒ nil 交给 core 默认（250/60）。
+	// 工具不再代填一个「看起来像用户填了」的数字 —— 旧断言钉住的正是这种掩盖。
+	assert.Nil(t, runner.lastParams.TrainDays)
+	assert.Nil(t, runner.lastParams.TestDays)
+	assert.Nil(t, runner.lastParams.StepDays)
 	// 隔离带必须原样交给 runner（不补默认值、不改写）。
 	assert.Equal(t, PurgeEmbargo{PurgeDays: 5, EmbargoDays: 2}, runner.lastBand)
 }
@@ -269,10 +270,30 @@ func TestWalkForwardValidateTool_Execute_CustomWindowSizes(t *testing.T) {
 
 	_, err := tt.Execute(context.Background(), args)
 	require.NoError(t, err)
-	assert.Equal(t, 180, runner.lastParams.TrainDays)
-	assert.Equal(t, 45, runner.lastParams.TestDays)
-	assert.Equal(t, 45, runner.lastParams.StepDays, "step_days should equal test_days for non-overlapping windows")
+	require.NotNil(t, runner.lastParams.TrainDays)
+	assert.Equal(t, 180, *runner.lastParams.TrainDays)
+	require.NotNil(t, runner.lastParams.TestDays)
+	assert.Equal(t, 45, *runner.lastParams.TestDays)
+	require.NotNil(t, runner.lastParams.StepDays)
+	assert.Equal(t, 45, *runner.lastParams.StepDays, "step_days should equal test_days for non-overlapping windows")
 	assert.Equal(t, PurgeEmbargo{PurgeDays: 3, EmbargoDays: 2}, runner.lastBand)
+}
+
+// TestWalkForwardValidateTool_Execute_PartialWindow 钉 AD-5 的「逐字段独立」：
+// 只给 test_days 时，train_days 仍是「未提供」（nil），step_days 跟随 test_days
+// 以保持本工具的不重叠窗口口径。
+func TestWalkForwardValidateTool_Execute_PartialWindow(t *testing.T) {
+	runner := &mockWFRunner{}
+	args := baseWalkForwardArgs()
+	args["test_days"] = 45
+
+	_, err := NewWalkForwardValidateTool(runner).Execute(context.Background(), args)
+	require.NoError(t, err)
+	assert.Nil(t, runner.lastParams.TrainDays, "没给 train_days ⇒ 交给 core 默认，不代填")
+	require.NotNil(t, runner.lastParams.TestDays)
+	assert.Equal(t, 45, *runner.lastParams.TestDays)
+	require.NotNil(t, runner.lastParams.StepDays)
+	assert.Equal(t, 45, *runner.lastParams.StepDays)
 }
 
 func TestWalkForwardValidateTool_Execute_TrainDaysAsFloat(t *testing.T) {
@@ -293,8 +314,10 @@ func TestWalkForwardValidateTool_Execute_TrainDaysAsFloat(t *testing.T) {
 
 	_, err := tt.Execute(context.Background(), args)
 	require.NoError(t, err)
-	assert.Equal(t, 200, runner.lastParams.TrainDays)
-	assert.Equal(t, 50, runner.lastParams.TestDays)
+	require.NotNil(t, runner.lastParams.TrainDays)
+	assert.Equal(t, 200, *runner.lastParams.TrainDays)
+	require.NotNil(t, runner.lastParams.TestDays)
+	assert.Equal(t, 50, *runner.lastParams.TestDays)
 	assert.Equal(t, PurgeEmbargo{PurgeDays: 5, EmbargoDays: 0}, runner.lastBand)
 }
 

@@ -60,8 +60,40 @@ func TestRiskClient_DetectRegime_CoarseShape(t *testing.T) {
 	require.NotNil(t, regime)
 	assert.Equal(t, "bull", regime.Trend)
 	assert.Equal(t, "medium", regime.Volatility)
-	assert.Equal(t, 0.42, regime.Sentiment)
+	require.NotNil(t, regime.Sentiment, "响应带了 sentiment ⇒ 非 nil（0 也是有效值）")
+	assert.Equal(t, 0.42, *regime.Sentiment)
 	assert.Equal(t, time.Date(2024, 6, 1, 0, 0, 0, 0, time.UTC), regime.Timestamp)
+}
+
+// TestRiskClient_DetectRegime_SentimentTriState 钉 AD-9 的三态：键缺失 ⇒ nil
+// （未计算），显式 0 ⇒ 非 nil 的 0（中性）。客户端不在本层把 nil 折成 0。
+func TestRiskClient_DetectRegime_SentimentTriState(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want *float64
+	}{
+		{"键缺失 = 未计算", `{"trend":"bull","volatility":"low","timestamp":"2024-06-01T00:00:00Z"}`, nil},
+		{"显式 0 = 中性", `{"trend":"bull","volatility":"low","sentiment":0,"timestamp":"2024-06-01T00:00:00Z"}`, f64(0)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			regime, err := NewRiskClient(srv.URL).DetectRegime(t.Context(), "600000.SH", "2024-01-01", "2024-06-01")
+			require.NoError(t, err)
+			require.NotNil(t, regime)
+			if tc.want == nil {
+				assert.Nil(t, regime.Sentiment, "未计算必须保持 nil，不能落成 0（那会被读成「中性」）")
+				return
+			}
+			require.NotNil(t, regime.Sentiment)
+			assert.Equal(t, *tc.want, *regime.Sentiment)
+		})
+	}
 }
 
 func TestRiskClient_DetectRegime_StatusErrors(t *testing.T) {
@@ -146,7 +178,7 @@ func TestRiskClient_ResponseValuesFlowThrough(t *testing.T) {
 	want := domain.MarketRegime{
 		Trend:      "sideways",
 		Volatility: "low",
-		Sentiment:  0.3220913107511046,
+		Sentiment:  f64(0.3220913107511046),
 		Timestamp:  time.Date(2024, 9, 7, 3, 4, 5, 0, time.UTC),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,3 +209,6 @@ func TestRiskClient_EndpointIsScannedByContractTest(t *testing.T) {
 		t.Fatalf("扫描器没看到 /api/risk/detect_regime（现有端点：%s）", strings.Join(endpoints, ", "))
 	}
 }
+
+// f64 取地址，用于三态字段（nil 与 0 必须能分别表达）。
+func f64(v float64) *float64 { return &v }

@@ -152,7 +152,7 @@ func summarizeBacktestResult(r *domain.BacktestResult) *backtestSummary {
 		SharpeRatio:          r.SharpeRatio,
 		SortinoRatio:         r.SortinoRatio,
 		MaxDrawdown:          r.MaxDrawdown,
-		MaxDrawdownDate:      formatDate(r.MaxDrawdownDate),
+		MaxDrawdownDate:      formatDatePtr(r.MaxDrawdownDate),
 		WinRate:              r.WinRate,
 		TotalTrades:          r.TotalTrades,
 		AvgHoldingDays:       r.AvgHoldingDays,
@@ -181,6 +181,15 @@ func formatDate(t time.Time) string {
 		return ""
 	}
 	return t.Format("2006-01-02")
+}
+
+// formatDatePtr 是 formatDate 的三态版本（AD-8）：nil = 无回撤/未计算 ⇒ ""，
+// 而不是零时刻格式化出来的 0001-01-01。
+func formatDatePtr(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return formatDate(*t)
 }
 
 // deriveRiskLevel classifies a backtest's risk based on drawdown depth

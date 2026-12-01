@@ -65,15 +65,17 @@ func TestSummarizeBacktestTool_OutputSchema(t *testing.T) {
 // ─── Execute happy path ─────────────────────────────────────────────────
 
 func TestSummarizeBacktestTool_Execute_HappyPath(t *testing.T) {
+	drawdownDate := time.Date(2023, 8, 15, 0, 0, 0, 0, time.UTC)
 	result := &domain.BacktestResult{
-		StartDate:       time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC),
-		EndDate:         time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
-		TotalReturn:     0.23,
-		AnnualReturn:    0.11,
-		SharpeRatio:     1.2,
-		SortinoRatio:    1.5,
-		MaxDrawdown:     -0.15,
-		MaxDrawdownDate: time.Date(2023, 8, 15, 0, 0, 0, 0, time.UTC),
+		StartDate:    time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:      time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		TotalReturn:  0.23,
+		AnnualReturn: 0.11,
+		SharpeRatio:  1.2,
+		SortinoRatio: 1.5,
+		MaxDrawdown:  -0.15,
+		// AD-8（contracts v0.17.0）：MaxDrawdownDate 是 *time.Time。
+		MaxDrawdownDate: &drawdownDate,
 		WinRate:         0.56,
 		TotalTrades:     142,
 		AvgHoldingDays:  5.2,
@@ -113,6 +115,26 @@ func TestSummarizeBacktestTool_Execute_HappyPath(t *testing.T) {
 	assert.True(t, summary.Passed, "Sharpe=1.2>=0.50 AND MaxDD=-0.15>-0.30 should pass L3")
 	assert.Equal(t, GateReasonPassed, summary.Reason, "reason should be 'passed' for healthy backtest")
 	assert.NotEmpty(t, summary.Recommendation, "recommendation should be non-empty")
+}
+
+// TestSummarizeBacktestTool_Execute_MaxDrawdownDateNil 钉 AD-8：无回撤 / 未计算
+// 时 `max_drawdown_date` 在摘要里是空串，而不是零时刻格式化出的 0001-01-01。
+func TestSummarizeBacktestTool_Execute_MaxDrawdownDateNil(t *testing.T) {
+	result := &domain.BacktestResult{
+		StartDate:   time.Date(2022, 1, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:     time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		SharpeRatio: 1.2,
+	}
+	resultJSON, err := json.Marshal(result)
+	require.NoError(t, err)
+
+	out, err := NewSummarizeBacktestTool().Execute(context.Background(), map[string]interface{}{
+		"result_json": string(resultJSON),
+	})
+	require.NoError(t, err)
+	summary, ok := out.(*backtestSummary)
+	require.True(t, ok)
+	assert.Empty(t, summary.MaxDrawdownDate, "nil 不能渲染成 0001-01-01")
 }
 
 // TestSummarizeBacktestTool_Execute_Compression verifies the summary is

@@ -72,13 +72,15 @@ var _ RegimeClient = (*client.RiskClient)(nil)
 //   - Trend / Volatility / Sentiment / AsOf: the regime classification itself,
 //     flattened from *domain.MarketRegime.
 type marketRegimeResult struct {
-	Symbol     string    `json:"symbol"`
-	StartDate  string    `json:"start_date"`
-	EndDate    string    `json:"end_date"`
-	Trend      string    `json:"trend"`      // "bull" | "bear" | "sideways"
-	Volatility string    `json:"volatility"` // "low" | "medium" | "high"
-	Sentiment  float64   `json:"sentiment"`  // [-1.0, 1.0]
-	AsOf       time.Time `json:"as_of"`      // service-side classification timestamp
+	Symbol     string `json:"symbol"`
+	StartDate  string `json:"start_date"`
+	EndDate    string `json:"end_date"`
+	Trend      string `json:"trend"`      // "bull" | "bear" | "sideways"
+	Volatility string `json:"volatility"` // "low" | "medium" | "high"
+	// Sentiment 三态（AD-9，contracts v0.17.0）：nil = 未计算（JSON 键省略）；
+	// 显式 0 = 中性。**不把 nil 折成 0** —— 那会把「没算」说成「中性」。
+	Sentiment *float64  `json:"sentiment,omitempty"` // [-1.0, 1.0]
+	AsOf      time.Time `json:"as_of"`               // service-side classification timestamp
 }
 
 // GetMarketRegimeTool analyzes the market regime for a symbol and date range.
