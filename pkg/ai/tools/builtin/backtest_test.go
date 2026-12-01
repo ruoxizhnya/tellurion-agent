@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/tools"
 )
 
@@ -27,7 +28,23 @@ type mockRunner struct {
 	lastPool     []string
 	lastStart    string
 	lastEnd      string
+	lastLocked   client.LockedParams
+	lockedCalls  int
 	calls        int
+}
+
+// RunBacktestWithLockedParams 让 mockRunner 满足 LockedBacktestRunner，
+// 并记录锁值，供「锁值原样下发」的断言使用。
+func (m *mockRunner) RunBacktestWithLockedParams(
+	ctx context.Context,
+	strategyName string,
+	stockPool []string,
+	startDate, endDate string,
+	locked client.LockedParams,
+) (*domain.BacktestResult, error) {
+	m.lastLocked = locked
+	m.lockedCalls++
+	return m.RunBacktest(ctx, strategyName, stockPool, startDate, endDate)
 }
 
 func (m *mockRunner) RunBacktest(ctx context.Context, strategyName string, stockPool []string, startDate, endDate string) (*domain.BacktestResult, error) {
@@ -62,15 +79,18 @@ func TestBacktestTool_Description(t *testing.T) {
 func TestBacktestTool_Parameters(t *testing.T) {
 	tt := NewBacktestTool(&mockRunner{})
 	params := tt.Parameters()
-	require.Len(t, params, 4)
+	require.Len(t, params, 7)
 
-	// All 4 are required.
+	// All 7 are required: 策略/区间 + 三个必须锁定的测量口径。
 	for _, p := range params {
 		assert.True(t, p.Required, "parameter %q should be Required", p.Name)
 	}
 
 	// Names match the contract.
-	names := []string{"strategy_name", "stock_pool", "start_date", "end_date"}
+	names := []string{
+		"strategy_name", "stock_pool", "start_date", "end_date",
+		"fill_timing", "slippage_rate", "commission_rate",
+	}
 	gotNames := make([]string, len(params))
 	for i, p := range params {
 		gotNames[i] = p.Name
@@ -82,6 +102,9 @@ func TestBacktestTool_Parameters(t *testing.T) {
 	assert.Equal(t, "[]string", params[1].Type)
 	assert.Equal(t, "string", params[2].Type)
 	assert.Equal(t, "string", params[3].Type)
+	assert.Equal(t, "string", params[4].Type)
+	assert.Equal(t, "float", params[5].Type)
+	assert.Equal(t, "float", params[6].Type)
 }
 
 func TestBacktestTool_OutputSchema(t *testing.T) {
@@ -111,10 +134,13 @@ func TestBacktestTool_Execute_HappyPath(t *testing.T) {
 	tt := NewBacktestTool(runner)
 
 	args := map[string]interface{}{
-		"strategy_name": "momentum",
-		"stock_pool":    []string{"000001.SZ", "600000.SH"},
-		"start_date":    "2022-01-01",
-		"end_date":      "2024-01-01",
+		"strategy_name":   "momentum",
+		"stock_pool":      []string{"000001.SZ", "600000.SH"},
+		"start_date":      "2022-01-01",
+		"end_date":        "2024-01-01",
+		"fill_timing":     "next_open",
+		"slippage_rate":   0.001,
+		"commission_rate": 0.0003,
 	}
 
 	result, err := tt.Execute(context.Background(), args)
@@ -133,6 +159,11 @@ func TestBacktestTool_Execute_HappyPath(t *testing.T) {
 	assert.Equal(t, []string{"000001.SZ", "600000.SH"}, runner.lastPool)
 	assert.Equal(t, "2022-01-01", runner.lastStart)
 	assert.Equal(t, "2024-01-01", runner.lastEnd)
+	// 锁定口径原样透传（工具层不代填、不改写）。
+	assert.Equal(t, 1, runner.lockedCalls)
+	assert.Equal(t, "next_open", runner.lastLocked.FillTiming)
+	assert.InDelta(t, 0.001, runner.lastLocked.SlippageRate, 1e-12)
+	assert.InDelta(t, 0.0003, runner.lastLocked.CommissionRate, 1e-12)
 }
 
 // Execute with stock_pool as []interface{} (the JSON-decoded form).
@@ -142,10 +173,13 @@ func TestBacktestTool_Execute_StockPoolAsInterfaceSlice(t *testing.T) {
 
 	// json.Unmarshal decodes a JSON array into []interface{}.
 	args := map[string]interface{}{
-		"strategy_name": "momentum",
-		"stock_pool":    []interface{}{"000001.SZ", "600000.SH"},
-		"start_date":    "2022-01-01",
-		"end_date":      "2024-01-01",
+		"strategy_name":   "momentum",
+		"stock_pool":      []interface{}{"000001.SZ", "600000.SH"},
+		"start_date":      "2022-01-01",
+		"end_date":        "2024-01-01",
+		"fill_timing":     "same_close",
+		"slippage_rate":   0.0,
+		"commission_rate": 0.0,
 	}
 
 	_, err := tt.Execute(context.Background(), args)
@@ -271,10 +305,13 @@ func TestBacktestTool_Execute_RunnerError(t *testing.T) {
 	tt := NewBacktestTool(runner)
 
 	args := map[string]interface{}{
-		"strategy_name": "momentum",
-		"stock_pool":    []string{"000001.SZ"},
-		"start_date":    "2022-01-01",
-		"end_date":      "2024-01-01",
+		"strategy_name":   "momentum",
+		"stock_pool":      []string{"000001.SZ"},
+		"start_date":      "2022-01-01",
+		"end_date":        "2024-01-01",
+		"fill_timing":     "next_open",
+		"slippage_rate":   0.001,
+		"commission_rate": 0.0003,
 	}
 	_, err := tt.Execute(context.Background(), args)
 	require.Error(t, err)
@@ -311,5 +348,5 @@ func TestBacktestTool_SatisfiesToolInterface(t *testing.T) {
 	info := reg.List()
 	require.Len(t, info, 1)
 	assert.Equal(t, "backtest.run", info[0].Name)
-	assert.Len(t, info[0].Parameters, 4)
+	assert.Len(t, info[0].Parameters, 7)
 }

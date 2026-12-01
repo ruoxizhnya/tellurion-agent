@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"tellurion-agent/pkg/ai/tools"
@@ -25,6 +26,12 @@ import (
 // ErrSkillAuditUnavailable 表示这次调用的审计行没能写下去。调用方据此把它
 // 当成一次失败的调用处理（不要重试成「成功且无审计」）。
 var ErrSkillAuditUnavailable = errors.New("skill: 技能调用审计写入失败")
+
+// ErrSkillUnlocked 表示技能没有把执行体要求的锁定参数写进 SkillSpec.LockedParams。
+//
+// 这类调用在**执行之前**就被拒绝：没有锁定的回测请求发出去也只会被 core 以
+// 400 params_unlocked 打回，白白多一次出网与一行失败审计。
+var ErrSkillUnlocked = errors.New("skill: 技能未声明执行体要求的锁定参数")
 
 // AuditSink 是技能审计的落地端（生产为 *aistore.Store）。
 type AuditSink interface {
@@ -84,6 +91,9 @@ func (h *Host) Invoke(ctx context.Context, spec SkillSpec, run SkillRun) (*Skill
 	if err := spec.Validate(); err != nil {
 		return nil, h.reject(ctx, start, spec, run, aistore.SkillOutcomeSpecInvalid, Repro{}, nil, err)
 	}
+	if err := h.enforceToolLock(spec); err != nil {
+		return nil, h.reject(ctx, start, spec, run, aistore.SkillOutcomeSpecInvalid, Repro{}, nil, err)
+	}
 	if err := run.validateAgainst(spec); err != nil {
 		return nil, h.reject(ctx, start, spec, run, aistore.SkillOutcomeRejected, Repro{}, nil, err)
 	}
@@ -121,6 +131,37 @@ func (h *Host) Invoke(ctx context.Context, spec SkillSpec, run SkillRun) (*Skill
 		Output:       output,
 		Duration:     h.now().Sub(start),
 	}, nil
+}
+
+// enforceToolLock 要求技能声明覆盖执行体必须锁定的键（tools.LockedParamKeysProvider）。
+//
+// 为什么放在宿主而不是工具里：只有宿主看得见「这次调用来自哪个技能的声明」。
+// 工具只能看到合成后的入参，分不清「技能锁定值」与「调用方顺手传的值」；
+// 让它自己判断，等于把「锁是不是真的锁」降级成一句无法校验的自述。
+//
+// 拒绝发生在执行之前：没有锁的回测请求发出去也只会换回 400 params_unlocked，
+// 既多一次出网，也把「技能声明缺锁」误记成「core 拒绝了这次运行」。
+func (h *Host) enforceToolLock(spec SkillSpec) error {
+	tool, err := h.reg.Get(spec.Tool)
+	if err != nil {
+		return fmt.Errorf("%w：技能 %q 的执行体 %q 不在注册表里", ErrInvalidSpec, spec.Name, spec.Tool)
+	}
+	provider, ok := tool.(tools.LockedParamKeysProvider)
+	if !ok {
+		return nil
+	}
+	var missing []string
+	for _, key := range provider.LockedParamKeys() {
+		if _, locked := spec.LockedParams[key]; !locked {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf(
+			"%w：技能 %q 调用的工具 %q 要求锁定参数 [%s]，但 SkillSpec.LockedParams 没有声明它们 —— 未锁定的调用不会被执行",
+			ErrSkillUnlocked, spec.Name, spec.Tool, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 // reject 记录一次拒绝并返回原因；审计写不进去时把两个错误一起带出

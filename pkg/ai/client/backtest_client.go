@@ -152,6 +152,23 @@ func NewBacktestClient(baseURL string, opts ...Option) *BacktestClient {
 	return c
 }
 
+// LockedParams 是 core 回测入口的**参数锁定块**（V-40.P2 / E-V40-1 的 wire 形状）。
+//
+// 字段名逐条对齐 core `cmd/analysis/backtest_locked_params.go` 的 lockedParamsBlock，
+// 三键全部必填（零值是合法值 —— 零成本口径是一份声明，缺键不是）。
+//
+// 这是**测量口径**而不是策略旋钮：成交时点、撮合滑点、佣金。core 的同步与异步
+// 两条腿都在执行前比对「声明值 == 本次 run 实际生效值」，不一致就 400
+// `locked_params_drift`；没有这个块就 400 `params_unlocked`。
+//
+// agent 侧锁值的**唯一来源**是 `pkg/ai/skill.SkillSpec.LockedParams`；本类型与
+// 工具层都不代填默认值（代填会让「锁定」变成一句自述）。
+type LockedParams struct {
+	FillTiming     string  `json:"fill_timing"`
+	SlippageRate   float64 `json:"slippage_rate"`
+	CommissionRate float64 `json:"commission_rate"`
+}
+
 // BacktestRequest 是 POST /api/backtest 的请求体。
 //
 // 字段名逐条对齐 core 的 `contracts.BacktestRequest`（`tellurion:docs/openapi.yaml`
@@ -167,6 +184,9 @@ type BacktestRequest struct {
 	// expression_template 的表达式与仓位/风控参数，生效值仍由 core 按
 	// 「清单默认 ⊕ 覆写」解析。
 	StrategyParams map[string]any `json:"strategy_params,omitempty"`
+	// LockedParams 是参数锁定块（V-40.P2）。nil 表示**没有声明锁**：请求照发，
+	// core 会以 400 `params_unlocked` 拒绝（本包不代填、也不静默丢字段）。
+	LockedParams *LockedParams `json:"locked_params,omitempty"`
 }
 
 // BacktestResponse 承载 core 的**三种**响应形状（同一组契约的三种包装）：
@@ -447,7 +467,11 @@ func (c *BacktestClient) RunBacktest(ctx context.Context, req BacktestRequest) (
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("backtest API returned status %d", resp.StatusCode)
+		// 4xx 的原因必须留证：三个锁定码（params_unlocked / locked_params_invalid /
+		// locked_params_drift）靠 code 分类，吞成一句「status 400」会让「锁被覆盖」
+		// 看起来和「参数写错」一样。
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, newBacktestRejectedError(resp.StatusCode, msg)
 	}
 
 	var btResp BacktestResponse
@@ -475,7 +499,8 @@ func (c *BacktestClient) GetBacktestResult(ctx context.Context, jobID string) (*
 		return nil, fmt.Errorf("backtest job not found: %s", jobID)
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("backtest API returned status %d", resp.StatusCode)
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, newBacktestRejectedError(resp.StatusCode, msg)
 	}
 
 	var btResp BacktestResponse

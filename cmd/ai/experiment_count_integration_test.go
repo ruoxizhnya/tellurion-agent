@@ -52,10 +52,13 @@ func TestExperimentCount_PersistsAcrossRestart(t *testing.T) {
 	tool := builtin.NewBacktestTool(&stubBacktestRunner{}).WithExperimentRecorder(store)
 	for i := 0; i < 3; i++ {
 		_, err := tool.Execute(ctx, map[string]interface{}{
-			"strategy_name": "count_itest",
-			"stock_pool":    []string{"000001.SZ"},
-			"start_date":    "2022-01-01",
-			"end_date":      "2022-06-30",
+			"strategy_name":   "count_itest",
+			"stock_pool":      []string{"000001.SZ"},
+			"start_date":      "2022-01-01",
+			"end_date":        "2022-06-30",
+			"fill_timing":     "next_open",
+			"slippage_rate":   0.001,
+			"commission_rate": 0.0003,
 		})
 		require.NoError(t, err)
 	}

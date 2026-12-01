@@ -42,10 +42,13 @@ func (f *fakeExperimentRecorder) CompleteExperiment(_ context.Context, id int64,
 
 func backtestArgs() map[string]interface{} {
 	return map[string]interface{}{
-		"strategy_name": "momentum",
-		"stock_pool":    []string{"000001.SZ", "600000.SH"},
-		"start_date":    "2022-01-01",
-		"end_date":      "2023-01-01",
+		"strategy_name":   "momentum",
+		"stock_pool":      []string{"000001.SZ", "600000.SH"},
+		"start_date":      "2022-01-01",
+		"end_date":        "2023-01-01",
+		"fill_timing":     "next_open",
+		"slippage_rate":   0.001,
+		"commission_rate": 0.0003,
 	}
 }
 

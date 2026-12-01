@@ -51,7 +51,22 @@ func NewHTTPBacktestRunner(c *client.BacktestClient, pools *StockPoolResolver) *
 // `InvalidReasons` 由 pipeline 判成失败并原样展示）；failed / 传输错误才返回
 // error。这样 `backtest.run` 工具与 pipeline 看到的三值语义逐字节不变。
 func (r *HTTPBacktestRunner) RunBacktest(ctx context.Context, strategyName string, stockPool []string, startDate, endDate string) (*domain.BacktestResult, error) {
-	return r.run(ctx, strategyName, nil, stockPool, startDate, endDate)
+	return r.run(ctx, strategyName, nil, stockPool, startDate, endDate, nil)
+}
+
+// RunBacktestWithLockedParams 实现 builtin.LockedBacktestRunner：把技能声明的
+// 测量口径随请求下发。
+//
+// 锁值原样透传，不做默认值、不做「缺了就省略」：core 的闸门要求声明值与
+// 实际口径逐项相等，少一项就会被 400 locked_params_invalid 打回。
+func (r *HTTPBacktestRunner) RunBacktestWithLockedParams(
+	ctx context.Context,
+	strategyName string,
+	stockPool []string,
+	startDate, endDate string,
+	locked client.LockedParams,
+) (*domain.BacktestResult, error) {
+	return r.run(ctx, strategyName, nil, stockPool, startDate, endDate, &locked)
 }
 
 // RunBacktestWithParams 实现 pipeline.StrategyParamsRunner（QT-20）。
@@ -65,7 +80,7 @@ func (r *HTTPBacktestRunner) RunBacktestWithParams(
 	stockPool []string,
 	startDate, endDate string,
 ) (*domain.BacktestResult, error) {
-	return r.run(ctx, strategyName, strategyParams, stockPool, startDate, endDate)
+	return r.run(ctx, strategyName, strategyParams, stockPool, startDate, endDate, nil)
 }
 
 func (r *HTTPBacktestRunner) run(
@@ -74,6 +89,7 @@ func (r *HTTPBacktestRunner) run(
 	strategyParams map[string]any,
 	stockPool []string,
 	startDate, endDate string,
+	locked *client.LockedParams,
 ) (*domain.BacktestResult, error) {
 	// 解析失败即返回：把未解析的 universe 发出去，只会换回一个看不出根因的
 	// invalid / 400，而根因（别名解析不出来）本来可以在这里说清楚。
@@ -87,6 +103,7 @@ func (r *HTTPBacktestRunner) run(
 		StartDate:      startDate,
 		EndDate:        endDate,
 		StrategyParams: strategyParams,
+		LockedParams:   locked,
 	}
 
 	outcome, err := r.c.RunBacktest(ctx, req)

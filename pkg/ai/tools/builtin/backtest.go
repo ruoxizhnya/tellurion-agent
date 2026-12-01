@@ -14,7 +14,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/ruoxizhnya/tellurion-contracts/engine"
+	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/tools"
 	"tellurion-agent/pkg/aistore"
 )
@@ -34,13 +36,49 @@ import (
 //     hold a direct HTTP client instead — but that's a future decision.
 //
 // Tool name: "backtest.run"
-// Input: strategy_name, stock_pool, start_date, end_date (all required)
+// Input: strategy_name, stock_pool, start_date, end_date（策略与区间）
+//        + fill_timing / slippage_rate / commission_rate（**测量口径，必须锁定**）
 // Output: *domain.BacktestResult (JSON-serializable)
+//
+// V-40：core 的回测入口要求每次请求都带 `locked_params` 且与实际口径逐项
+// 相等（否则 400）。这里的三个口径键就是那份声明：本工具**产生**它并随请求
+// 下发，取值只来自调用参数（由 SkillSpec.LockedParams 合成），工具层不代填
+// 默认值 —— 一份工具自带的默认值会让「锁定」变成没人校验的自述。
 type BacktestTool struct {
 	runner contracts.BacktestRunner
 	// recorder 是实验日志落点（nil = 只跑不记账）。接上后每次调用都写一行
 	// ai.experiments，累计计数由此派生。
 	recorder ExperimentRecorder
+}
+
+// LockedBacktestRunner 是「能携带参数锁定块」的回测执行体。
+//
+// contracts.BacktestRunner 的签名冻结在契约仓（四契约之一），不接受锁定块；
+// 需要下发锁的调用走这个扩展面。只实现 contracts.BacktestRunner 的执行体在
+// 本工具下会被**拒绝**（fail-closed）：没有锁定块的回测请求发出去也只会被
+// core 以 400 params_unlocked 打回。
+type LockedBacktestRunner interface {
+	RunBacktestWithLockedParams(
+		ctx context.Context,
+		strategyName string,
+		stockPool []string,
+		startDate, endDate string,
+		locked client.LockedParams,
+	) (*domain.BacktestResult, error)
+}
+
+// lockedParamKeys 是本工具要求技能锁定的三个测量口径键。
+//
+// 顺序与 core 的 wire 块一致（成交时点 → 滑点 → 佣金），拒绝信息里点名时
+// 也按这个顺序出现。
+var lockedParamKeys = []string{"fill_timing", "slippage_rate", "commission_rate"}
+
+// LockedParamKeys 实现 tools.LockedParamKeysProvider：让技能宿主在执行前
+// 检查 SkillSpec.LockedParams 是否声明了这三个键。
+func (t *BacktestTool) LockedParamKeys() []string {
+	out := make([]string, len(lockedParamKeys))
+	copy(out, lockedParamKeys)
+	return out
 }
 
 // Compile-time assertions that BacktestTool satisfies the Tool facets.
@@ -105,6 +143,24 @@ func (t *BacktestTool) Parameters() []tools.Parameter {
 			Description: "Backtest end date in YYYY-MM-DD format. Inclusive.",
 			Required:    true,
 		},
+		{
+			Name:        "fill_timing",
+			Type:        "string",
+			Description: "Locked fill caliber: \"next_open\" (decide at close, fill next open) or \"same_close\". Must match this deployment's effective caliber — core refuses with 400 locked_params_drift otherwise.",
+			Required:    true,
+		},
+		{
+			Name:        "slippage_rate",
+			Type:        "float",
+			Description: "Locked slippage actually used by the matcher (e.g. 0.001). Must equal the effective value; zero is a legitimate zero-cost caliber.",
+			Required:    true,
+		},
+		{
+			Name:        "commission_rate",
+			Type:        "float",
+			Description: "Locked commission actually applied (e.g. 0.0003). Must equal the effective value.",
+			Required:    true,
+		},
 	}
 }
 
@@ -151,6 +207,18 @@ func (t *BacktestTool) Execute(ctx context.Context, args map[string]interface{})
 	if err != nil {
 		return nil, err
 	}
+	// 三个测量口径键：缺任何一个都不发请求（core 会 400 params_unlocked，
+	// 但那时已经多了一次出网，而且错误落点从「技能声明缺锁」漂成「core 拒绝」）。
+	locked, err := requireLockedParams(args)
+	if err != nil {
+		return nil, err
+	}
+
+	lockedRunner, ok := t.runner.(LockedBacktestRunner)
+	if !ok {
+		return nil, fmt.Errorf(
+			"backtest.run: 执行体 %T 不接受 locked_params —— 没有锁定参数的回测请求不会被发出", t.runner)
+	}
 
 	// 参数已校验通过、马上就要真跑 —— 这才是「一次实验」的起点。失败的执行
 	// 同样要留行（CompleteExperiment 落 failed），否则分母只会记录成功的那些。
@@ -161,7 +229,7 @@ func (t *BacktestTool) Execute(ctx context.Context, args map[string]interface{})
 		"end_date":      endDate,
 	})
 
-	result, err := t.runner.RunBacktest(ctx, strategyName, stockPool, startDate, endDate)
+	result, err := lockedRunner.RunBacktestWithLockedParams(ctx, strategyName, stockPool, startDate, endDate, locked)
 	if err != nil {
 		finishToolExperiment(ctx, t.recorder, expID, nil, err.Error())
 		// Propagate the runner's error verbatim — callers use errors.Is

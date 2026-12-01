@@ -114,6 +114,19 @@ POST /api/copilot/generate
 
 审计口径：`ai.skill_runs` 一行 = 一次尝试（`ok｜error｜rejected｜spec_invalid｜output_invalid`），只落摘要与版本坐标；`tool` 是**绑定的执行体**（被拒绝时也记），不是成功调用流水；`data_version` 为空 = 未登记。
 
+### 回测参数锁（V-40.P2 · E-V40-1 的 agent 腿）
+
+core 的回测入口（同步 + 异步两条腿）现在要求每次请求都带 `locked_params`：不带 ⇒ 400 `params_unlocked`；声明值与本次 run 实际生效值不一致 ⇒ 400 `locked_params_drift`；未知键 / 缺项 / 野成交口径 ⇒ 400 `locked_params_invalid`。三个键必填：`fill_timing` / `slippage_rate` / `commission_rate`。
+
+agent 侧的顺序：
+
+1. **锁值唯一来源是 `SkillSpec.LockedParams`**（`pkg/ai/skill`）。工具层与 `pkg/ai/client` 都不代填默认值 —— 一份工具自带的默认值会让「锁定」变成没人校验的自述。
+2. `backtest.run` 实现 `tools.LockedParamKeysProvider`，声明这三个键必须由技能锁定。`skill.Host` 在执行前检查 `SkillSpec.LockedParams` 是否覆盖它们：缺任一键 ⇒ `ErrSkillUnlocked`（审计记 `spec_invalid`），**请求不发出**。技能把它们声明成 `Inputs` 也不行（`SkillSpec.Validate` 禁止输入与锁定同名）。
+3. 工具从入参取出三个口径，校验 `fill_timing` 在 `contracts.FillTiming` 枚举内，组装成 `client.LockedParams`，经 `builtin.LockedBacktestRunner`（生产实现 `cmd/ai.HTTPBacktestRunner`）随 `POST /api/backtest` 下发。执行体不支持锁 ⇒ 拒绝（fail-closed），不发无锁请求。
+4. core 的三种拒绝码在 `pkg/ai/client` 分流：`ErrLockedParamsMissing` / `ErrLockedParamsInvalid` / `ErrLockedParamsDrift`，三者都仍可 `errors.Is(err, ErrBacktestRejected)` 归入 4xx 大类。`BacktestRejectedError.Retryable()` 只对 5xx 为真。
+
+**`locked_params_drift` 不是普通 4xx**：它意味着锁被绕过或部署口径漂移（声明值 ≠ 实际生效值），同一请求重试只会重复踩线并把根因藏起来 —— 调用方必须按 `errors.Is(err, ErrLockedParamsDrift)` 分类并**停止重试**、上报口径不一致。
+
 ## 3. 失败模式（每一处 fail-closed 都要能指名）
 
 | 失败点 | 症状 | 兜底 |
@@ -131,6 +144,8 @@ POST /api/copilot/generate
 | **MCP 审计写不进去** | 本次调用返回 `ErrMCPAuditUnavailable`（V-39.P5） | 不当成「成功且无审计」；工具错误与审计错误一并带出 |
 | **技能调用覆盖锁定参数 / 声明不合法 / 产物缺字段** | `pkg/ai/skill.Host.Invoke` 在到达工具前拒绝，或产物校验判失败（V-40） | **拒绝而不是降级**：锁定参数覆盖 ⇒ `ErrLockedParamOverride`，声明坏 ⇒ `ErrInvalidSpec`，产物坏 ⇒ `ErrOutputSchema`；三类都留一行 `ai.skill_runs`，工具不执行或结果不交付 |
 | **技能缺版本坐标 / 审计写不进去** | `ErrNotReproducible` / `ErrSkillAuditUnavailable`（V-40.P5/P6） | 不凑哈希、不当成「成功且无审计」；结果不交付 |
+| **技能未声明回测锁定参数** | `ErrSkillUnlocked`（V-40.P2 agent 腿）：宿主在 `tools.Registry` 之前拒绝 | **不发出无锁请求**：缺 `fill_timing`/`slippage_rate`/`commission_rate` 任一即拒，审计记 `spec_invalid`；宁可本地失败，也不把「技能声明缺锁」记成「core 拒绝了一次运行」 |
+| **core 报 `locked_params_drift`** | `ErrLockedParamsDrift`（`Retryable()==false`） | **不静默重试**：这是锁被覆盖 / 配置漂移，重试只会重复踩线；按口径不一致上报，而不是当参数错误吞掉 |
 | **AI 产物编译通过但没过 promote 闸门** | 链停在 `blocked_reason=promote_gate`，job 终态 `sandbox_rejected` | **不猜策略名、不本地兜底**：坐标由资产服务签发（QT-32-B）后仍不自动放行 —— promote 是人的闸门。资产服务那侧的 resolve/promote 才是判据来源 |
 | **资产服务不可达 / 登记被拒 / 编译作业 failed** | job 终态 `sandbox_rejected`；`build_state` 保留 `passed`（编译确实过了），`blocked_reason` 留空，`build_error` 点名「资产登记失败」+ 上游诊断 | **没有坐标就不算登记成功**：不静默降级成「先跑起来再说」，也不把登记失败伪造成闸门拦下 |
 | **留痕落点没装 / 写不进去** | job 终态 `sandbox_rejected`，错误点名 `chain sink not configured` 或 `ai.generation_chain` | LLM **一次都不调**：宁可这次不做，也不产出一份事后查不到的生成 |
