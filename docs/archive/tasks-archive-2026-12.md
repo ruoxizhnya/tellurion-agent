@@ -23,10 +23,33 @@ period: 2026-12
 | `V-40 · I-V40.P2`（E-V40-1 agent 腿） | 回测请求携带 `locked_params` + 三码分类 | 2026-12-01 | `1ac6aef` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 | `V-40 · I-V40.P2`（E-V40-1 校验腿） | L3/L4 校验回测带锁；未声明即不发请求 | 2026-12-01 | `a2b2e4b` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
 | `V-40 · I-V40.P2`（E-V40-1 校验腿·pipeline） | run 级锁定口径下推到校验闸门，不可校验不算通过 | 2026-12-01 | `e334b1d` | [E-V40-1](../../reports/v2/E-V40-1/mutation.log) |
+| `V-41 · I-V41.P1/P2`（E-V41-1） | 辩论角色越界拒绝 + 无证据论点不计票、分歧结构化 | 2026-12-01 | `9e5c174` | [E-V41-1](../../reports/v2/E-V41-1/mutation.log) |
+| `V-41 · I-V41.P3`（E-V41-2） | loop 证据门槛：未过门槛拒绝开跑并给理由 | 2026-12-01 | `9e5c174` | [E-V41-2](../../reports/v2/E-V41-2/mutation.log) |
+| `V-41 · I-V41.P4/P5`（E-V41-3） | 经验库 provenance + 过期/矛盾检出 + 决策归因 | 2026-12-01 | `9e5c174` | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
 
 ---
 
 ## 2026-12-01 收口
+
+### V-41 · 交易委员会 agent 腿（`I-V41.P1/P2/P4/P5` + `P3`）✅ 2026-12-01
+
+> 档 3（实现）· 来源：设计 `v2-0-implementation-design.md` §V-41 与 §3 判据 `E-V41-1/2/3` · 依赖：`I-V40.P1`（技能契约）已完成
+
+- **① 目标**：让委员会产出**可核对**的结论而不是一段总结——每个论点必须带可追溯证据引用，没有证据的论点不进结论、不计票；分歧落成结构化条目；经验记忆可归因（能答「哪条记忆影响了哪个决策」），过期与矛盾必须报出来而不是静默取最新。
+- **② 上下文**：本仓原先**没有** `pkg/ai/debate` 与 `pkg/ai/memory`；`pkg/ai/loop` 有控制器与提议者但没有记忆输入、也没有任何准入门槛。设计表登记 `E-V41-1/2/3` 三条判据「门禁未建」。
+- **③ 要求**：① `debate.Role`/`Action` 用表描述「谁能说什么」，`override_risk`/`place_order`/`change_risk_limit` 在任何角色下一律越界；② `Evidence` 必须带来源类别与可回查引用 ID，`model_claim` 单列拒绝；③ `Record.Conclude` 是纯函数，`Admitted` 只含带证据且合法的论点，结论证据是它们的去重并集，双方都带证据时留 `Disagreement{Unresolved:true}`；④ `memory.Store.Put` 缺 provenance/`claim_key`/解释一律拒绝；`Recall` 把过期条目放进 `Expired`、把同 `ClaimKey` 下成功与失败并存的分组放进 `Conflicts` 且两条都返回；⑤ `RecordDecision` 拒绝引用不存在的记忆与空引用，同一决策改归属判冲突；⑥ `loop.MemoryProposer` 把召回写进假设与 `Attempt.MemoryRefs`，读不到降级为「无记忆」并留痕；⑦ `loop.DebateGate` 对无证据/角色越界/未解分歧/结论为反对拒绝开跑，理由逐条收齐；无辩论结论时 `Admission.Skipped=true`。
+- **④ 约束与非目标**：不改 `contracts`；不加数据库表（经验库首个切片进程内，方法均带 `ctx` 以便将来接远端）；不让记忆改搜索结果（只影响理由与归因）；`I-V41.P6` 不新增门禁（本仓无下单/风控类工具，既有 `Classify` 对未登记工具 fail-closed 为 `admin`）。
+- **⑤ 验收**：判据 `go test ./pkg/ai/debate -run TestRoles|TestProtocol -v`、`go test ./pkg/ai/memory -run TestExperienceStore -v`、`go test ./pkg/ai/loop -run TestDebateGate|TestMemoryInLoop -v` 全绿；八条破坏验证（去掉证据闸门 / 放开执行类动作 / 结论不可下当放行 / 门槛只提示不拒绝 / 跳过 provenance / 过期静默丢弃 / 不检出矛盾 / 归因 fail-open）在临时副本改坏即红、逐字节还原复绿，SHA256 前后一致，见 `reports/v2/E-V41-{1,2,3}/mutation.log`；全量 `go build ./... && go vet ./... && go test ./... -count=1 -p 1` 退出 0，`gofmt -l .` 为空。
+- **⑥ 边界**：委员会结论的生产来源尚未接线（handler 还不产出结论，生产路径上 `Admission.Skipped=true` 可见）；经验库持久化需按 `docs/db-schema.md` 流程加 `ai.experiences` 表；`I-V41.P6` 的 tools 腿留给「登记下单类工具」那一刻（重开条件见 `reports/v2/COVERAGE.d/v41-debate-memory.md`）。
+
+- **施工记录（2026-12-01，提交 `9e5c174`）**：
+  - `pkg/ai/debate/roles.go`：`Role`（analyst/risk/adversary/chair）× `Action` 表；`executionActions` 是「任何角色都不许」的全局禁表；`Authorize` 先判未知角色、再判执行类动作、最后判角色权限，越界一律 `*RoleViolation`（可 `errors.Is` 到 `ErrRoleOutOfBounds`，理由点名角色与动作）。
+  - `pkg/ai/debate/protocol.go`：`Evidence`（来源类别 + 引用 ID + 可选摘要）、`Argument`、`Record.Admit`（顺序：空论点 → 立场 → 角色/动作 → 证据）、`Record.Conclude`（纯函数；`Dropped` 逐条记原因；证据去重定序；平票与无准入一律 `inconclusive`；双方都有证据记 `Unresolved` 分歧）。
+  - `pkg/ai/memory/store.go`：`Entry`（`ClaimKey`/`Regime`/`Outcome`/`Explanation`/`Provenance`/`ValidUntil`）、`Store.Put`/`Recall`/`Conflicts`/`RecordDecision`/`DecisionsFor`/`EntriesFor`；条目 ID 由内容派生，重复写入不产生两条。
+  - `pkg/ai/loop/proposer.go`：`MemoryRecall`/`MemoryAttribution` 接口 + `MemoryProposer`（召回、矛盾点名、读不到降级留痕）。
+  - `pkg/ai/loop/gate.go`：`Admission`/`GateRejection`/`DebateGate`。
+  - `pkg/ai/loop/loop.go`：`Config.Debate` 进门前判定、`RunResult.Admission` 记准入结果、`Attempt.MemoryRefs` 记记忆坐标、归因写失败即停。
+  - 测试：`pkg/ai/debate/{roles,protocol}_test.go`、`pkg/ai/memory/store_test.go`、`pkg/ai/loop/{gate,memory}_test.go`；破坏验证用临时副本（非 worktree，因新文件未提交）逐条改坏/还原，日志见三份 `mutation.log`。
 
 ### `AGENT-DATA-SERVICE-TOKEN` · `DataSourceClient` 读 data-service 的服务凭证 [P1] ✅ 2026-12-01
 

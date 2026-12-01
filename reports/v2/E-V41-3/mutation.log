@@ -1,0 +1,28 @@
+
+### [E-V41-3 · M1] 跳过 provenance 校验，让无来源经验入库
+- 文件：`pkg/ai/memory/store.go`
+- 改动：`if err := e.Provenance.Validate(); err != nil {` → `if err := e.Provenance.Validate(); false && err != nil {`
+- 破坏后：`go test ./pkg/ai/memory -run TestExperienceStore -count=1` EXIT=1；FAIL 行：--- FAIL: TestExperienceStore (0.00s) / --- FAIL: TestExperienceStore/没有_provenance_不入库 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/memory	0.066s
+- 还原：SHA256 `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（改动前）== `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-3 · M2] 过期条目静默丢弃（不报出）
+- 文件：`pkg/ai/memory/store.go`
+- 改动：`out.Expired = append(out.Expired, e)` → `_ = e`
+- 破坏后：`go test ./pkg/ai/memory -run TestExperienceStore -count=1` EXIT=1；FAIL 行：--- FAIL: TestExperienceStore (0.00s) / --- FAIL: TestExperienceStore/过期条目被排除并如实报出 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/memory	0.055s
+- 还原：SHA256 `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（改动前）== `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-3 · M3] 不再检出矛盾（等价于静默取一条用）
+- 文件：`pkg/ai/memory/store.go`
+- 改动：`out.Conflicts = conflicts(selected)` → `out.Conflicts = nil`
+- 破坏后：`go test ./pkg/ai/memory -run TestExperienceStore -count=1` EXIT=1；FAIL 行：--- FAIL: TestExperienceStore (0.00s) / --- FAIL: TestExperienceStore/互相矛盾不得静默取最新 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/memory	0.055s
+- 还原：SHA256 `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（改动前）== `a05a15e615970a1dc837f8d3cc798ee062f6124348fadd48053c2727773985e0`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [E-V41-3 · M4] 归因写失败也继续跑（fail-open）
+- 文件：`pkg/ai/loop/loop.go`
+- 改动：`return nil, fmt.Errorf("记录记忆归因失败（决策 %s）：%w", decisionID, err)` → `_ = err`
+- 破坏后：`go test ./pkg/ai/loop -run TestMemoryInLoop -count=1` EXIT=1；FAIL 行：--- FAIL: TestMemoryInLoop (0.00s) / --- FAIL: TestMemoryInLoop/归因写不进去就不开跑 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/loop	0.056s
+- 还原：SHA256 `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（改动前）== `8a4451d8b0b8d4fecac7a6bd58e7ac897ab35f1d6ca258aa4d573bd377e7ea93`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
