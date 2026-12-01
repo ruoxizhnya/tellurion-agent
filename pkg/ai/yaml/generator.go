@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
 	"github.com/ruoxizhnya/tellurion-contracts/fees"
 	"tellurion-agent/pkg/ai/intent"
 )
@@ -39,6 +40,25 @@ type Config struct {
 	// Expression.Risk is post-signal weight risk control.
 	// Added in S7-P3-2.
 	Expression ExpressionYAML `yaml:"expression,omitempty"`
+
+	// declared 记录这份配置是不是从**策略产物（YAML 文本）**解析出来的，
+	// 以及 backtest 段里哪些锁键真的写出来了。
+	//
+	// 为什么需要它：`fill_timing: ""` 与「根本没这个键」在结构体里是同一个零值，
+	// 而两者语义相反 —— 后者要 fail-closed。生成器构造的 Config（不经过解析）
+	// 不能冒充产物，DeriveLock 会直接拒绝（见 lock.go）。
+	declared lockPresence
+}
+
+// lockPresence 是「锁键是否真的写在 YAML 里」的记录。
+//
+// parsed=false 表示这份 Config 不是从 YAML 解析出来的（例如有人在代码里直接
+// 拼结构体）—— 那就没有「策略产物」可言，锁不能从它派生。
+type lockPresence struct {
+	parsed         bool
+	fillTiming     bool
+	slippageRate   bool
+	commissionRate bool
 }
 
 // ExpressionYAML maps 1:1 to expression.ExpressionStrategyConfig. It is
@@ -91,6 +111,13 @@ type BacktestConfig struct {
 	StartDate      string  `yaml:"start_date"`
 	EndDate        string  `yaml:"end_date"`
 	InitialCapital float64 `yaml:"initial_capital"`
+	// FillTiming 是成交时点口径（next_open / same_close）的**声明**。
+	//
+	// 它是锁定块三键之一（V-40.P2）：core 的闸门要求声明值等于本次 run
+	// 实际生效值，而这份声明必须写在策略产物（YAML）里、人能审阅 ——
+	// 生成器把它显式写出来，下游只从 YAML 读，不在出网前补默认值。
+	// 空值 = 没声明，DeriveLock 会 fail-closed 并点名 backtest.fill_timing。
+	FillTiming     string  `yaml:"fill_timing"`
 	CommissionRate float64 `yaml:"commission_rate"`
 	SlippageRate   float64 `yaml:"slippage_rate"`
 	RebalanceFreq  string  `yaml:"rebalance_frequency"`
@@ -190,6 +217,10 @@ func (g *Generator) intentToConfig(i *intent.Intent) Config {
 			StartDate:      "2020-01-01",
 			EndDate:        "2024-01-01",
 			InitialCapital: 1000000,
+			// 成交时点口径：把 core 的默认口径**写成一份可见的声明**，而不是
+			// 让它留在「请求没写所以引擎自己默认」的状态里。锁要成立，声明值
+			// 必须等于本次 run 实际生效值，而实际生效值就取自这里。
+			FillTiming:     string(contracts.DefaultFillTiming),
 			CommissionRate: fees.DefaultCommissionRate, // S7-P1-4: was 0.00025 (stale, diverged from fees.DefaultCommissionRate=0.0003)
 			SlippageRate:   fees.DefaultSlippageRate,   // S7-P1-4: YAML slippage_rate is the backtest assumption; source it from fees.DefaultSlippageRate（contracts v0.14.0 起 = FixedSlippageRate = 0.1%）
 			RebalanceFreq:  "daily",
@@ -527,6 +558,8 @@ func (g *Generator) configToYAML(config Config) string {
 	b.WriteString(fmt.Sprintf("%sstart_date: %s\n", indent, config.Backtest.StartDate))
 	b.WriteString(fmt.Sprintf("%send_date: %s\n", indent, config.Backtest.EndDate))
 	b.WriteString(fmt.Sprintf("%sinitial_capital: %.0f\n", indent, config.Backtest.InitialCapital))
+	// fill_timing 必须写在 YAML 里：它是锁定块三键之一，声明面就是策略产物本身。
+	b.WriteString(fmt.Sprintf("%sfill_timing: %s\n", indent, config.Backtest.FillTiming))
 	b.WriteString(fmt.Sprintf("%scommission_rate: %.5f\n", indent, config.Backtest.CommissionRate))
 	// S7-P1-4 (D5): %.5f, not %.3f — %.3f 会把 0.0003 截成 "0.000"（佣金口径）。
 	b.WriteString(fmt.Sprintf("%sslippage_rate: %.5f\n", indent, config.Backtest.SlippageRate))

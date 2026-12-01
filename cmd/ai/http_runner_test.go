@@ -116,6 +116,47 @@ func TestHTTPBacktestRunner_WithoutDeclaredCapitalFailClosed(t *testing.T) {
 	assert.Empty(t, stub.reqs, "缺本金声明时不得向 core 发任何请求")
 }
 
+// declaredLockCtx 是测试里的**显式**锁声明：走的是生产同一条通道（pipeline
+// 从策略 YAML 派生锁后放进 ctx），值由用例给出，不靠任何默认值。
+func declaredLockCtx(locked client.LockedParams) context.Context {
+	return client.WithLockedParams(client.WithInitialCapital(context.Background(), 1_000_000), locked)
+}
+
+// TestHTTPBacktestRunner_CarriesDeclaredLockedParams 钉住锁定块（V-40.P2 · 候选 A）
+// 在这一层的形状：适配器只搬运 ctx 里的声明，出网体里 locked_params 就是它，
+// 且**严格三键**（core 对未知键会 400 locked_params_invalid，指纹不进 wire）。
+func TestHTTPBacktestRunner_CarriesDeclaredLockedParams(t *testing.T) {
+	stub, runner := newRunnerStub(t, runnerCompletedBody)
+
+	_, err := runner.RunBacktestWithParams(
+		declaredLockCtx(client.LockedParams{FillTiming: "same_close", SlippageRate: 0.0005, CommissionRate: 0.0002}),
+		"expression_template", map[string]any{"signal_expr": "cs_rank(close) > 0.8"},
+		[]string{"600000.SH"}, "2026-10-30", "2026-11-13",
+	)
+	require.NoError(t, err)
+	require.Len(t, stub.reqs, 1)
+	locked, ok := stub.reqs[0]["locked_params"].(map[string]any)
+	require.True(t, ok, "声明了锁就必须出现在请求体里：%v", stub.reqs[0])
+	assert.Equal(t, map[string]any{
+		"fill_timing":     "same_close",
+		"slippage_rate":   0.0005,
+		"commission_rate": 0.0002,
+	}, locked, "锁值必须逐项等于声明；未知键会被 core 以 locked_params_invalid 拒")
+}
+
+// TestHTTPBacktestRunner_NoLockWithoutDeclaration：没有任何声明时不得凭空拼一个
+// 锁定块 —— 工具侧（backtest.run 无 YAML）与 pipeline 侧的声明面是两条路，
+// 这一层只搬运，不发明。
+func TestHTTPBacktestRunner_NoLockWithoutDeclaration(t *testing.T) {
+	stub, runner := newRunnerStub(t, runnerCompletedBody)
+
+	_, err := runner.RunBacktest(declaredCapitalCtx(1_000_000), "momentum", []string{"600000.SH"}, "2026-10-30", "2026-11-13")
+	require.NoError(t, err)
+	require.Len(t, stub.reqs, 1)
+	_, hasLock := stub.reqs[0]["locked_params"]
+	assert.False(t, hasLock, "没声明就不许带 locked_params：本层不代填")
+}
+
 // TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore：解析失败必须在
 // 出网前就失败 —— 发出去只会换回一个看不出根因的 invalid。
 func TestHTTPBacktestRunner_ResolutionFailureDoesNotCallCore(t *testing.T) {

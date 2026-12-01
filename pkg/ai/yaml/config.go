@@ -41,6 +41,25 @@ func ParseConfig(yamlStr string) (*Config, error) {
 		return nil, fmt.Errorf("yaml: ParseConfig: %w", err)
 	}
 
+	// 锁键的存在性必须单独取：结构体里 `fill_timing: ""` 与「没有这个键」
+	// 是同一个零值，而「没声明」要 fail-closed（见 lock.go）。
+	var presence struct {
+		Backtest struct {
+			FillTiming     *string  `yaml:"fill_timing"`
+			SlippageRate   *float64 `yaml:"slippage_rate"`
+			CommissionRate *float64 `yaml:"commission_rate"`
+		} `yaml:"backtest"`
+	}
+	if err := yamlv3.Unmarshal([]byte(yamlStr), &presence); err != nil {
+		return nil, fmt.Errorf("yaml: ParseConfig: 锁键存在性无法判定: %w", err)
+	}
+	config.declared = lockPresence{
+		parsed:         true,
+		fillTiming:     presence.Backtest.FillTiming != nil,
+		slippageRate:   presence.Backtest.SlippageRate != nil,
+		commissionRate: presence.Backtest.CommissionRate != nil,
+	}
+
 	// Validate required top-level section.
 	if config.Strategy.Name == "" && config.Strategy.Type == "" && config.Strategy.Description == "" {
 		return nil, fmt.Errorf("yaml: ParseConfig: missing required section: strategy")

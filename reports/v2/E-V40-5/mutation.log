@@ -1,0 +1,73 @@
+E-V40-5 · 锁定口径的声明面（候选 A：YAML 即策略产物）
+================================================================
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/yaml -run 'TestDeriveLock_|TestLockDeclaration_|TestGenerator_WritesFillTimingDeclaration' -v
+    go test ./pkg/ai/pipeline -run 'TestPipeline_(BacktestCarriesYAMLLock|MissingFillTimingBlocksBeforeRequest|LockDriftRejectedAtCreation|LockDriftAllowsNewStrategyVersion)' -v
+    go test ./cmd/ai -run 'TestHTTPBacktestRunner_(CarriesDeclaredLockedParams|NoLockWithoutDeclaration)' -v
+
+口径（两条硬约束）
+    ① 声明必须与策略产物绑定：YAML 里的三值只是入口，下发的是派生出的锁，带
+       Fingerprint = H(策略版本 ⊕ 三值)，策略版本 = H(strategy + strategy_params)。
+       同版本异指纹 ⇒ 创建期 locked_params_drift，零请求。
+    ② 缺 fill_timing 不许补默认：DeriveLock 直接拒并点名 backtest.fill_timing，
+       一个请求都不发；生成器把口径**写在 YAML 里**（可见声明），不是事后兜底。
+
+实测（2026-12-01，agent 仓本次提交）
+    yaml：缺 fill_timing（slippage/commission 齐全）⇒ ErrLockDeclarationMissing 且
+    错误含 "backtest.fill_timing"、不含已声明键；补齐后能派生。缺费率同理。
+    未知口径 close ⇒ 点名字段与两个合法值。只改锁值 ⇒ 策略版本不变、指纹变；
+    改策略内容 ⇒ 版本与指纹一起变。代码里拼的 Config 不能派生锁。
+    Verify 复算：改指纹或改值沿用旧指纹 ⇒ ErrLockFingerprintMismatch。
+    生成器输出含 fill_timing，往返解析后可派生完整锁。
+    pipeline：出网锁逐项等于 YAML 声明（same_close / 0.0005 / 0.0002），且
+    Result.Lock 的指纹等于同一产物重新派生的结果；缺 fill_timing ⇒ StageFailed、
+    零请求、Result.Lock 为 nil；同名字同内容只改 fill_timing ⇒
+    errors.Is(err, client.ErrLockedParamsDrift) 且请求数仍为 1；策略内容变了
+    （新版本）⇒ 允许新口径，两次请求各自携带自己的声明。
+    cmd/ai：ctx 声明的锁被原样搬进 locked_params（严格三键），无声明时请求体
+    里没有 locked_params（本层不代填）。
+
+破坏验证（逐条改坏 → 跑 → 逐字节还原）
+
+M1 缺 fill_timing 补默认（lock.go：`case !cfg.declared.fillTiming:` 改为
+   `fillTiming = string(contracts.DefaultFillTiming)`）
+    go test ./pkg/ai/yaml -run TestDeriveLock_RequiresExplicitFillTiming
+    --- FAIL: TestDeriveLock_RequiresExplicitFillTiming
+        lock_test.go:46: An error is expected but got nil.
+    go test ./pkg/ai/pipeline -run TestPipeline_MissingFillTimingBlocksBeforeRequest
+    --- FAIL: TestPipeline_MissingFillTimingBlocksBeforeRequest
+        lock_declaration_test.go:103: An error is expected but got nil.
+    ⇒ 还原后两条复绿。
+
+M2 指纹不覆盖锁值（lock.go：派生时只喂 `StrategyVersion: version`）
+    go test ./pkg/ai/yaml -run TestDeriveLock_FingerprintChains
+    --- FAIL: TestDeriveLock_FingerprintChainsStrategyVersionAndValues
+        lock_test.go:96: Should not be: "445a2b9c...82fd"
+        Messages: 锁值变了指纹必须跟着变 —— 否则 drift 闸门拿到的是一份假身份
+    go test ./pkg/ai/pipeline -run TestPipeline_LockDriftRejectedAtCreation
+    --- FAIL: TestPipeline_LockDriftRejectedAtCreation
+        Received unexpected error: 平台配置错误（yaml.LockDeclaration.Verify）：
+        指纹与策略版本/锁定值不一致……
+    ⇒ 还原后复绿。
+
+M3 去掉创建期 drift 闸门（pipeline.go：`bindLock` 直接 `return nil`）
+    go test ./pkg/ai/pipeline -run TestPipeline_LockDriftRejectedAtCreation
+    --- FAIL: TestPipeline_LockDriftRejectedAtCreation
+        lock_declaration_test.go:127: An error is expected but got nil.
+    ⇒ 还原后复绿（同版本同锁不误报、异锁必拒）。
+
+M4 适配器丢掉 ctx 锁声明（http_runner.go：删掉 LockedParamsFromContext 分支）
+    go test ./cmd/ai -run TestHTTPBacktestRunner_CarriesDeclaredLockedParams
+    --- FAIL: TestHTTPBacktestRunner_CarriesDeclaredLockedParams
+        http_runner_test.go:139: Should be true
+        Messages: 声明了锁就必须出现在请求体里：map[end_date:2026-11-13
+        initial_capital:1e+06 ... strategy_params:map[signal_expr:...]]
+    ⇒ 还原后复绿。
+
+未覆盖（如实登记）
+    - 指纹不从 wire 下发：core 的 locked_params 是严格三键，多一个键会被
+      400 locked_params_invalid（core `cmd/analysis/backtest_locked_params_test.go`
+      的未知键用例），所以指纹只留在 agent 侧记录（Result.Lock / 实验 params）。
+    - 跨进程的绑定（换实例后同版本异锁）：本轮只做进程内绑定（pipeline 实例
+      按 (run, 策略版本) 记录）。跨进程要持久化绑定表，落点在 core/存储，未建。

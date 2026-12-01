@@ -266,6 +266,38 @@ func validateInitialCapital(capital float64) error {
 		ErrInitialCapitalInvalid)
 }
 
+// ── 锁定口径（locked_params）──────────────────────────────────────────
+
+type lockedParamsContextKey struct{}
+
+// WithLockedParams 把本次运行**派生自策略产物**的锁定口径放进 ctx。
+//
+// 与 WithInitialCapital 同一形状、同一理由：真正认识锁的是 pipeline（它解析
+// 策略 YAML 并派生锁），而下游端口（contracts.BacktestRunner /
+// pipeline.StrategyParamsRunner）是跨仓冻结的签名，装不下这个块。
+//
+// 只该有一个调用点：pipeline 在创建期派生完锁之后。不要在装配期或每个调用点
+// 各拼一份 —— 那样「锁的来源」就又散开了。
+func WithLockedParams(ctx context.Context, locked LockedParams) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, lockedParamsContextKey{}, locked)
+}
+
+// LockedParamsFromContext 读出本次运行声明的锁定口径；没有声明时 ok=false。
+//
+// 适配器（HTTPBacktestRunner）把它原样搬进 BacktestRequest.LockedParams，
+// 不在本函数里补默认值 —— 「没声明」必须一路传到出网口，由调用方决定拒还是
+// 明确地不带锁（本仓 pipeline 选择在派生失败时**根本不发请求**）。
+func LockedParamsFromContext(ctx context.Context) (LockedParams, bool) {
+	if ctx == nil {
+		return LockedParams{}, false
+	}
+	locked, ok := ctx.Value(lockedParamsContextKey{}).(LockedParams)
+	return locked, ok
+}
+
 // BacktestRequest 是 POST /api/backtest 的请求体。
 //
 // 字段名逐条对齐 core 的 `contracts.BacktestRequest`（`tellurion:docs/openapi.yaml`

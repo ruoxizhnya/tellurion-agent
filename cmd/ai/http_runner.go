@@ -102,6 +102,14 @@ func (r *HTTPBacktestRunner) run(
 	// 没声明时这里拿到 0，client.RunBacktest 会在出网前拒绝并点名缺什么 ——
 	// 工具侧（backtest.run 直接调这个适配器）没有 YAML，走的就是这条 fail-closed。
 	initialCapital, _ := client.InitialCapitalFromContext(ctx)
+	// 锁定口径（V-40.P2 · 候选 A）：工具侧走显式参数（技能声明），pipeline 侧
+	// 走 ctx 声明通道（它从策略 YAML 派生锁）。两条路都不在这里补默认值：
+	// 都没有就是 nil，请求照发、core 会以 400 params_unlocked 拒绝。
+	if locked == nil {
+		if declared, ok := client.LockedParamsFromContext(ctx); ok {
+			locked = &declared
+		}
+	}
 	req := client.BacktestRequest{
 		Strategy:       strategyName,
 		StockPool:      pool,

@@ -430,6 +430,17 @@ func seedLocalModule(t *testing.T, buildDir string) {
 	require.NoError(t, os.WriteFile(filepath.Join(sub, "lib.go"), []byte("package localmod\n\n// V exists only to be imported by the probe strategy.\nconst V = 1\n"), 0o644))
 }
 
+// resolvedForRunBacktest 把一份带完整锁定声明的 YAML 解析成 runBacktest 的入参。
+//
+// runBacktest 要求锁定口径必须从策略产物派生（V-40 · 候选 A），所以测试也不能
+// 手拼一份 ResolvedStrategy 绕过产物 —— 那就等于把「锁」变成一句自述。
+func resolvedForRunBacktest(t *testing.T, name string) *yamlgen.ResolvedStrategy {
+	t.Helper()
+	resolved, err := yamlgen.ResolveExpression(expressionYAMLForTest(name))
+	require.NoError(t, err)
+	return resolved
+}
+
 func TestPipeline_runBacktest(t *testing.T) {
 	p := NewPipeline()
 	result := p.StartJob("test")
@@ -444,15 +455,14 @@ func TestPipeline_runBacktest(t *testing.T) {
 		StrategyName: "test_strategy",
 		Universe:     "csi300",
 	}
-	resolved := &yamlgen.ResolvedStrategy{
-		Label: i.StrategyName, RunName: yamlgen.RunStrategyName,
-		Params: map[string]any{"signal_expr": "close > 1"},
-	}
+	resolved := resolvedForRunBacktest(t, uniqueYAMLName(t))
 
 	btResult, err := p.runBacktest(context.Background(), resolved, parseUniverse(i.Universe), "2022-01-01", "2024-01-01", runner, result)
 	require.NoError(t, err)
 	assert.NotNil(t, btResult)
 	assert.Equal(t, 5, btResult.TotalTrades)
+	require.NotNil(t, result.Lock, "回测这一步必须已经有一份派生自策略产物的锁")
+	assert.NotEmpty(t, result.Lock.Fingerprint)
 }
 
 func TestPipeline_runBacktest_WithError(t *testing.T) {
@@ -464,7 +474,7 @@ func TestPipeline_runBacktest_WithError(t *testing.T) {
 		StrategyName: "test_strategy",
 		Universe:     "csi300",
 	}
-	resolved := &yamlgen.ResolvedStrategy{Label: i.StrategyName, RunName: yamlgen.RunStrategyName}
+	resolved := resolvedForRunBacktest(t, uniqueYAMLName(t))
 
 	btResult, err := p.runBacktest(context.Background(), resolved, parseUniverse(i.Universe), "2022-01-01", "2024-01-01", runner, result)
 	assert.Error(t, err)
@@ -480,7 +490,7 @@ func TestPipeline_runBacktest_NilRunner(t *testing.T) {
 		StrategyName: "test_strategy",
 		Universe:     "csi300",
 	}
-	resolved := &yamlgen.ResolvedStrategy{Label: i.StrategyName, RunName: yamlgen.RunStrategyName}
+	resolved := resolvedForRunBacktest(t, uniqueYAMLName(t))
 
 	// The actual pipeline code doesn't check for nil runner before calling
 	// This test documents that behavior - it will panic
@@ -777,6 +787,10 @@ func expressionYAMLForTest(name string) string {
   name: %s
   type: expression
   description: test expression strategy for ExecuteFromYAML
+backtest:
+  fill_timing: next_open
+  slippage_rate: 0.001
+  commission_rate: 0.0003
 expression:
   signal:
     expression: "cs_rank(close) > 0.8"
@@ -858,6 +872,10 @@ func expressionYAMLWith(name, expr string) string {
 	return fmt.Sprintf(`strategy:
   name: %s
   type: expression
+backtest:
+  fill_timing: next_open
+  slippage_rate: 0.001
+  commission_rate: 0.0003
 expression:
   signal:
     expression: "%s"

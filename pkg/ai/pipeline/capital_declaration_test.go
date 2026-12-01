@@ -58,8 +58,12 @@ func (r *capitalRecordingRunner) last() (float64, bool) {
 
 // capitalYAML 是一份带显式本金声明的表达式策略 YAML。
 // initialCapital 为空串时**不写** backtest.initial_capital（用于「没声明」那一腿）。
+//
+// 锁定口径三键（V-40 · 候选 A）是另一条独立声明：它们缺了 pipeline 会在创建期
+// fail-closed，本用例只关心本金，所以照常写全，避免两条闸门互相掩盖。
 func capitalYAML(name, initialCapital string) string {
-	backtest := "backtest:\n  start_date: \"2024-01-01\"\n  end_date: \"2024-06-01\"\n"
+	backtest := "backtest:\n  start_date: \"2024-01-01\"\n  end_date: \"2024-06-01\"\n" +
+		"  fill_timing: next_open\n  slippage_rate: 0.001\n  commission_rate: 0.0003\n"
 	if initialCapital != "" {
 		backtest += "  initial_capital: " + initialCapital + "\n"
 	}

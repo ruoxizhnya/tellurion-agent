@@ -17,6 +17,7 @@ import (
 	"github.com/ruoxizhnya/tellurion-contracts/engine"
 	"tellurion-agent/pkg/ai"
 	"tellurion-agent/pkg/ai/client"
+	"tellurion-agent/pkg/ai/diag"
 	"tellurion-agent/pkg/ai/intent"
 	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
@@ -49,6 +50,9 @@ type Result struct {
 	BuildError     string                 `json:"build_error,omitempty"`
 	BacktestResult *domain.BacktestResult `json:"backtest_result,omitempty"`
 	BacktestError  string                 `json:"backtest_error,omitempty"`
+	// Lock 是本次运行**实际下发**的锁定声明：由策略产物派生（三值），并带
+	// 策略版本与指纹。创建期派生一次、之后只读 —— 出网时不再有机会改它。
+	Lock *yamlgen.LockDeclaration `json:"lock,omitempty"`
 	// Degraded 记录这次尝试里各环节的降级/未启用状态（intent / expression /
 	// code_artifact / causal）。v2 口径：模型挂了可以继续跑，但「用的是规则结果」
 	// 必须可见 —— 留空等于把降级伪装成正常。expression 记的是「意图能否落成
@@ -252,6 +256,12 @@ type Pipeline struct {
 	// 链路照跑 —— 观测设施不该拖垮被观测的东西。
 	expSink ExperimentSink
 	jobs    sync.Map // jobID -> *Result
+	// lockBindings 记录本进程内「(run, 策略版本) → 锁指纹」的绑定（见 bindLock）。
+	//
+	// 锁一旦随策略产物声明，就与该版本的产物绑死：同一策略版本出现第二份锁，
+	// 说明有人改了 YAML 的 backtest 段 —— 那是 drift，必须在出网之前拒掉。
+	// 用 sync.Map 而不是普通 map：pipeline 实例在探索循环里被复用，且可能并发。
+	lockBindings sync.Map
 	// buildDir is the working directory passed to `go build` when
 	// validating AI-generated strategy code. It must point at the
 	// project root (the directory containing go.mod) so that imports
@@ -465,6 +475,16 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	}
 	p.log(result, fmt.Sprintf("Strategy resolved: label=%s run_as=%s", resolved.Label, resolved.RunName))
 
+	// 创建期：从策略产物派生锁并绑定指纹（V-40 · 候选 A）。
+	//
+	// 派生失败（缺 fill_timing 等）⇒ 不发请求；同一策略版本已经绑定过另一份锁
+	// ⇒ drift，同样在这里拒。两件事都发生在「这次尝试被创建的时候」，而不是
+	// 等 core 用 400 告诉我们对不上。
+	if err := p.declareLock(ctx, resolved, result); err != nil {
+		p.fail(result, StageRegister, fmt.Sprintf("Lock declaration failed: %v", err))
+		return err
+	}
+
 	// 回测区间/universe 既是回测输入，也是参数向量的一部分 —— 回放时要知道
 	// 「在哪个区间、哪批票上试的」。提到 Stage 5 之外算，日志和回测共用同一份。
 	startDate, endDate := cfg.Backtest.StartDate, cfg.Backtest.EndDate
@@ -645,6 +665,12 @@ func (p *Pipeline) ExecuteFromYAML(ctx context.Context, yamlStr string, runner B
 	resolved, config, err := p.resolveStrategy(yamlStr)
 	if err != nil {
 		p.fail(result, StageRegister, fmt.Sprintf("Strategy resolution failed: %v", err))
+		return result, err
+	}
+
+	// 创建期派生锁（与 Execute 同一条闸门）：缺声明 / 同版本异锁都不发请求。
+	if err := p.declareLock(ctx, resolved, result); err != nil {
+		p.fail(result, StageRegister, fmt.Sprintf("Lock declaration failed: %v", err))
 		return result, err
 	}
 
@@ -832,6 +858,25 @@ func (p *Pipeline) runBacktest(
 	// 由 client 在出网前拒绝并点名缺什么。
 	ctx = client.WithInitialCapital(ctx, declaredInitialCapital(resolved))
 
+	// 锁（V-40.P2 · 候选 A）：正常路径在创建期已经派生并绑定（见 declareLock）。
+	// 直接调用本函数的调用方（测试 / 未来的窄入口）没有走创建期时，这里补一次
+	// **同一条派生闸门** —— 仍然是「从策略产物派生」，不是补默认值。
+	if result.Lock == nil {
+		if err := p.declareLock(ctx, resolved, result); err != nil {
+			result.BacktestError = err.Error()
+			return nil, err
+		}
+	}
+	if err := result.Lock.Verify(); err != nil {
+		result.BacktestError = err.Error()
+		return nil, err
+	}
+	ctx = client.WithLockedParams(ctx, client.LockedParams{
+		FillTiming:     result.Lock.FillTiming,
+		SlippageRate:   result.Lock.SlippageRate,
+		CommissionRate: result.Lock.CommissionRate,
+	})
+
 	var (
 		btResult *domain.BacktestResult
 		err      error
@@ -860,6 +905,56 @@ func declaredInitialCapital(resolved *yamlgen.ResolvedStrategy) float64 {
 		return 0
 	}
 	return resolved.Config.Backtest.InitialCapital
+}
+
+// declareLock 是锁定口径的**唯一创建点**：从策略产物派生一份带指纹的锁，
+// 校验它自洽，再把它绑定到「(本轮 run, 策略版本)」上并记进结果。
+//
+// 为什么必须在这里而不是出网前顺手拼一份：锁是这次尝试的测量口径声明，
+// 派生失败时我们**一个请求都不该发**；而同一策略版本被声明了第二份口径，
+// 说明有人改了策略 YAML 的 backtest 段 —— 那是 drift，得在创建期拒掉，
+// 不能让它静默生效、事后再靠数字对不上才发现。
+func (p *Pipeline) declareLock(ctx context.Context, resolved *yamlgen.ResolvedStrategy, result *Result) error {
+	lock, err := yamlgen.DeriveLock(resolved)
+	if err != nil {
+		return err
+	}
+	if err := lock.Verify(); err != nil {
+		return err
+	}
+	if err := p.bindLock(ctx, lock); err != nil {
+		return err
+	}
+	result.Lock = lock
+	p.log(result, fmt.Sprintf(
+		"Lock declared from strategy artifact: fill_timing=%s slippage_rate=%g commission_rate=%g strategy_version=%s fingerprint=%s",
+		lock.FillTiming, lock.SlippageRate, lock.CommissionRate, lock.StrategyVersion, lock.Fingerprint))
+	return nil
+}
+
+// bindLock 记录「(本轮 run, 策略版本) → 锁指纹」的绑定，并在冲突时按 drift 拒绝。
+//
+// 冲突的定义很窄：**同一轮 run 内、同一个策略版本**出现了两份不同的锁。
+// 只改锁值（fill_timing / 费率）而策略内容不变，正好落在这里 —— 那正是
+// 「有人改了 YAML、锁指纹就变」的情形。策略内容变了的（版本也变），是新策略，
+// 允许新口径；不同 run 之间的口径变化不归这里管，各自记录指纹即可归因。
+func (p *Pipeline) bindLock(ctx context.Context, lock *yamlgen.LockDeclaration) error {
+	scope := ExperimentContextFrom(ctx).RunID
+	key := scope + "\x00" + lock.StrategyVersion
+	if existing, loaded := p.lockBindings.LoadOrStore(key, lock.Fingerprint); loaded {
+		bound, _ := existing.(string)
+		if bound != lock.Fingerprint {
+			return diag.WithCause(diag.OwnerPlatform, "pipeline.bindLock",
+				fmt.Sprintf("策略版本 %s 的锁定口径", lock.StrategyVersion),
+				fmt.Sprintf("同一策略版本出现了第二份锁：已绑定指纹 %s，本次 %s"+
+					"（fill_timing=%s，slippage_rate=%g，commission_rate=%g）—— 策略 YAML 的 backtest 段被改过",
+					bound, lock.Fingerprint, lock.FillTiming, lock.SlippageRate, lock.CommissionRate),
+				"把口径改回去；若确实要换口径，让它成为新的策略版本（先改策略内容/参数）再跑 —— "+
+					"同一策略版本上的锁必须恒定，不能被静默替换",
+				client.ErrLockedParamsDrift)
+		}
+	}
+	return nil
 }
 
 // recordBacktestOutcome 把一次回测结果收进 pipeline（OBS-01）。
@@ -947,6 +1042,17 @@ func (p *Pipeline) recordWhatWasTried(ctx context.Context, id int64, result *Res
 	}
 	if cfg.Expression.Signal.MinStrength > 0 {
 		params["min_strength"] = cfg.Expression.Signal.MinStrength
+	}
+	// 锁的身份随实验一起落账：这条尝试用的是哪份口径、哪个策略版本，
+	// 事后要能逐项对回来（指纹覆盖「策略版本 ⊕ 三值」）。
+	if result.Lock != nil {
+		params["strategy_version"] = result.Lock.StrategyVersion
+		params["lock_fingerprint"] = result.Lock.Fingerprint
+		params["locked_params"] = map[string]any{
+			"fill_timing":     result.Lock.FillTiming,
+			"slippage_rate":   result.Lock.SlippageRate,
+			"commission_rate": result.Lock.CommissionRate,
+		}
 	}
 
 	if err := p.expSink.UpdateExperiment(ctx, id, aistore.ExperimentUpdate{
