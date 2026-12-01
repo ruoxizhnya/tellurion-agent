@@ -1,9 +1,13 @@
 package loop
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
+	"strings"
+	"time"
 
+	"tellurion-agent/pkg/ai/memory"
 	"tellurion-agent/pkg/ai/search"
 )
 
@@ -119,4 +123,106 @@ func sampleUniform(space *search.SearchSpace, rng *rand.Rand) map[string]any {
 		}
 	}
 	return out
+}
+
+// ─── V-41 P5 · 跨轮次记忆 ──────────────────────────────────────────────
+
+// MemoryRecall 是经验库的召回面。*memory.Store 满足它。
+type MemoryRecall interface {
+	Recall(ctx context.Context, q memory.Query) (memory.RecallResult, error)
+}
+
+// MemoryAttribution 是「哪条记忆影响了哪个决策」的写入面。
+// *memory.Store 满足它。
+type MemoryAttribution interface {
+	RecordDecision(ctx context.Context, d memory.Decision) error
+}
+
+// MemoryProposer 给任意 Proposer 套上经验召回：记忆只影响「理由」与归因，
+// 不直接改参数。
+//
+// 为什么不让记忆改参数：参数是搜索算法按本轮观测推的，跨轮次的旧经验改它，
+// 就等于让上一轮的市场状态替这一轮做决定。记忆的正确用途是提示「这个方向
+// 以前成/败在哪」，由人（或下一轮的搜索）去消化。
+type MemoryProposer struct {
+	ctx    context.Context
+	inner  Proposer
+	recall MemoryRecall
+	regime string
+	now    func() time.Time
+}
+
+// NewMemoryProposer 包装内层提议者。regime 为空表示不限市场状态。
+func NewMemoryProposer(ctx context.Context, inner Proposer, recall MemoryRecall, regime string) *MemoryProposer {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return &MemoryProposer{ctx: ctx, inner: inner, recall: recall, regime: regime, now: time.Now}
+}
+
+// WithClock 替换时钟（测试用）。
+func (p *MemoryProposer) WithClock(f func() time.Time) *MemoryProposer {
+	p.now = f
+	return p
+}
+
+// Suggest 先拿内层提议，再按 regime 召回经验并写进理由与 MemoryRefs。
+//
+// 读不到经验时**降级为无记忆**并写明原因，不阻塞探索：经验库是增益，不是
+// 依赖。但降级必须留痕 —— 静默的无记忆与「真的没有相关经验」看起来一样，
+// 事后就无法判断这轮是「没用上」还是「读不到」。
+func (p *MemoryProposer) Suggest(observed []Observation) Suggestion {
+	sug := p.inner.Suggest(observed)
+	if p.recall == nil {
+		sug.MemoryNote = "经验库未接入"
+		sug.Hypothesis = mergeHypothesis(sug.Hypothesis, sug.MemoryNote)
+		return sug
+	}
+
+	res, err := p.recall.Recall(p.ctx, memory.Query{Regime: p.regime, Now: p.now()})
+	if err != nil {
+		sug.MemoryNote = fmt.Sprintf("经验库读取失败（%v），降级为无记忆", err)
+		sug.Hypothesis = mergeHypothesis(sug.Hypothesis, sug.MemoryNote)
+		return sug
+	}
+
+	notes := make([]string, 0, 4)
+	if len(res.Expired) > 0 {
+		notes = append(notes, fmt.Sprintf("%d 条经验已过期，未采用", len(res.Expired)))
+	}
+	if len(res.Conflicts) > 0 {
+		// 矛盾不解决、也不藏：两条都带出来，点名说「别单取最新」。
+		notes = append(notes, fmt.Sprintf("%d 组经验互相矛盾（同一主张下成功与失败并存），需人工裁定，不得单取最新",
+			len(res.Conflicts)))
+	}
+	if len(res.Entries) == 0 {
+		if len(notes) == 0 {
+			notes = append(notes, "没有可用经验")
+		}
+		sug.MemoryNote = strings.Join(notes, "；")
+		sug.Hypothesis = mergeHypothesis(sug.Hypothesis, "记忆: "+sug.MemoryNote)
+		return sug
+	}
+
+	// 引用全部可用条目：矛盾时也把双方都带上，让下游看见冲突全貌。
+	sug.MemoryRefs = make([]string, 0, len(res.Entries))
+	explanations := make([]string, 0, 3)
+	for i, e := range res.Entries {
+		sug.MemoryRefs = append(sug.MemoryRefs, e.ID)
+		if i < 3 {
+			explanations = append(explanations, fmt.Sprintf("[%s] %s", e.Outcome, e.Explanation))
+		}
+	}
+	notes = append([]string{fmt.Sprintf("记忆 %d 条：%s", len(res.Entries), strings.Join(explanations, "；"))}, notes...)
+	sug.MemoryNote = strings.Join(notes, "；")
+	sug.Hypothesis = mergeHypothesis(sug.Hypothesis, "记忆: "+sug.MemoryNote)
+	return sug
+}
+
+// mergeHypothesis 把记忆说明并进假设。假设是要落库的，记忆影响过它就得留痕。
+func mergeHypothesis(hypothesis, note string) string {
+	if hypothesis == "" {
+		return note
+	}
+	return hypothesis + " | " + note
 }

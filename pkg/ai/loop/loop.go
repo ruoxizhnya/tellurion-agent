@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	"tellurion-agent/pkg/ai/debate"
+	"tellurion-agent/pkg/ai/memory"
 	"tellurion-agent/pkg/ai/pipeline"
 	"tellurion-agent/pkg/ai/validation"
 	"tellurion-agent/pkg/aistore"
@@ -57,6 +59,12 @@ type Suggestion struct {
 	// Hypothesis 说清「为什么试这个」。只有参数没有理由，回放时就讲不成
 	// 故事 —— 而「为什么转到下一步」正是 P1-1c 要的东西。
 	Hypothesis string
+	// MemoryRefs 是这次提议引用的经验条目（V-41 P5）。空 = 没用到记忆。
+	// 控制器按它落「哪条记忆影响了哪个决策」的归属。
+	MemoryRefs []string
+	// MemoryNote 说明记忆这次怎么用的：召回了什么、过期/矛盾有没有、
+	// 读不到时为什么降级。它进 Hypothesis 也进决策记录。
+	MemoryNote string
 }
 
 // StopReason 说明一轮探索为什么停下。
@@ -88,6 +96,10 @@ type Attempt struct {
 	// 只有跑出回测结果的尝试才有 —— 失败的尝试没有可被证伪的东西。
 	// 质疑清单和概率都在这里，观察页直接拿去展示，不必再算一遍。
 	Verdict *validation.Verdict `json:"verdict,omitempty"`
+
+	// MemoryRefs 是这次尝试的提议所引用的经验（V-41 P5）。
+	// 它与 Verdict 一样是「可解释性证据」：回看一行实验就知道当时记住了什么。
+	MemoryRefs []string `json:"memory_refs,omitempty"`
 }
 
 // RunResult 是一轮探索的结果。
@@ -98,6 +110,11 @@ type RunResult struct {
 	// 其「最优」的可信度完全不同。
 	Stopped StopReason
 	Best    *Attempt // 没有一次成功时为 nil
+	// Admission 记录本轮是否过了交易委员会的证据门槛（V-41 P3）。
+	//
+	// 没给辩论结论时它是 Skipped=true —— 「这次没门槛」本身必须可见，
+	// 不能靠不写字段来暗示。
+	Admission *Admission `json:"admission,omitempty"`
 }
 
 // Config 是一轮探索的配置。
@@ -124,6 +141,13 @@ type Config struct {
 	// 名单取的，这些对整轮探索都一样。所以由调用方（handler）给一次，
 	// 而不是控制器自己猜。留空 = 偏差维未评估（会在质疑清单里明说）。
 	Bias validation.BiasInput
+
+	// Debate 是本轮方向对应的交易委员会结论（V-41 P3 的证据门槛）。
+	//
+	// nil = 本轮没有委员会结论，门槛未启用（Admission.Skipped 会如实记下）。
+	// 给了就必须过：没证据、角色越界、有未解分歧、或结论为反对，一律拒绝
+	// 开跑 —— 门槛是「不许跑」而不是「跑了给个提示」。
+	Debate *debate.Conclusion
 
 	// OnAttempt 在每次尝试结束后调用（P1-3）。成功失败都会调。
 	//
@@ -159,6 +183,11 @@ type Controller struct {
 	// counter 是本轮已落库计数的来源。nil = 只用内存 seq（未连库的测试形态）。
 	// 生产装配必须接上，否则重启后的多重检验校正会把分母算小。
 	counter TrialCounter
+	// memory 是记忆归因账本（V-41 P5）。nil = 不做归因。
+	//
+	// 接上后，每次提议用到经验就必须留下「哪条记忆影响了哪个决策」——
+	// 记不进去就拒绝继续：用了记忆却不留归属，等于事后讲不清为什么这么试。
+	memory MemoryAttribution
 
 	mu      sync.Mutex
 	stopped bool
@@ -176,6 +205,12 @@ func NewController(runner TryRunner, proposer Proposer, backtest pipeline.Backte
 // WithTrialCounter 接上持久化计数来源（nil 合法，回退到内存 seq）。
 func (c *Controller) WithTrialCounter(counter TrialCounter) *Controller {
 	c.counter = counter
+	return c
+}
+
+// WithMemory 接上记忆归因账本（V-41 P5）。nil 合法 = 不记归因。
+func (c *Controller) WithMemory(m MemoryAttribution) *Controller {
+	c.memory = m
 	return c
 }
 
@@ -263,6 +298,15 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 	}
 
 	out := &RunResult{RunID: cfg.RunID, Stopped: StopExhausted}
+	// V-41 P3：先过委员会证据门槛，再决定跑不跑。
+	//
+	// 判定放在任何一次尝试之前：门槛没过的方向一次都不该试 —— 「先跑几次
+	// 看看」本身就是用算力投票，而不是用证据。
+	adm := DebateGate{}.Admit(cfg.Debate)
+	out.Admission = &adm
+	if !adm.Passed {
+		return out, &GateRejection{Topic: cfg.Description, Reasons: adm.Reasons}
+	}
 	// 「试了多少次」从库里重新读一遍，而不是从 0 开始数。进程重启后 seq 会
 	// 归零，但实验行还在 —— 拿内存 seq 当分母会把多重检验校正算得过于乐观。
 	// 读失败就拒绝开跑：宁可这一轮不跑，也不拿一个偏小的分母去评显著性。
@@ -296,6 +340,20 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		}
 
 		sug := c.proposer.Suggest(observed)
+		// V-41 P5：把这次提议用到的经验记成一条「决策」，让「哪条记忆影响了
+		// 哪个决策」可反查。记不进去就停 —— 用了记忆却不留归属，事后无法解释。
+		decisionID := fmt.Sprintf("%s#%d", cfg.RunID, seq)
+		if c.memory != nil && len(sug.MemoryRefs) > 0 {
+			if err := c.memory.RecordDecision(ctx, memory.Decision{
+				ID:       decisionID,
+				RunID:    cfg.RunID,
+				Seq:      seq,
+				EntryIDs: sug.MemoryRefs,
+				Summary:  sug.MemoryNote,
+			}); err != nil {
+				return nil, fmt.Errorf("记录记忆归因失败（决策 %s）：%w", decisionID, err)
+			}
+		}
 		// G2：人类指方向只影响「从下一条开始」的尝试。并进描述（告诉底座）
 		// 与假设（落到 ai.experiments 行），已经跑完的尝试不重算。
 		description, hypothesis := c.applyDirections(cfg.Description, sug.Hypothesis)
@@ -329,6 +387,7 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 			Hypothesis: hypothesis,
 			Result:     res,
 			Err:        err,
+			MemoryRefs: sug.MemoryRefs,
 		}
 		if res != nil {
 			a.ExperimentID = res.ExperimentID
