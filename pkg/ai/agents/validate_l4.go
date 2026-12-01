@@ -79,6 +79,22 @@ type BacktestRunner interface {
 	RunBacktest(ctx context.Context, formula string, stockPool []string, startDate, endDate string) (BacktestMetrics, error)
 }
 
+// LockedBacktestRunner 是 BacktestRunner 的带锁扩展（V-40.P2 校验腿）。
+//
+// 校验回测必须带 `locked_params`（core 不带就 400 `params_unlocked`）。
+// 只实现 BacktestRunner 的执行体发不出锁，L4 会 fail-closed 拒绝，而不是
+// 发一个裸请求去换固定 400 —— 那等于把 agent 自己的自检回路关掉。
+type LockedBacktestRunner interface {
+	BacktestRunner
+	RunBacktestWithLockedParams(
+		ctx context.Context,
+		formula string,
+		stockPool []string,
+		startDate, endDate string,
+		locked client.LockedParams,
+	) (BacktestMetrics, error)
+}
+
 // BacktestMetrics is the L4-relevant subset of domain.BacktestResult.
 // Kept narrow so mocks are trivial.
 type BacktestMetrics struct {
@@ -110,12 +126,40 @@ func (r *httpBacktestRunner) RunBacktest(ctx context.Context, formula string, st
 	if err != nil {
 		return BacktestMetrics{}, err
 	}
+	return backtestMetricsFromOutcome(outcome)
+}
+
+// RunBacktestWithLockedParams 是 L4 实际走的路径：锁值来自被校验对象的声明，
+// 逐项原样下发，本层不补默认值。
+func (r *httpBacktestRunner) RunBacktestWithLockedParams(
+	ctx context.Context,
+	formula string,
+	stockPool []string,
+	startDate, endDate string,
+	locked client.LockedParams,
+) (BacktestMetrics, error) {
+	outcome, err := r.c.RunBacktest(ctx, client.BacktestRequest{
+		Strategy:     formula,
+		StockPool:    stockPool,
+		StartDate:    startDate,
+		EndDate:      endDate,
+		LockedParams: &locked,
+	})
+	if err != nil {
+		return BacktestMetrics{}, err
+	}
+	return backtestMetricsFromOutcome(outcome)
+}
+
+// backtestMetricsFromOutcome 把「拿到了响应」的结果解成 L4 指标。
+//
+// invalid 不是故障，但 L4 这个通道只有 (metrics, error) 两个位置：把它塞成
+// 「成功 + 零指标」会让 walk-forward 把一个无效窗口当成「夏普正好为 0 的正常窗口」
+// 打分。所以这里报错中止（runErr 是粘性的，整段搜索停下来）。
+// 代价如实登记：要做「逐窗口的 invalid 仍可解释地参与评分」得动 BacktestRunner
+// 接口，那超出本单 ④（BacktestMetrics 只做最小解包适配）。
+func backtestMetricsFromOutcome(outcome *client.BacktestOutcome) (BacktestMetrics, error) {
 	if !outcome.Succeeded() {
-		// invalid 不是故障，但 L4 这个通道只有 (metrics, error) 两个位置：
-		// 把它塞成「成功 + 零指标」会让 walk-forward 把一个无效窗口当成「夏普正好为 0 的正常窗口」打分。
-		// 所以这里报错中止（runErr 是粘性的，整段搜索停下来）。
-		// 代价如实登记：要做「逐窗口的 invalid 仍可解释地参与评分」得动 BacktestRunner 接口，
-		// 那超出本单 ④（BacktestMetrics 只做最小解包适配）。
 		return BacktestMetrics{}, fmt.Errorf(
 			"backtest 判为无效（status=%s, invalid_reasons=%v）", outcome.Status, outcome.InvalidReasons())
 	}
@@ -168,8 +212,19 @@ func applyL4Defaults(cfg L4Config) L4Config {
 //
 // Result fields populated on out (when err == nil):
 //   - ISSharpe, OOSSharpe, SharpeGap, Robustness, OverfitRisk
-func (a *ValidateAgent) runWalkForward(ctx context.Context, formula string, cfg L4Config) (out L4WalkForwardOutcome, err error) {
+func (a *ValidateAgent) runWalkForward(ctx context.Context, formula string, cfg L4Config, locked *client.LockedParams) (out L4WalkForwardOutcome, err error) {
 	cfg = applyL4Defaults(cfg)
+
+	// V-40.P2：L4 的每个窗口都是一次真实回测，必须带锁。锁只能来自被校验
+	// 对象的声明（validateL4 已解析好传进来），本函数不代填。
+	if locked == nil {
+		return out, fmt.Errorf("L4 walk-forward 没有锁定声明：无法在带锁口径下校验（V-40.P2）")
+	}
+	lockedRunner, ok := a.btRunner.(LockedBacktestRunner)
+	if !ok {
+		return out, fmt.Errorf(
+			"BacktestRunner %T 不支持 RunBacktestWithLockedParams：带锁口径无法下发，拒绝执行（V-40.P2）", a.btRunner)
+	}
 
 	// Convert date ranges to integer day counts. WalkForwardValidator
 	// is index-based; we map [0..totalDays] to [ISStart..OOSEnd].
@@ -201,7 +256,6 @@ func (a *ValidateAgent) runWalkForward(ctx context.Context, formula string, cfg 
 	// returns. Returning zero Metrics on a failed window is benign:
 	// the validator will still aggregate it, but we'll check runErr
 	// and discard the result.
-	runner := a.btRunner
 	stockPool := cfg.StockPool
 	dateAt := func(idx int) string {
 		return isStart.AddDate(0, 0, idx).Format("2006-01-02")
@@ -213,7 +267,7 @@ func (a *ValidateAgent) runWalkForward(ctx context.Context, formula string, cfg 
 		}
 		startDate := dateAt(startIdx)
 		endDate := dateAt(endIdx)
-		bm, e := runner.RunBacktest(ctx, formula, stockPool, startDate, endDate)
+		bm, e := lockedRunner.RunBacktestWithLockedParams(ctx, formula, stockPool, startDate, endDate, *locked)
 		if e != nil {
 			runErr = fmt.Errorf("backtest %s..%s failed: %w", startDate, endDate, e)
 			return search.Metrics{}

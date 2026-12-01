@@ -2,8 +2,10 @@ package agents
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/ruoxizhnya/tellurion-kit/statistics"
 	"tellurion-agent/pkg/ai/client"
@@ -63,6 +65,25 @@ type ValidationResult struct {
 	Robustness  float64 `json:"robustness,omitempty"`
 	OverfitRisk string  `json:"overfit_risk,omitempty"`
 	WindowCount int     `json:"window_count,omitempty"`
+
+	// V-40.P2 校验腿：回测锁定口径的判定。
+	//
+	// LockStatus 三值：
+	//   - LockStatusLocked：声明齐全，请求真的带上了 locked_params；
+	//   - LockStatusUnverifiable：声明缺失/不合规（或 core 拒了这份锁）——
+	//     **没有发请求**，结论进 LockIssues + Errors，不是工具错误；
+	//   - LockStatusDrift：core 报声明值与实际生效值不一致，不可重试。
+	//
+	// 空串表示本次校验没有走到需要回测的层级。LockedParams 是实际下发的锁
+	// （取值逐项来自被校验对象的声明），供报告与复现使用。
+	LockStatus   string               `json:"lock_status,omitempty"`
+	LockedParams *client.LockedParams `json:"locked_params,omitempty"`
+	LockIssues   []string             `json:"lock_issues,omitempty"`
+
+	// lockedDeclaration 是「被校验对象的声明」本身（策略产物 /
+	// skill.SkillSpec.LockedParams）。不导出、不上 wire：它是本次校验的输入，
+	// 结论落在 LockStatus / LockIssues / LockedParams 上。
+	lockedDeclaration map[string]interface{}
 }
 
 // ValidateAgent validates factor hypotheses through multiple levels.
@@ -193,12 +214,27 @@ func (a *ValidateAgent) l4Config() L4Config {
 }
 
 // Validate runs validation at the specified level.
+//
+// 没有锁定声明（nil）就走 ValidateWithDeclaration 的「无法校验」分支：
+// L3/L4 的回测请求**不会发出**，而不是发一个裸请求去换 core 的 400
+// `params_unlocked`。要真跑回测校验，用 ValidateWithDeclaration。
 func (a *ValidateAgent) Validate(ctx context.Context, formula string, level ValidationLevel) (*ValidationResult, error) {
+	return a.ValidateWithDeclaration(ctx, formula, level, nil)
+}
+
+// ValidateWithDeclaration 是带锁定声明的校验入口（V-40.P2 校验腿）。
+//
+// declaration 是**被校验对象自己的声明**（策略产物 / `skill.SkillSpec.LockedParams`），
+// 不是本包的默认值：校验器替策略编一份锁，等于把「锁定」降级成自述，也会把
+// 「策略没声明测量口径」这个事实藏起来。声明里缺键、取值不合规 ⇒ 不发请求，
+// 结论按 LockStatusUnverifiable 进报告（点名缺哪几个键）。
+func (a *ValidateAgent) ValidateWithDeclaration(ctx context.Context, formula string, level ValidationLevel, declaration map[string]interface{}) (*ValidationResult, error) {
 	result := &ValidationResult{
-		Level:    level,
-		Formula:  formula,
-		Errors:   []string{},
-		Warnings: []string{},
+		Level:             level,
+		Formula:           formula,
+		Errors:            []string{},
+		Warnings:          []string{},
+		lockedDeclaration: declaration,
 	}
 
 	// L1: Syntax validation
@@ -359,19 +395,50 @@ func (a *ValidateAgent) validateL3(ctx context.Context, result *ValidationResult
 		return nil
 	}
 
+	// V-40.P2：锁值只能来自被校验对象的声明。声明不完整 ⇒ 不发请求（发出去
+	// 只会换回 400 params_unlocked / locked_params_invalid，把「策略没声明
+	// 测量口径」记成「core 拒绝了一次运行」）。
+	locked, issues := resolveLockDeclaration(result.lockedDeclaration)
+	if len(issues) > 0 {
+		result.LockStatus = LockStatusUnverifiable
+		result.LockIssues = issues
+		result.Errors = append(result.Errors, fmt.Sprintf(
+			"无法校验：策略未声明锁定口径（缺少 %s）—— 未发起回测请求",
+			strings.Join(issues, "、")))
+		return nil
+	}
+	result.LockStatus = LockStatusLocked
+	result.LockedParams = locked
+
 	// Run quick backtest via API.
 	// S7-P0-3 (ODR-043-3): use the configurable A-share stock pool
 	// (defaultStockPool) instead of the former hardcoded US tickers
 	// which could not resolve in the A-share backtest engine.
 	req := client.BacktestRequest{
-		Strategy:  result.Formula,
-		StockPool: a.defaultStockPool,
-		StartDate: "2023-01-01",
-		EndDate:   "2024-01-01",
+		Strategy:     result.Formula,
+		StockPool:    a.defaultStockPool,
+		StartDate:    "2023-01-01",
+		EndDate:      "2024-01-01",
+		LockedParams: locked,
 	}
 
 	outcome, err := a.btClient.RunBacktest(ctx, req)
 	if err != nil {
+		if errors.Is(err, client.ErrLockedParamsDrift) {
+			// 锁被覆盖 / 部署口径漂移：不是「参数写错」，重试只会重复踩线。
+			result.LockStatus = LockStatusDrift
+			result.LockIssues = []string{err.Error()}
+			result.Errors = append(result.Errors, fmt.Sprintf("锁定口径漂移（不可重试）：%v", err))
+			return err
+		}
+		if errors.Is(err, client.ErrLockedParamsMissing) || errors.Is(err, client.ErrLockedParamsInvalid) {
+			// 我们确实带了锁，core 仍判「没锁 / 锁不合规」：这份声明不足以
+			// 构成可校验的锁，结论是「无法校验」而不是一次失败的运行。
+			result.LockStatus = LockStatusUnverifiable
+			result.LockIssues = []string{err.Error()}
+			result.Errors = append(result.Errors, fmt.Sprintf("无法校验：core 拒绝了这份锁定口径：%v", err))
+			return err
+		}
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Backtest failed: %v", err))
 		result.Score = 3.0
 		return err
@@ -411,9 +478,37 @@ func (a *ValidateAgent) validateL4(ctx context.Context, result *ValidationResult
 		return nil
 	}
 
+	// V-40.P2：L3 已经就锁定口径下过结论（无法校验 / 漂移）时不再重跑回测，
+	// 避免用同一个坏口径再打一遍 core，也避免同一条结论在报告里出现两次。
+	switch result.LockStatus {
+	case LockStatusUnverifiable, LockStatusDrift:
+		result.Warnings = append(result.Warnings, fmt.Sprintf(
+			"L4 跳过：锁定口径已在 L3 判定为 %s", result.LockStatus))
+		return nil
+	}
+
+	locked, issues := resolveLockDeclaration(result.lockedDeclaration)
+	if len(issues) > 0 {
+		result.LockStatus = LockStatusUnverifiable
+		result.LockIssues = issues
+		result.Errors = append(result.Errors, fmt.Sprintf(
+			"无法校验：策略未声明锁定口径（缺少 %s）—— 未发起 walk-forward 回测",
+			strings.Join(issues, "、")))
+		return nil
+	}
+	result.LockStatus = LockStatusLocked
+	result.LockedParams = locked
+
 	cfg := a.l4Config()
-	outcome, err := a.runWalkForward(ctx, result.Formula, cfg)
+	outcome, err := a.runWalkForward(ctx, result.Formula, cfg, locked)
 	if err != nil {
+		if errors.Is(err, client.ErrLockedParamsDrift) {
+			// 锁被覆盖 / 配置漂移：分类 drift、不可重试，且不能退化成一条 warning。
+			result.LockStatus = LockStatusDrift
+			result.LockIssues = []string{err.Error()}
+			result.Errors = append(result.Errors, fmt.Sprintf("锁定口径漂移（不可重试）：%v", err))
+			return err
+		}
 		result.Errors = append(result.Errors, fmt.Sprintf("L4 walk-forward failed: %v", err))
 		result.Score = 4.0
 		return err
