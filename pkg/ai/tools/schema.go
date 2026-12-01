@@ -82,6 +82,14 @@ var knownParamTypes = map[string]bool{
 	"bool":     true,
 }
 
+// KnownParamType 报告 t 是否是本包支持的入参类型名。
+//
+// 供复用同一套类型词汇的上层（如 pkg/ai/skill 的技能声明）做**声明期**校验：
+// 复制一份类型清单迟早会与本包漂移，让「声明合法但执行时被判 schema 坏」。
+func KnownParamType(t string) bool {
+	return knownParamTypes[t]
+}
+
 // ValidateArgs 按 Tool 声明的 Parameters 校验一次调用的入参。
 //
 // 遍历顺序固定（先按声明顺序查必有/类型，再按字典序查未知字段），因此同一

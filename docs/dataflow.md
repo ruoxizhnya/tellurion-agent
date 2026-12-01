@@ -99,6 +99,21 @@ POST /api/copilot/generate
 
 审计口径：`ai.mcp_tool_calls` 一行 = 一次尝试（`ok｜error｜denied｜unsupported｜quota_rejected`），只落入参 SHA-256 摘要；**审计写不进去时本次结果不算交付**（`ErrMCPAuditUnavailable`）。
 
+### Skill 契约调用（V-40 / E-V40-2、E-V40-3、E-V40-4）
+
+> 现状：契约是 **agent 内部契约**（`pkg/ai/skill`），不是跨仓 wire —— contracts 无 `SkillSpec`/`SkillRun`，core 回测入口不收 `locked_params`，analytics 无 `SkillReport`。队列宿主在 orch，均挂起（见 `docs/TASKS.md` 的三条 ⏸）。
+
+顺序（每一步的拒绝都写一行 `ai.skill_runs`）：
+
+1. 声明校验 `spec.Validate()`：技能名/版本/执行工具齐全；锁定参数非空键非 nil；输入不含与锁定参数同名项、类型在 `tools` 词表内；产物必须是声明了字段的 object；绑定工具在副作用表里不是 `admin` 级（未登记工具按 fail-closed 就是 admin）。不合格记 `spec_invalid`；
+2. 调用校验 `run.validateAgainst(spec)`：技能名+版本必须与声明一致（版本与结果绑定）、`RunID` 与 `ModelVersion` 必填、输入里出现任何锁定参数键 ⇒ `LockedParamError`（同时可按 `ErrLockedParamOverride` / `ErrInvalidRun` 分类），其余输入走 `tools.ValidateArgs`。不合格记 `rejected`；
+3. 合成入参 = 锁定参数 ⊕ 允许输入；算版本指纹 `BuildRepro`（skill/版本/工具/模型/参数摘要，参数按 JSON 键序规范化）。缺任一坐标 ⇒ `ErrNotReproducible`，不凑哈希；
+4. 经 `tools.Registry.Execute` 执行（可执行载荷闸门 → 入参 schema 闸门 → 工具执行），**不旁路**；失败记 `error`；
+5. 产物 JSON 规整 + 按声明逐字段校验（缺失/null/类型不符/非对象 ⇒ `ErrOutputSchema`，记 `output_invalid`）；
+6. 写审计：`ok` 行带指纹、入参/产物摘要、`tool`、`data_version`、`model_version`；**审计写不进去则结果不算交付**（`ErrSkillAuditUnavailable`）。
+
+审计口径：`ai.skill_runs` 一行 = 一次尝试（`ok｜error｜rejected｜spec_invalid｜output_invalid`），只落摘要与版本坐标；`tool` 是**绑定的执行体**（被拒绝时也记），不是成功调用流水；`data_version` 为空 = 未登记。
+
 ## 3. 失败模式（每一处 fail-closed 都要能指名）
 
 | 失败点 | 症状 | 兜底 |
@@ -114,6 +129,8 @@ POST /api/copilot/generate
 | **MCP 调用越权 / 写工具 / 超限** | `pkg/ai/mcp.Server.CallTool` 在到达工具前拒绝（V-39.P1/P3） | **拒绝而不是降级**：写工具返回 `ErrWriteUnsupported`，越权返回 `ErrCapabilityDenied`，超限返回 `ErrMCPQuotaExceeded`；三种都留一行审计 |
 | **入参不合 Tool 的 schema** | `tools.ValidateArgs` 在 `Registry.Execute` 里拒绝，工具不运行（V-39.P2） | 返回 `ErrInvalidArgs` + 字段名/期望类型/收到类型；不静默丢弃未知字段 |
 | **MCP 审计写不进去** | 本次调用返回 `ErrMCPAuditUnavailable`（V-39.P5） | 不当成「成功且无审计」；工具错误与审计错误一并带出 |
+| **技能调用覆盖锁定参数 / 声明不合法 / 产物缺字段** | `pkg/ai/skill.Host.Invoke` 在到达工具前拒绝，或产物校验判失败（V-40） | **拒绝而不是降级**：锁定参数覆盖 ⇒ `ErrLockedParamOverride`，声明坏 ⇒ `ErrInvalidSpec`，产物坏 ⇒ `ErrOutputSchema`；三类都留一行 `ai.skill_runs`，工具不执行或结果不交付 |
+| **技能缺版本坐标 / 审计写不进去** | `ErrNotReproducible` / `ErrSkillAuditUnavailable`（V-40.P5/P6） | 不凑哈希、不当成「成功且无审计」；结果不交付 |
 | **AI 产物编译通过但没过 promote 闸门** | 链停在 `blocked_reason=promote_gate`，job 终态 `sandbox_rejected` | **不猜策略名、不本地兜底**：坐标由资产服务签发（QT-32-B）后仍不自动放行 —— promote 是人的闸门。资产服务那侧的 resolve/promote 才是判据来源 |
 | **资产服务不可达 / 登记被拒 / 编译作业 failed** | job 终态 `sandbox_rejected`；`build_state` 保留 `passed`（编译确实过了），`blocked_reason` 留空，`build_error` 点名「资产登记失败」+ 上游诊断 | **没有坐标就不算登记成功**：不静默降级成「先跑起来再说」，也不把登记失败伪造成闸门拦下 |
 | **留痕落点没装 / 写不进去** | job 终态 `sandbox_rejected`，错误点名 `chain sink not configured` 或 `ai.generation_chain` | LLM **一次都不调**：宁可这次不做，也不产出一份事后查不到的生成 |
