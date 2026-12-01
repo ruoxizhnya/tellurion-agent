@@ -265,8 +265,19 @@ func (a *ValidateAgent) ValidateWithDeclaration(ctx context.Context, formula str
 }
 
 // ValidateGene validates a FactorGene and updates its metrics.
+//
+// 没有锁定声明（nil）等于「这次 run 没声明测量口径」：level ≥ L3 时会按
+// ValidateWithDeclaration 的「无法校验」分支处理，不会发无锁回测请求。
 func (a *ValidateAgent) ValidateGene(ctx context.Context, gene *gene_pool.FactorGene, level ValidationLevel) (*ValidationResult, error) {
-	result, err := a.Validate(ctx, gene.Formula, level)
+	return a.ValidateGeneWithDeclaration(ctx, gene, level, nil)
+}
+
+// ValidateGeneWithDeclaration 是带锁定声明的基因校验入口（V-40.P2 校验腿）。
+//
+// declaration 来自调用方的 run 级配置（pipeline：`DiscoveryConfig.LockedParams`），
+// 不是本包默认值。
+func (a *ValidateAgent) ValidateGeneWithDeclaration(ctx context.Context, gene *gene_pool.FactorGene, level ValidationLevel, declaration map[string]interface{}) (*ValidationResult, error) {
+	result, err := a.ValidateWithDeclaration(ctx, gene.Formula, level, declaration)
 	if err != nil {
 		return nil, err
 	}

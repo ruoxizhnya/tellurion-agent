@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,6 +26,10 @@ type DiscoveryConfig struct {
 	ValidationLevel    agents.ValidationLevel
 	MinIC              float64
 	BatchSize          int
+	// LockedParams 是 **run 级显式锁定口径**（V-40.P2 校验腿）：L3/L4 校验回测
+	// 要带的 fill_timing / slippage_rate / commission_rate 从这里取。
+	// nil = 这次 run 没配口径：校验器不会代填，L3/L4 判「不可校验」且不计通过。
+	LockedParams map[string]interface{}
 }
 
 // DiscoveryResult holds the results of a discovery run.
@@ -35,6 +40,12 @@ type DiscoveryResult struct {
 	TopFactors []*gene_pool.FactorGene `json:"top_factors"`
 	Errors     []string                `json:"errors,omitempty"`
 	Duration   time.Duration           `json:"duration"`
+	// LockedParams 是本次 run 校验回测实际使用的锁定口径（原样记录
+	// DiscoveryConfig.LockedParams），让「这次校验用的什么口径」可追。
+	// nil 表示这次 run 没有声明口径。
+	LockedParams map[string]interface{} `json:"locked_params,omitempty"`
+	// Unverifiable 是因「锁定口径不可校验」而没通过的策略条数。
+	Unverifiable int `json:"unverifiable,omitempty"`
 }
 
 // NewDiscoveryPipeline creates a new discovery pipeline.
@@ -70,9 +81,14 @@ func (p *DiscoveryPipeline) Run(ctx context.Context, config DiscoveryConfig) (*D
 	mutated := p.mutateFactors(hypotheses, config.MutationsPerFactor)
 
 	// Phase 3: Validate all factors
-	validated, rejected := p.validateFactors(ctx, mutated, config.ValidationLevel, config.MinIC)
+	// 口径随产物落账：本次 run 用的是哪份锁定声明，报告里可追。
+	result.LockedParams = cloneDeclaration(config.LockedParams)
+	validated, rejected, unverifiable, issues := p.validateFactors(
+		ctx, mutated, config.ValidationLevel, config.MinIC, config.LockedParams)
 	result.Validated = validated
 	result.Rejected = rejected
+	result.Unverifiable = unverifiable
+	result.Errors = append(result.Errors, issues...)
 
 	// Phase 4: Save to gene pool
 	if p.factorPool != nil {
@@ -184,15 +200,29 @@ func (p *DiscoveryPipeline) mutateFactors(genes []*gene_pool.FactorGene, mutatio
 }
 
 // validateFactors validates all factors and returns counts.
-func (p *DiscoveryPipeline) validateFactors(ctx context.Context, genes []*gene_pool.FactorGene, level agents.ValidationLevel, minIC float64) (int, int) {
-	validated := 0
-	rejected := 0
+//
+// 闸门语义（V-40.P2 校验腿）：level ≥ L3 的校验必须真的在**带锁口径**下跑完
+// 回测才算通过。LockStatus 不是 locked（没声明口径、声明不全、core 判 drift、
+// 或压根没执行回测）一律 rejected，并把原因写进 issues —— 不许把「不可校验」
+// 当成通过：那等于以「符合口径」的名义把验证阶段关掉。
+func (p *DiscoveryPipeline) validateFactors(ctx context.Context, genes []*gene_pool.FactorGene, level agents.ValidationLevel, minIC float64, declaration map[string]interface{}) (validated, rejected, unverifiable int, issues []string) {
+	requiresBacktest := level >= agents.L3StandardBacktest
 
 	for _, gene := range genes {
-		result, err := p.validateAgent.ValidateGene(ctx, gene, level)
+		result, err := p.validateAgent.ValidateGeneWithDeclaration(ctx, gene, level, declaration)
 		if err != nil {
 			gene.Status = "rejected"
 			rejected++
+			continue
+		}
+
+		if requiresBacktest && result.LockStatus != agents.LockStatusLocked {
+			gene.Status = "rejected"
+			rejected++
+			if result.LockStatus != agents.LockStatusDrift {
+				unverifiable++
+			}
+			issues = append(issues, lockGateMessage(gene.ID, result))
 			continue
 		}
 
@@ -205,7 +235,38 @@ func (p *DiscoveryPipeline) validateFactors(ctx context.Context, genes []*gene_p
 		}
 	}
 
-	return validated, rejected
+	return validated, rejected, unverifiable, issues
+}
+
+// lockGateMessage 把「不可校验 / 漂移」转成报告里可追的一句话：点名缺哪些键，
+// 以及去哪儿配。
+func lockGateMessage(geneID string, result *agents.ValidationResult) string {
+	switch result.LockStatus {
+	case agents.LockStatusDrift:
+		return fmt.Sprintf("策略 %s 校验失败：锁定口径漂移（不可重试）：%s",
+			geneID, strings.Join(result.LockIssues, "；"))
+	case agents.LockStatusUnverifiable:
+		return fmt.Sprintf(
+			"策略 %s 不可校验：锁定口径不完整（%s）—— 在 run 级配置 DiscoveryConfig.LockedParams 里显式声明 fill_timing / slippage_rate / commission_rate",
+			geneID, strings.Join(result.LockIssues, "；"))
+	default:
+		return fmt.Sprintf(
+			"策略 %s 不可校验：level=%d 的校验没有真实执行带锁回测（缺少回测客户端或执行体）—— 装上回测客户端并在 run 级配置 DiscoveryConfig.LockedParams 后才能算通过",
+			geneID, result.Level)
+	}
+}
+
+// cloneDeclaration 复制 run 级声明：产物里的口径不能与调用方共享底层 map
+// （调用方后续改配置不该改写已交付的报告）。
+func cloneDeclaration(declaration map[string]interface{}) map[string]interface{} {
+	if declaration == nil {
+		return nil
+	}
+	out := make(map[string]interface{}, len(declaration))
+	for key, value := range declaration {
+		out[key] = value
+	}
+	return out
 }
 
 // saveToPool saves validated factors to the gene pool.
