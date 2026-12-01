@@ -59,7 +59,7 @@ go test ./cmd/ai/... -race -count=1     # 端点/SSE 这类并发面必带 -race
 
 | 依赖 | 版本 | 说明 |
 |---|---|---|
-| `github.com/ruoxizhnya/tellurion-contracts` | `v0.10.0` | 2026-11-07 发版序列（CT-03 `risk/` / CT-04 `run/` / CT-05 `broker/` 三个新增包），tag 与 `main` 于 2026-11-08 推远端；**本仓 2026-11-08 按裁决 #6 切到 `v0.9.0`**（裁决原文写 `v0.7.0`，按「取最新兼容序列」前移，待主任追认）；**2026-11-12 按实际 `go.mod` 订正为 `v0.10.0`**（`X-AGENTS-DEPENDENCY-TABLE`） |
+| `github.com/ruoxizhnya/tellurion-contracts` | `v0.17.0` | 2026-11-07 发版序列（CT-03 `risk/` / CT-04 `run/` / CT-05 `broker/` 三个新增包），tag 与 `main` 于 2026-11-08 推远端；**本仓 2026-11-08 按裁决 #6 切到 `v0.9.0`**（裁决原文写 `v0.7.0`，按「取最新兼容序列」前移，待主任追认）；**2026-11-12 按实际 `go.mod` 订正为 `v0.10.0`**（`X-AGENTS-DEPENDENCY-TABLE`）；**2026-12-01 依次升到 `v0.14.0`（滑点默认）与 `v0.17.0`（AD-1…AD-11 三态：窗口 `*int`、`sentiment`/`max_drawdown_date` 转指针），按实际 `go.mod` 订正** |
 | `github.com/ruoxizhnya/tellurion-kit` | `v0.5.0` | 2026-10-25 发版（KT-11：`role=service` 的非数字 subject 不再误判 401）；`pkg/aistore` 用 `kit/db` 的迁移机制（QT-17 ①），连接池由调用方持有；**本仓 2026-11-08 由 `v0.1.0` 升到 `v0.1.4`**（裁决 #6），**2026-11-10 随 kit `KT-13` 升到 `v0.2.0`**，**2026-11-12 随 `X-DEP-BUMP-CONSUMERS` 升到 `v0.5.0`** |
 | `github.com/jackc/pgx/v5` | `v5.11.0` | `pkg/aistore` 直连 PG（连接池 / `ErrNoRows` 哨兵，QT-17 ①②）；2026-11-12 随 kit `v0.5.0` 的 MVS 抬升到 `v5.11.0`（消除 GO-2026-5004），`go` directive 同步升到 `1.26.11` |
 

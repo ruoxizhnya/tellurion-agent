@@ -1,0 +1,36 @@
+
+### [M1] 缺省窗口字段代填数字（而不是 nil）
+- 文件：`pkg/ai/tools/builtin/backtest.go`
+- 改动：`	if !ok || v == nil {
+		return nil, nil
+	}` → `	if !ok || v == nil {
+		zero := 0
+		return &zero, nil
+	}`
+- 破坏后：`go test ./pkg/ai/tools/builtin -run TestWalkForwardValidateTool -count=1` EXIT=1；FAIL 行：--- FAIL: TestWalkForwardValidateTool_Execute_HappyPath (0.00s) / --- FAIL: TestWalkForwardValidateTool_Execute_PartialWindow (0.00s) / --- FAIL: TestWalkForwardValidateTool_Execute_InvalidPurgeEmbargo (0.00s) / --- FAIL: TestWalkForwardValidateTool_Execute_InvalidPurgeEmbargo/purge_days_为负 (0.00s)
+- 还原：SHA256 `8bf1221484b2f0a04326bcb32520270d4a6c2a7677173434d83d73843225f607`（改动前）== `8bf1221484b2f0a04326bcb32520270d4a6c2a7677173434d83d73843225f607`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [M2] 显式 0 放行（该 400 的变成照跑）
+- 文件：`pkg/ai/tools/builtin/walkforward_tool.go`
+- 改动：`if trainDays != nil && *trainDays <= 0 {` → `if trainDays != nil && *trainDays < 0 {`
+- 破坏后：`go test ./pkg/ai/tools/builtin -run TestWalkForwardValidateTool_Execute_ZeroTrainDays -count=1` EXIT=1；FAIL 行：--- FAIL: TestWalkForwardValidateTool_Execute_ZeroTrainDays (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/tools/builtin	0.057s / FAIL
+- 还原：SHA256 `5a5f0d1ad076b9d76670e609724fd7787cc2aa0077d45e971bccd87e186656a4`（改动前）== `5a5f0d1ad076b9d76670e609724fd7787cc2aa0077d45e971bccd87e186656a4`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [M3] 未计算的 sentiment 也落成 0（nil 折成中性）
+- 文件：`pkg/ai/tools/builtin/market_regime_tool.go`
+- 改动：``json:"sentiment,omitempty"`` → ``json:"sentiment"``
+- 破坏后：`go test ./pkg/ai/tools/builtin -run TestGetMarketRegimeTool_SentimentTriState -count=1` EXIT=1；FAIL 行：--- FAIL: TestGetMarketRegimeTool_SentimentTriState (0.00s) / --- FAIL: TestGetMarketRegimeTool_SentimentTriState/未计算_⇒_键省略 (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/tools/builtin	0.056s
+- 还原：SHA256 `3b889ae37d9675fec067089ed50c5f226c67111805ef62669d6e8e261fdbba13`（改动前）== `3b889ae37d9675fec067089ed50c5f226c67111805ef62669d6e8e261fdbba13`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）
+
+### [M4] 缺 max_drawdown_date 时折成零时刻
+- 文件：`pkg/ai/client/backtest_client.go`
+- 改动：`	var maxDD *time.Time
+	if r.MaxDrawdownDate != "" {` → `	zero := time.Time{}
+	maxDD := &zero
+	if r.MaxDrawdownDate != "" {`
+- 破坏后：`go test ./pkg/ai/client -run TestRunBacktest_MissingMaxDrawdownDateStaysNil -count=1` EXIT=1；FAIL 行：--- FAIL: TestRunBacktest_MissingMaxDrawdownDateStaysNil (0.00s) / FAIL / FAIL	tellurion-agent/pkg/ai/client	0.056s / FAIL
+- 还原：SHA256 `c70c2c0569da86611176f9c78bbba5d4f17f9d455496a2f1744f0e6f8b09f579`（改动前）== `c70c2c0569da86611176f9c78bbba5d4f17f9d455496a2f1744f0e6f8b09f579`（还原后），逐字节一致
+- 还原后：同用例 EXIT=0（PASS）

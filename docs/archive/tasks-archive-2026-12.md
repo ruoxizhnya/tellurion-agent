@@ -26,10 +26,31 @@ period: 2026-12
 | `V-41 · I-V41.P1/P2`（E-V41-1） | 辩论角色越界拒绝 + 无证据论点不计票、分歧结构化 | 2026-12-01 | `9e5c174` | [E-V41-1](../../reports/v2/E-V41-1/mutation.log) |
 | `V-41 · I-V41.P3`（E-V41-2） | loop 证据门槛：未过门槛拒绝开跑并给理由 | 2026-12-01 | `9e5c174` | [E-V41-2](../../reports/v2/E-V41-2/mutation.log) |
 | `V-41 · I-V41.P4/P5`（E-V41-3） | 经验库 provenance + 过期/矛盾检出 + 决策归因 | 2026-12-01 | `9e5c174` | [E-V41-3](../../reports/v2/E-V41-3/mutation.log) |
+| contracts `v0.17.0` 三态迁移 | 窗口 `int→*int`、`Sentiment`/`MaxDrawdownDate` 转指针，nil 不折成 0 | 2026-12-01 | 见提交 | [mutation.log](../../reports/v2/v017-contracts-migration.log) |
 
 ---
 
 ## 2026-12-01 收口
+
+### contracts `v0.17.0` 三态迁移（AD-1…AD-11）✅ 2026-12-01
+
+> 档 3（实现）· 来源：contracts `CHANGELOG v0.17.0` 与 `docs/API.md` §5.11 的逐字段 wire 影响表
+
+- **① 目标**：跟随契约把「没填」与「填了 0」在 agent 侧分开——窗口参数不再代填默认值掩盖「用户没填」；`sentiment` / `max_drawdown_date` 的 nil 不再折成 0 / 零时刻。
+- **② 上下文**：本仓 pin 原为 `v0.14.0`，跨 v0.15/v0.16 到 v0.17.0；agent 的同步回测 DTO 没有 `risk_free_rate` 字段，窗口参数只经 `walk_forward_validate` 工具 → `WalkForwardRequest` 一条路径下发。
+- **③ 要求**：① 四个窗口字段 `int → *int`，未提供 ⇒ `nil`（线上 `null`，域类型无 `omitempty`），显式 0/负数照旧在工具层拒绝；`step_days` 仅在给了 `test_days` 时跟随其值（保持不重叠窗口）；② `MarketRegime.Sentiment` 三态透传（nil 未计算 / 0 中性），产物 JSON 在 nil 时省略键；③ `BacktestResult.MaxDrawdownDate` 转指针，响应缺键 ⇒ nil，摘要渲染为空串；④ `internal/conformance` 随语料实跑，不假设「语料变了就自动过」。
+- **④ 约束与非目标**：不新增 `risk_free_rate` 字段（agent 无发送路径，新增属于功能而非迁移）；不改 contracts；不动 db-schema。
+- **⑤ 验收**：`TestWalkForwardValidateTool_Execute`（缺省 ⇒ 三个 nil）/ `_PartialWindow`（只给 test ⇒ step 跟随、train 仍 nil）/ `_ZeroTrainDays`（显式 0 拒）/ `TestRunWalkForward_WindowParamsTriState`（null / 0 / 数字三态逐键）/ `TestGetMarketRegimeTool_SentimentTriState`（键省略 / 0 / 0.42）/ `TestRiskClient_DetectRegime_SentimentTriState`（响应侧同三态）/ `TestRunBacktest_MissingMaxDrawdownDateStaysNil`（缺键 ⇒ nil）；四条破坏验证（缺省代填数字 / 显式 0 放行 / sentiment 去 omitempty / 缺日期折零时刻）在临时副本改坏即红、逐字节还原复绿，见 `reports/v2/v017-contracts-migration.log`；全量 `go build ./... && go vet ./... && go test ./... -count=1 -p 1` 退出 0，`gofmt -l .` 为空，`internal/conformance` 对 v0.17.0 语料实跑通过。
+- **⑥ 边界**：`risk_free_rate` 在 agent 侧**不存在发送路径**——`pkg/ai/client.BacktestRequest` 无该字段，`core` 用引擎默认口径。因此「nil = 未提供」是现状且唯一可能；若将来 UI/入口暴露该参数，必须用 `*float64` 并禁止 `> 0` 判空（否则显式 0% 会被当成「没填」）。`validate_l4.go` 的 `MinTrainDays/MinTestDays` 是本仓进程内验证器的配置（`int`，0 = 用默认 252/63），**不是 wire 字段**，故本轮不动。
+
+- **施工记录（2026-12-01）**：
+  - `pkg/ai/tools/builtin/backtest.go`：新增 `optionalIntPtr`（缺省返回 nil，不代填），与 `optionalInt` 的三态差异写在注释里。
+  - `pkg/ai/tools/builtin/walkforward_tool.go`：窗口参数改指针、校验只在非 nil 时做、`step_days` 随 `test_days`。
+  - `pkg/ai/tools/builtin/market_regime_tool.go`：结果 `Sentiment *float64` + `omitempty`。
+  - `pkg/ai/tools/builtin/summarize_tool.go`：`formatDatePtr`，nil ⇒ 空串。
+  - `pkg/ai/client/backtest_client.go`：`max_drawdown_date` 缺键 ⇒ nil（不折零时刻）。
+  - 测试：`walkforward_tool_test` / `walkforward_client_test`（新增三态 wire 用例 + `iptr`）/ `risk_client_test`（新增三态响应用例 + `f64`）/ `market_regime_tool_test`（三态 JSON 用例 + `f64ptr`）/ `summarize_tool_test` / `backtest_client_test` / `http_runner_test`（`intPtr`）。
+  - 断言逐条判断：窗口缺省断言从「250/60/60」改为「nil」是**契约变更**（旧断言钉住了代填默认值这一掩盖）；`min_train_days` 从 `0` 改为 `null` 也是契约变更（无 `omitempty`）；`max_drawdown_date` 断言加 nil 分支是**实现跟着类型走**；未发现「实现本来错、被契约暴露」的情况。
 
 ### V-41 · 交易委员会 agent 腿（`I-V41.P1/P2/P4/P5` + `P3`）✅ 2026-12-01
 
