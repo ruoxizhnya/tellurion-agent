@@ -70,10 +70,23 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `lookback_max` | int | 否 | `250` | 上界；`<=lookback_min` 时取 250。**带 `start_date`/`end_date` 时还会按该窗口实际可用的 bar 数收敛**（见下） |
 | `seed` | int64 | 否 | 墙上时钟 | 提议器随机种子；实际使用值在响应 / 状态 / 日志回显 |
 | `proposer` | string | 否 | `tpe` | 仅 `tpe` / `mcts`；其他值 400 |
+| `start_date` / `end_date` | string | 否 | YAML 默认 | 回测区间（`YYYY-MM-DD`），必须成对给出 |
+| `stock_pool` | string[] | 否 | 空 | 显式票池；给了就不再解析 universe 别名 |
+| `protocol_ref` | object | 否 | 空 | V3.0 M0：`{protocol_id, version, content_hash}` 协议三元组。给出时按**冻结协议**重放（见下） |
+
+**协议化研究（V3.0 M0-01）**：给出 `protocol_ref` 时，启动前从 orchestration 读回 `ResearchProtocol`、从 data 读回 `UniverseSpec`，并逐项校验：
+
+- `content_hash` 必须与已登记协议一致；不一致 → `409`（点名 `content_hash`）；协议/宇宙不存在 → `404`；
+- 请求的 `start_date` / `end_date` / `stock_pool` / `lookback_min` / `lookback_max` 只允许与冻结值一致（票池按集合逐项相等），任何覆盖 → `400` 并点名字段；
+- `max_tries` 超过 `trial_budget.max_trials`（按 attempt 计数）→ `409` `trial_budget_exhausted`；
+- 每次尝试向 orchestration 登记一次 replay（幂等键 `run_id#seq`），返回的 `trial_id` 写进该次尝试的 `research_context`；登记失败则该次尝试失败可见（`error` 带服务端原文），不伪造坐标；
+- 读面/受理无凭证时 `401`（fail-closed，**无 loopback 匿名例外**）；协议读面未装配（`research_service.url` 为空）时带 `protocol_ref` 的请求 `503`。
+
+不带 `protocol_ref` 的请求是 `legacy/unfrozen`：行为不变，但每次尝试的 `research_context` 写 `registration_mode=legacy_unfrozen`、`protocol_ref=null`、`trial_id=null`，不可晋级。
 
 **lookback 上界派生（EXPLORE-LOOKBACK-BAR-BOUND）**：带显式区间时，`lookback_max` 取 `min(请求上界, 窗口可用 bar 数 - 1)`。`1` 是默认信号模板的最小 bar 余量（`ts_pct_change(close,N)` 需 `N+1` 根）；窗口连最小 lookback（5）都支撑不了时 400，不启动一轮注定 `zero_trades` 的探索。bar 数取自 tellurion-data 的 `GET /api/v1/trading/calendar`（与成分股读取同一条匿名只读通道）。不传区间时沿用 5..250（YAML 默认区间远超 250 根）。
 
-响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。
+响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>, "registration_mode": "<retrospective_replay|legacy_unfrozen>", "evidence_eligibility": "research_only"}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。协议轮次另带 `protocol_ref` / `wfa_plan` / `purge_embargo` / `trial_budget`，这几项都取自冻结协议，不是请求值。
 错误：`400`（JSON 非法 / 未知 proposer / 窗口过短 / `lookback_min` 超过派生上界 / `description` 疑似非 UTF-8 编码或已被错误转码 —— 后者在启动前拒绝，错误信息点名编码问题并要求以 UTF-8 重发）；`503`（窗口 bar 数读面未装配或读取失败 —— 不静默退回 250）。
 
 **`GET /api/explore/runs/{runID}`** — 响应 `200` `ExploreStatusResponse`：
@@ -88,7 +101,9 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `seed` | int64 | 本轮实际种子 |
 | `proposer` | string | 本轮提议器 |
 
-`AttemptView`：`seq`(int) / `num_trials`(int) / `hypothesis`(string) / `params`(object) / `experiment_id`(int64) / `sharpe`(float) / `ok`(bool) / `error`(string, 仅失败) / `verdict`(object, 仅成功尝试；失败为 null)。`num_trials` 是统计维实际使用的累计尝试数（含持久化基数），与进程内 `seq` 不同：重启后 `seq` 归零，`num_trials` 不会。
+`AttemptView`：`seq`(int) / `num_trials`(int) / `hypothesis`(string) / `params`(object) / `experiment_id`(int64) / `sharpe`(float) / `ok`(bool) / `error`(string, 仅失败) / `verdict`(object, 仅成功尝试；失败为 null) / `research_context`(object, V3.0 M0；见下)。`num_trials` 是统计维实际使用的累计尝试数（含持久化基数），与进程内 `seq` 不同：重启后 `seq` 归零，`num_trials` 不会。
+
+`research_context`（`registration_mode` / `evidence_eligibility` / `protocol_ref` / `trial_id`）只作坐标，不承载结论。协议轮次为 `retrospective_replay` + 非 null 的 `protocol_ref`/`trial_id`；legacy 轮次为 `legacy_unfrozen` + `protocol_ref=null`/`trial_id=null`。该对象同时写进每次 experiment 的 `params.research_context`；写回失败时该次尝试判失败，并记 `params.degraded.research_context=failed`。
 错误：`404` `run not found`。
 
 **`GET /api/explore/runs/{runID}/stream`** — SSE；`progress` 的 payload 与上面的快照**同 JSON 形状**，跑完推一帧 `complete`；`404` 同快照端点。断线只停推，不取消 run。

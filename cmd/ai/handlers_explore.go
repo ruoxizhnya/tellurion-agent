@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"tellurion-agent/pkg/ai/intent"
 	"tellurion-agent/pkg/ai/loop"
 	"tellurion-agent/pkg/ai/pipeline"
+	"tellurion-agent/pkg/ai/research"
 	"tellurion-agent/pkg/ai/search"
 	"tellurion-agent/pkg/ai/validation"
 	yamlgen "tellurion-agent/pkg/ai/yaml"
@@ -131,6 +133,11 @@ type ExploreHandler struct {
 	// 因为「没有委员会」不等于「没有意见」。
 	committee loop.Committee
 
+	// research 是协议化研究（V3.0 M0-01）的读面与 replay 受理面。
+	// nil = 未装配：无 protocol_ref 的 legacy 请求照旧；带 protocol_ref 的
+	// 请求直接 503（没有协议账就无从校验冻结点，不得按请求值裸跑）。
+	research researchSource
+
 	mu   sync.Mutex
 	runs map[string]*exploreRun
 }
@@ -143,6 +150,17 @@ type reviewPendingSource interface {
 // exploreMarkSink 是 G4 标记的写入面。*aistore.Store 满足它。
 type exploreMarkSink interface {
 	InsertExploreMark(ctx context.Context, m aistore.ExploreMark) (aistore.ExploreMark, error)
+}
+
+// researchSource 是 V3.0 M0-01 的协议读面 + replay 受理面。
+//
+// *client.ResearchClient 满足它；测试注入 httptest 驱动的真客户端，或直接
+// 注入替身。凭证由客户端自己按 ctx/服务 token 解析，handler 只负责把入站
+// JWT 放进 ctx —— 无凭证时客户端 fail-closed，handler 映射成 401。
+type researchSource interface {
+	GetProtocol(ctx context.Context, ref research.ProtocolRef) (*research.Protocol, error)
+	GetUniverse(ctx context.Context, ref research.ProtocolRef) (*research.Universe, error)
+	SubmitReplay(ctx context.Context, ref research.ProtocolRef, idempotencyKey string) (*client.Trial, error)
 }
 
 // biasInput 组装这一轮的偏差维输入（P2-4）。
@@ -204,6 +222,12 @@ type StartExploreRequest struct {
 	// StockPool 是调用方显式给的票池（个股代码）。给了它就不再解析 universe
 	// 别名 —— 用于 `all` 这类没有成分读面的 universe。
 	StockPool []string `json:"stock_pool"`
+	// ProtocolRef 可选（V3.0 M0-01）：给出时按**冻结协议**重放。
+	//
+	// 提供后：日期 / 票池 / 回测窗口 / max_tries 都取协议值；请求里的同名字段
+	// 只允许与冻结值一致，不一致即 400（不是「以请求为准」）。不提供时是
+	// legacy/unfrozen：保持既有行为，但本轮不具晋级资格。
+	ProtocolRef *research.ProtocolRef `json:"protocol_ref"`
 }
 
 // AttemptView 是一次尝试的对外视图。
@@ -226,6 +250,9 @@ type AttemptView struct {
 	// Degraded 是这次尝试各环节的降级状态（intent / expression / code_artifact / causal）。
 	// v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见。
 	Degraded aistore.Degradation `json:"degraded,omitempty"`
+
+	// ResearchContext 是这次尝试的研究坐标（M0-01）；nil = 未启用。
+	ResearchContext *research.Context `json:"research_context,omitempty"`
 }
 
 // ExploreStatusResponse 是一轮探索的实时状态。
@@ -241,6 +268,9 @@ type ExploreStatusResponse struct {
 	// Seed / Proposer 是这一轮的可复现坐标（DBT-18）。
 	Seed     int64  `json:"seed"`
 	Proposer string `json:"proposer"`
+	// ResearchContext 是每次尝试的协议化研究坐标（M0-01）；legacy 轮次
+	// 也带 registration_mode=legacy_unfrozen，不写成「已冻结」。
+	ResearchContext *research.Context `json:"research_context,omitempty"`
 }
 
 // NewExploreHandler 构造探索处理器。
@@ -262,6 +292,75 @@ func NewExploreHandler(p loop.TryRunner, runner pipeline.BacktestRunner) *Explor
 func (h *ExploreHandler) WithCommittee(c loop.Committee) *ExploreHandler {
 	h.committee = c
 	return h
+}
+
+// WithResearch 装配协议化研究读面（V3.0 M0-01）。
+//
+// nil 合法 = 显式声明未装配：无 protocol_ref 的 legacy 请求照旧，带
+// protocol_ref 的请求 503 —— 没有协议账就没有冻结点可校验，宁可拒绝。
+func (h *ExploreHandler) WithResearch(src researchSource) *ExploreHandler {
+	h.research = src
+	return h
+}
+
+// errResearchUnwired 是「protocol_ref 请求遇到未装配读面」的哨兵（→ 503）。
+var errResearchUnwired = errors.New("探索服务未装配协议化研究读面：拒绝按请求值裸跑（无协议账可校验冻结值）")
+
+// resolveResearchPlan 读回协议与 universe，把请求与冻结值逐项对账。
+//
+// 任何一步失败都在启动前拒绝：协议不存在 / hash 不一致 / 请求覆盖冻结字段 /
+// 超 trial 预算，都不是「先跑起来再说」的东西。
+func (h *ExploreHandler) resolveResearchPlan(ctx context.Context, req StartExploreRequest) (*research.Plan, error) {
+	if h.research == nil {
+		return nil, errResearchUnwired
+	}
+	ref := *req.ProtocolRef
+	proto, err := h.research.GetProtocol(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	universe, err := h.research.GetUniverse(ctx, proto.UniverseRef)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := research.BuildPlan(proto, universe)
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.CheckOverrides(research.Overrides{
+		StartDate:   req.StartDate,
+		EndDate:     req.EndDate,
+		StockPool:   req.StockPool,
+		LookbackMin: req.LookbackMin,
+		LookbackMax: req.LookbackMax,
+		MaxTries:    req.MaxTries,
+	}); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+// researchFailureStatus 把 research 错误映射成 HTTP 状态码。
+//
+// 映射不是「一律 500」：调用方要能区分「协议不存在」「hash 不对」「无凭证」
+// 与「请求覆盖了冻结值」，否则只能一遍遍重试同一个坏引用。
+func researchFailureStatus(err error) int {
+	switch {
+	case errors.Is(err, errResearchUnwired):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, client.ErrResearchNoCredentials):
+		return http.StatusUnauthorized
+	case errors.Is(err, client.ErrResearchNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, client.ErrResearchHashMismatch):
+		return http.StatusConflict
+	case errors.Is(err, research.ErrTrialBudgetExhausted):
+		return http.StatusConflict
+	case errors.Is(err, research.ErrFrozenOverride), errors.Is(err, research.ErrProtocolInvalid):
+		return http.StatusBadRequest
+	default:
+		return http.StatusBadGateway
+	}
 }
 
 // RegisterExploreRoutes 注册探索路由。
@@ -287,13 +386,15 @@ func (h *ExploreHandler) RegisterExploreRoutes(router *gin.RouterGroup) {
 //
 // 探索用的 pipeline 实例**必须带上实验日志落点** —— 否则这一路的尝试一行
 // 都不会记，而「试了多少次」正是过拟合检测唯一依赖的数字。
-func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, sink pipeline.ExperimentSink, windowBars windowBarsSource) {
+func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, sink pipeline.ExperimentSink, windowBars windowBarsSource, researchSrc researchSource) {
 	var opts []pipeline.PipelineOption
 	if sink != nil {
 		opts = append(opts, pipeline.WithExperimentSink(sink))
 	}
 	handler := NewExploreHandler(buildPipeline(sink, opts...), runner)
 	handler.windowBars = windowBars
+	// M0-01：协议读面由装配根注入；nil = 未装配（legacy 照旧，protocol_ref 503）。
+	handler.research = researchSrc
 	// 实验日志落点若同时能写裁决（*aistore.Store 满足），就把裁决
 	// 也接上；不满足就只记日志不记裁决。main.go 里 aiStore 在初始化失败时
 	// 进程已退出，sink 只可能是非 nil 的 *aistore.Store。
@@ -347,30 +448,56 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		httpserver.Error(c, http.StatusBadRequest, err)
 		return
 	}
-	if req.MaxTries <= 0 {
-		req.MaxTries = 20
-	}
-	startDate, endDate, err := normalizeDateRange(req.StartDate, req.EndDate)
-	if err != nil {
-		httpserver.Error(c, http.StatusBadRequest, err)
-		return
-	}
-	pool, err := normalizeStockPool(req.StockPool)
-	if err != nil {
-		httpserver.Error(c, http.StatusBadRequest, err)
-		return
-	}
-	lbMin, lbMax := req.LookbackMin, req.LookbackMax
-	if lbMin <= 0 {
-		lbMin = minLookbackDays
-	}
-	if lbMax <= lbMin {
-		lbMax = defaultLookbackMax
+	// 凭证在返回前取出：gin 的 context 在 handler 返回后会被复用，不能带进
+	// goroutine。协议读面与 replay 受理也用同一份入站身份。
+	bearerToken := bearerTokenFromHeader(c.GetHeader("Authorization"))
+
+	// M0-01：带 protocol_ref 时先读回冻结协议与 universe，再决定本轮口径。
+	// 任何一步失败都在启动前拒绝 —— 一个「先跑起来再发现协议不对」的 run
+	// 会把错误写成看起来正常的研究结论。
+	var plan *research.Plan
+	if req.ProtocolRef != nil {
+		ctx := client.WithBearerTokenInContext(c.Request.Context(), bearerToken)
+		got, err := h.resolveResearchPlan(ctx, req)
+		if err != nil {
+			httpserver.Fail(c, researchFailureStatus(err), err.Error())
+			return
+		}
+		plan = got
 	}
 
-	// 凭证在返回前取出：gin 的 context 在 handler 返回后会被复用，不能带进
-	// goroutine。
-	bearerToken := bearerTokenFromHeader(c.GetHeader("Authorization"))
+	var startDate, endDate string
+	var pool []string
+	var lbMin, lbMax int
+	if plan != nil {
+		// 冻结值优先：请求只允许与之一致（已在 resolveResearchPlan 里拒绝覆盖）。
+		startDate, endDate = plan.StartDate, plan.EndDate
+		pool = plan.Symbols
+		lbMin, lbMax = plan.LookbackDays, plan.LookbackDays
+		req.MaxTries = plan.Tries(req.MaxTries, 20)
+	} else {
+		if req.MaxTries <= 0 {
+			req.MaxTries = 20
+		}
+		var err error
+		startDate, endDate, err = normalizeDateRange(req.StartDate, req.EndDate)
+		if err != nil {
+			httpserver.Error(c, http.StatusBadRequest, err)
+			return
+		}
+		pool, err = normalizeStockPool(req.StockPool)
+		if err != nil {
+			httpserver.Error(c, http.StatusBadRequest, err)
+			return
+		}
+		lbMin, lbMax = req.LookbackMin, req.LookbackMax
+		if lbMin <= 0 {
+			lbMin = minLookbackDays
+		}
+		if lbMax <= lbMin {
+			lbMax = defaultLookbackMax
+		}
+	}
 
 	// EXPLORE-LOOKBACK-BAR-BOUND：带显式区间时，lookback 上界按窗口实际可用的
 	// bar 数派生。窗口长度不参与派生的场景只有「不传区间」—— 那会用 YAML 的
@@ -474,6 +601,21 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 			StartDate:   startDate,
 			EndDate:     endDate,
 			StockPool:   pool,
+			// M0-01：每次尝试都带研究坐标。legacy 轮次也带（标 legacy_unfrozen）；
+			// 协议轮次在跑前向 orchestration 登记 trial，失败则该次尝试失败可见。
+			ResearchTrial: func(callCtx context.Context, seq int) (*research.Context, error) {
+				if plan == nil {
+					legacy := research.LegacyContext()
+					return &legacy, nil
+				}
+				trial, err := h.research.SubmitReplay(callCtx, *plan.ProtocolRef(),
+					fmt.Sprintf("%s#%d", runID, seq))
+				if err != nil {
+					return nil, err
+				}
+				rc := plan.Context(trial.TrialID)
+				return &rc, nil
+			},
 			OnAttempt: func(a loop.Attempt) {
 				run.mu.Lock()
 				run.attempts = append(run.attempts, a)
@@ -502,6 +644,24 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		h.reviewBestCausally(ctx, run, runID, req.Description, out)
 	}()
 
+	// 协议轮次：启动响应里给出冻结口径（窗口计划与隔离带），让「这轮到底
+	// 按什么跑」在启动那一刻就查得到。
+	if plan != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"run_id": runID, "max_tries": req.MaxTries,
+			"seed": seed, "proposer": proposerName,
+			"start_date": startDate, "end_date": endDate,
+			"stock_pool_size": len(pool),
+			"lookback_min":    lbMin, "lookback_max": lbMax, "window_bars": windowBars,
+			"protocol_ref":         plan.ProtocolRef(),
+			"wfa_plan":             plan.WFAPlan,
+			"purge_embargo":        plan.PurgeEmbargo,
+			"trial_budget":         plan.MaxTrials,
+			"registration_mode":    research.RegistrationRetrospectiveReplay,
+			"evidence_eligibility": research.EligibilityResearchOnly,
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"run_id": runID, "max_tries": req.MaxTries,
 		"seed": seed, "proposer": proposerName,
@@ -510,6 +670,9 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		// 实际生效的搜索区间与窗口 bar 数（0 = 未按窗口派生）。派生结果必须
 		// 可查，否则「为什么这轮最多只试到 57」在库与日志里都找不到依据。
 		"lookback_min": lbMin, "lookback_max": lbMax, "window_bars": windowBars,
+		// legacy/unfrozen：没有 protocol_ref 的旧请求，保持既有行为但不可晋级。
+		"registration_mode":    research.RegistrationLegacyUnfrozen,
+		"evidence_eligibility": research.EligibilityResearchOnly,
 	})
 }
 
@@ -683,13 +846,14 @@ func (h *ExploreHandler) statusOf(runID string, run *exploreRun) ExploreStatusRe
 	views := make([]AttemptView, 0, len(run.attempts))
 	for _, a := range run.attempts {
 		v := AttemptView{
-			Seq:          a.Seq,
-			Hypothesis:   a.Hypothesis,
-			Params:       a.Params,
-			ExperimentID: a.ExperimentID,
-			NumTrials:    a.NumTrials,
-			OK:           a.OK,
-			Verdict:      a.Verdict,
+			Seq:             a.Seq,
+			Hypothesis:      a.Hypothesis,
+			Params:          a.Params,
+			ExperimentID:    a.ExperimentID,
+			NumTrials:       a.NumTrials,
+			OK:              a.OK,
+			Verdict:         a.Verdict,
+			ResearchContext: a.ResearchContext,
 		}
 		if a.Result != nil {
 			v.Degraded = a.Result.Degraded

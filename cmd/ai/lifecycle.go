@@ -80,6 +80,9 @@ func loadConfig(defaultPath string) (*viper.Viper, error) {
 	// 会让「换一边」变成「两边一起换」。空 = 不发 Authorization（开放态照旧），
 	// 真鉴权栈下会以 401 显式失败，不静默降级。
 	_ = v.BindEnv("data_service.token", "DATA_SERVICE_TOKEN")
+	// V3.0 M0-01 协议化研究：orchestration 的协议读面/replay 与自己的服务 token。
+	// 与 core/data 的 token 分开注入 —— 下游权限面不同（orchestration 能写协议账）。
+	_ = v.BindEnv("research_service.token", "RESEARCH_SERVICE_TOKEN")
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, err

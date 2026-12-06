@@ -95,6 +95,16 @@ ai_service:
 core_service:
   token: ""
 
+# V3.0 M0-01 协议化研究：orchestration 的协议读面（GET /api/research/protocols/…）
+# 与 replay 受理（POST …/replay）。url 为空 = 未装配：**legacy/unfrozen 探索照旧**，
+# 带 protocol_ref 的请求直接 503 —— 没有协议账就不按请求值裸跑。
+# 环境变量：RESEARCH_SERVICE_URL / RESEARCH_SERVICE_TOKEN（token 恒为空入库）。
+# 凭证链：入站 JWT > RESEARCH_SERVICE_TOKEN > 无（401 fail-closed；**无 loopback 匿名例外**）。
+# UniverseSpec 读的是 data 的 /internal/research/universes/…，复用 data_service.url/token。
+research_service:
+  url: ""
+  token: ""
+
 copilot:
   # LLM 生成代码的编译沙箱目录，必须含能解析
   # github.com/ruoxizhnya/tellurion-contracts/domain 的 go.mod（QT-05 B1 起 domain

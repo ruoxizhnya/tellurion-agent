@@ -148,6 +148,28 @@ func main() {
 	// bar 数取自 data 的交易日历，与成分股读取同一个 DataSourceClient（同一份凭证）。
 	windowBars := newCalendarWindowBars(dataClient)
 
+	// V3.0 M0-01：协议化研究读面。空 URL = 未装配 —— legacy 探索照旧，
+	// 带 protocol_ref 的请求 503（没有协议账不按请求值裸跑）。
+	// 凭证与 core 同样的三级链：入站 JWT > research_service.token > 无（fail-closed）；
+	// 与 BacktestClient 不同，research 没有 loopback 匿名例外。
+	var researchSrc researchSource
+	researchURL := strings.TrimRight(v.GetString("research_service.url"), "/")
+	researchToken := strings.TrimSpace(v.GetString("research_service.token"))
+	if researchURL != "" {
+		researchSrc = client.NewResearchClient(
+			researchURL,
+			dataServiceBaseURL(v),
+			dataToken,
+			client.WithTokenFromContext(),
+			client.WithServiceToken(researchToken),
+		)
+		if researchToken == "" {
+			logger.Warn().Msg("research_service.token is empty: protocol_ref explore requires an inbound JWT or RESEARCH_SERVICE_TOKEN; otherwise 401 (fail-closed)")
+		}
+	} else {
+		logger.Warn().Msg("research_service.url is empty: protocol_ref explore requests will 503 (legacy/unfrozen requests unaffected)")
+	}
+
 	copilotService := BuildCopilot(v, NewChainSink(aiStore), NewStrategyAssetRegistrar(v, logger), aiStore, logger)
 
 	factorPool := gene_pool.NewFactorPool(aiStore.Pool())
@@ -195,7 +217,7 @@ func main() {
 		expSink = aiStore
 	}
 	registerPipelineRoutes(router, backtestRunner, expSink)
-	registerExploreRoutes(router, backtestRunner, expSink, windowBars)
+	registerExploreRoutes(router, backtestRunner, expSink, windowBars, researchSrc)
 
 	// AUD-02 (ODR-065 H5)：WithToolsAuth 按工具的审计副作用类做 per-tool
 	// RBAC —— save_factor / save_strategy 要 trader-or-admin，其余未分类
