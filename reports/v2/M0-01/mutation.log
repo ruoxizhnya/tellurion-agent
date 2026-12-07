@@ -143,3 +143,184 @@ overall_pass/成交数取源；unavailable vs environment_failed）。本仓只�
     - base_run_spec 成本/seed 在 agent 请求里没有对应字段（无可拒绝项），
       重放一致性依赖 orchestration 与 YAML 夹具。
     - 跨仓 e2e（登记 → 重放 → OOS 三态）未跑。
+
+================================================================================
+C2 · agent ↔ orchestration 真实联调（2026-12-07 追加；上文「未覆盖/待联调」
+的联调腿在本节结清，其余条目仍有效）
+================================================================================
+
+基线
+    agent        worktree c2-agent-orch/tellurion-agent @ ec9aeab（origin/main）
+    orchestration 真实 tellurion-orchestration 服务（**非 stub**），与 data /
+                 analysis 同栈；本轮**未改 orchestration 仓**（发现缺陷只报不修）
+    契约         tellurion-contracts v0.25.1（真实 tag；无 replace / go.work / 伪版本）
+    栈           C:/Users/ruoxi/Workspace/.c3-stack
+                 compose.yaml + compose.c2.yaml（+ notoken / unwired / auth 三个变体）
+                 启动需 `TUSHARE_TOKEN=""`（否则 data-service crash-loop）
+
+本轮改动（agent 仓，1 个 commit）
+    pkg/ai/client/research_client.go
+        · owner 读面改为「身份 + canonical」组装（assembleOwnerObject /
+          canonicalBytesOf）：canonical 字节原样取自 owner，派生字段
+          content_hash / frozen_at 由本端补回组装对象，**不重算 canonical、
+          不自己算 hash**；canonical 里出现派生键即判读面漂移并拒绝。
+        · 新增哨兵 ErrResearchUnauthorized / ErrResearchForbidden /
+          ErrResearchUnavailable / ErrResearchConflict。
+        · classifyResearchStatus 由「按 HTTP 状态码」改为**按 owner 错误码**判定
+          （同 409 的 hash_mismatch / trial_budget_exhausted / universe_unavailable
+          必须可分别判定）。
+    cmd/ai/handlers_explore.go
+        · researchFailureStatus 按哨兵映射：503 未装配/依赖不可用、401 无凭证、
+          403 角色不足、404 找不到、409 hash 不符/预算耗尽/状态冲突、
+          400 覆盖冻结值/协议不合法、其余 502。
+    pkg/ai/client/research_client_test.go / cmd/ai/explore_protocol_test.go
+        · 新增读面缺件拒绝、状态分类、篡改与未知字段、owner 状态映射、
+          预算耗尽、universe 读失败等用例。
+    文档：docs/api-schema.md §1.1（owner 读面形状 + 状态码映射表）、
+          docs/dataflow.md §探索一轮 第 4 条、docs/TASKS.md（AGENT-V3-M0-PROTOCOL-CONSUME）。
+
+8 场景真栈实测（真实 orchestration，真实请求/响应）
+  S1 protocol_ref 存在且 hash 一致 → 受理并写 research_context
+      协议 c2-stack-ok-b/v1（content_hash 42ceec75…，purge 0 / embargo 2）
+      POST /api/explore/runs → 200，run d6c8ab08-3dc4-4366-ae95-70d877836f85
+      ai.experiments id=3 params->'research_context' =
+        {"trial_id":"69493a49e452b8b5d5862304effe093a",
+         "protocol_ref":{"version":"v1","protocol_id":"c2-stack-ok-b",
+                         "content_hash":"42ceec75…"},
+         "registration_mode":"retrospective_replay",
+         "evidence_eligibility":"research_only"}
+  S2 hash 不一致 → 拒绝且不启动
+      两条腿均 409 {"code":"conflict","error":"research content_hash mismatch:
+      … content_hash 不匹配（ref=…, 已登记=…）"}；无 trial 登记、无 run。
+  S3 请求覆盖冻结字段 → 400
+      五条腿（start_date / end_date / stock_pool / lookback_min / lookback_max）
+      均 400 {"code":"bad_request","error":"字段 X 覆盖了协议冻结值：…"}；
+      trials 计数保持 0（拒绝发生在零 replay 之前）。
+      成本与参数空间**没有请求字段**（结构性无可拒绝项，非放过）。
+  S4 预算耗尽 → 409 trial_budget_exhausted
+      agent 侧：max_tries=5 > 协议 trial_budget.max_trials=3 ⇒
+        409 "trial budget exhausted: 请求 max_tries=5 超过协议 trial_budget.max_trials=3"
+      owner 侧直连 replay（预算已满的 c2-stack-ok-b）⇒
+        409 {"error":"research: trial budget exhausted: 3 attempt(s) recorded, budget 3",
+             "code":"trial_budget_exhausted"}
+      owner 侧 replay 请求体多带 start_date ⇒
+        400 {"error":"json: unknown field \"start_date\"","code":"invalid_params"}
+  S5 无凭证 / 未装配 → 401 / 503（另起**带真鉴权 secret 的变体栈**）
+      (a) compose.c2-notoken（RESEARCH_SERVICE_TOKEN=""）⇒
+          401 {"code":"unauthorized","error":"读取协议 c2-stack-ok-c/v1 失败:
+               research request has no bearer token (fail-closed)"}；legacy 仍 200。
+      (b) compose.c2-unwired（RESEARCH_SERVICE_URL=""）⇒
+          503 {"code":"unavailable","error":"探索服务未装配协议化研究读面：
+               拒绝按请求值裸跑（无协议账可校验冻结值）"}；legacy 仍 200。
+      (c) compose.c2-auth（orchestration JWT_SECRET + service JWT）⇒
+          无 token 401 unauthenticated；伪造 token 401；
+          role=user（数值 sub，规避 kit KT-11 非数值 subject 仅 service 豁免）403
+          "insufficient role"（读面与 replay 各验一次）；
+          service token 200 读面 / 200 replay（idempotent_replay:true）；
+          agent 在该栈启动 200 + trial 34d1f903510d71f65c1f2d8ed49ec78b，
+          DB has_rc=t。
+          验完把栈还原回 C2 基线并复验（open-access 200 / agent start 200）。
+  S6 无 protocol_ref 的旧请求 → legacy_unfrozen
+      run 4c84c67c-f7ca-43bc-ba87-e7e8023d2298 ⇒ registration_mode=legacy_unfrozen；
+      attempt 视图无 research_context；DB has_rc=f（不可晋级，未当 frozen 处理）。
+  S7 先登记坐标（trial_id/attempt）再执行
+      run.research_trials.created_at 10:19:35.196525
+        < ai.experiments.created_at 10:19:35.199157
+      （另两对：10:17:48.408981 < .413148；10:17:48.435548 < .438659）
+      登记失败的 run 5cc735c4-… ⇒ 错误可见、research_context 为空、无 DB 行、预算不变。
+  S8 写回失败 → 判失败 + degraded，不吞错
+      (a) replay 登记失败 ⇒ attempt error
+          「研究 trial 登记失败（第 0 次尝试）: 登记 trial（c2-stack-ok-b/v1）失败:
+           trial budget exhausted: 409 …」，experiment_id 0，不伪造坐标。
+      (b) 注入 PG 触发器（拒绝写 research_context）⇒ attempt error
+          「研究坐标写回实验日志失败：failed to update experiment:
+           ERROR: c2-mutation: research_context write-back rejected by injected trigger
+           (SQLSTATE P0001)」，degraded.research_context.state=failed
+          （并已落库 params.degraded），has_rc=f。
+          触发器删除后复跑 run 6b4a91dc-… 复绿（has_rc=t，
+          trial 250578a90e0a937e7b49829cd4cbe6c4）。
+          注入前后库状态：触发器数 0 → 0、c2% 函数数 0 → 0（已核）。
+
+破坏验证（本轮新增 M1~M4；改动前 / 改坏态 / 还原后 SHA256 三态均记录）
+  M1 · pkg/ai/client/research_client.go：assembleOwnerObject 去掉
+       「canonical 里出现派生键即拒绝」的漂移检查
+       go test ./pkg/ai/client -run 'TestResearchClient_ViewMissingPiecesRejected|
+                                     TestResearchClient_UnknownFieldInCanonicalRejected' -count=1
+       ⇒ FAIL：TestResearchClient_ViewMissingPiecesRejected/canonical_里出现_content_hash
+                research_client_test.go:399: 读面缺关键件必须拒绝
+       MUTATION_M1_EXIT=1
+       改动前 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改坏态 SHA256 = 1cd0752621de2d4390d43c6bb1c993bc7f959e2ef384bd6f7176e087cb08a79f
+       还原后 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改动前与还原后**逐字节一致**。RESTORED_M1_EXIT=0（ok pkg/ai/client)
+  M2 · pkg/ai/client/research_client.go：trial_budget_exhausted 改判
+       ErrResearchConflict（不再复用 research.ErrTrialBudgetExhausted）
+       go test ./pkg/ai/client -run 'TestResearchClient_StatusClassification' -count=1
+       ⇒ FAIL：/409_预算耗尽  want trial budget exhausted，
+                got 读取协议 rp-momentum/v1 失败: research state conflict: 409 budget gone
+       MUTATION_M2_EXIT=1
+       改动前 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改坏态 SHA256 = 2ecbe64bdcb2cee0d3774e4c1cfc77310ba532003cc23b95fa77b906bb4f548f
+       还原后 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改动前与还原后**逐字节一致**。RESTORED_M2_EXIT=0（ok pkg/ai/client / cmd/ai)
+  M3 · cmd/ai/handlers_explore.go：去掉 ErrResearchForbidden → 403 映射
+       go test ./cmd/ai -run 'TestExploreOwnerStatusMapping' -count=1
+       ⇒ FAIL：/owner_403  expected 403 / actual 502；
+                {"code":"internal","error":"读取协议 rp-momentum/v1 失败:
+                 research request forbidden: 403 service role required"}
+       MUTATION_M3_EXIT=1
+       改动前 SHA256 = 15602890b804198d10ee49f37a92d33af55acbe2b6c6dfc8a5b6fa41e458e356
+       改坏态 SHA256 = 7be0876edf452adfa90f3bf772fdf1a3c88adb5089c729c5bc0f3c96032a4645
+       还原后 SHA256 = 15602890b804198d10ee49f37a92d33af55acbe2b6c6dfc8a5b6fa41e458e356
+       改动前与还原后**逐字节一致**。RESTORED_M3_EXIT=0（ok cmd/ai)
+  M4 · pkg/ai/client/research_client.go：GetProtocol 未装配分支把
+       ErrResearchUnavailable 换成 ErrResearchRejected
+       go test ./pkg/ai/client -run 'TestResearchClient_UnconfiguredBaseURLIsUnavailable' -count=1
+       ⇒ FAIL：未装配 orchestration base URL 必须 ErrResearchUnavailable，
+                got research request rejected: orchestration research base URL 未装配：…
+       MUTATION_M4A_EXIT=1
+       go test ./cmd/ai -run 'TestExploreProtocolBaseURLUnset|TestExploreProtocolUnwired' -count=1
+       ⇒ FAIL：TestExploreProtocolBaseURLUnset  expected 503 / actual 502
+       MUTATION_M4B_EXIT=1
+       改动前 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改坏态 SHA256 = d4c4724707043ac007c7bace2180528b3e1aa029d492ad7ef72c2369c35adca7
+       还原后 SHA256 = e045c6bdafc1f9f2d08acc6681ef9b35f7d5acf3516e8977186a0cce106cb839
+       改动前与还原后**逐字节一致**。RESTORED_M4A_EXIT=0 / RESTORED_M4B_EXIT=0
+
+提交前本地门
+    gofmt -l . 无输出；go build ./... = 0；go vet ./... = 0；
+    go test ./pkg/ai/research ./pkg/ai/client ./cmd/ai ./pkg/ai/pipeline -count=1 全 ok。
+    **未跑**：-race、覆盖率门、CI、跨仓 conformance（见下）。
+
+没跑 / 未通过（如实登记）
+    - `go test ./... -race`：**没跑**（本机 Windows 无 gcc，cgo 不可用）。
+    - 覆盖率门（阈值 60%）：**没跑**。
+    - CI（.github/workflows/ci.yml）：**没跑**（本地未推远端验证）。
+    - 跨仓 contracts conformance：**没跑**。
+    - agent → core 回测腿：agent 调 analysis-service 被
+      `WithInsecureLoopback 只允许 loopback 地址：baseURL
+      "http://analysis-service:8085" 不是 loopback，拒绝无凭证调用；服务间调用请配
+      WithServiceToken` 拦下（与 research 腿正交；本栈未给 analysis-service 配
+      service token）⇒ 回测实际未跑成，只验证到「登记 → 写回坐标」这一段。
+    - purge>0 的协议（c2-stack-ok，purge 2 / embargo 2）replay 失败：
+      500 `parents: core-issued window lock does not cover the locally split windows`
+      —— orchestration `internal/plan/walkforward.go:108 SplitWindows` 把
+      purge+embargo 当作完整训练窗之后的空隙；core
+      `pkg/backtest/walkforward/walkforward.go:574 buildWindowsWithGap` 是缩短
+      训练窗 + 只插 embargo。两边 purge=0 时一致，故本轮用 purge 0 / embargo 2 的
+      协议完成 S1。**该缺陷未修**（属 orchestration/core 仓，另立单）。
+    - 种子 market.stocks 与 ev44 夹具 43/50 不一致导致 universe_unavailable：
+      已拍板留到 C3 重生成 universe，本轮未改数据、未放宽判据。
+
+给 C3 的交接
+    1. universe c2-stack-ok/v1（content_hash
+       103149092989090ee005c0e16a578f9298e7e4779994be2202a4034834351741）已在真栈可用；
+       协议夹具 c2-stack-ok（dcf03977…，purge 2，replay 卡窗口锁）、
+       c2-stack-ok-b（42ceec75…，purge 0）、c2-stack-ok-c（7a11b266…，purge 0）。
+    2. owner 读面形状已定案 = 身份 + canonical（见 docs/api-schema.md §1.1）。
+    3. `run.research_trials.agent_run_id` / `run_id` 至今为空：owner replay 请求体
+       只收 idempotency_key / trial_id（多字段即 400），关联只能靠
+       `idempotency_key = <agent_run_id>#<seq>`。
+    4. 第 3 阶段之前失败的尝试：已登记 trial，但 ai.experiments 不写
+       params.research_context（无坐标可写），预算照扣。
+    5. orchestration/core 的 purge>0 窗口切分分歧需先裁决再谈 OOS 三态。

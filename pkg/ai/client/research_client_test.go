@@ -14,6 +14,8 @@ import (
 	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
 	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"github.com/ruoxizhnya/tellurion-contracts/run"
+
+	"tellurion-agent/pkg/ai/research"
 )
 
 const testTrialID = "33333333333333333333333333333333"
@@ -119,6 +121,61 @@ func fixtureProtocol(t *testing.T, u *studied.UniverseSpec) *studied.ResearchPro
 	return &p
 }
 
+// ownerProtocolView 复刻 orchestration 的真实读面形状：身份 + canonical（**字符串**）。
+// 2026-12-07 实测：GET /api/research/protocols/{id}/{version} 返回
+// {protocol_id, version, content_hash, canonical(string), registration_mode,
+// evidence_eligibility, frozen_at} —— 不是契约对象本身。
+func ownerProtocolView(t *testing.T, p *studied.ResearchProtocol) []byte {
+	t.Helper()
+	canonical, err := p.CanonicalBytes()
+	if err != nil {
+		t.Fatalf("protocol CanonicalBytes: %v", err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"protocol_id":          p.ProtocolID,
+		"version":              p.Version,
+		"content_hash":         p.ContentHash,
+		"canonical":            string(canonical),
+		"registration_mode":    string(p.RegistrationMode),
+		"evidence_eligibility": string(p.EvidenceEligibility),
+		"frozen_at":            p.FrozenAt,
+	})
+	if err != nil {
+		t.Fatalf("marshal protocol view: %v", err)
+	}
+	return raw
+}
+
+// ownerUniverseView 复刻 data 的真实读面形状：身份 + canonical（**对象**），
+// 且读面另带展示字段（created_at / pit_assertion）。
+func ownerUniverseView(t *testing.T, u *studied.UniverseSpec) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(u)
+	if err != nil {
+		t.Fatalf("marshal universe: %v", err)
+	}
+	var canonical map[string]any
+	if err := json.Unmarshal(encoded, &canonical); err != nil {
+		t.Fatalf("decode universe: %v", err)
+	}
+	// data 侧 canonical 不含 content_hash（契约规定它不参与 canonical）。
+	delete(canonical, "content_hash")
+	raw, err := json.Marshal(map[string]any{
+		"universe_id":          u.UniverseID,
+		"version":              u.Version,
+		"content_hash":         u.ContentHash,
+		"canonical":            canonical,
+		"registration_mode":    string(u.RegistrationMode),
+		"evidence_eligibility": string(u.EvidenceEligibility),
+		"pit_assertion":        string(u.PITAssertion),
+		"created_at":           "2026-12-07T09:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("marshal universe view: %v", err)
+	}
+	return raw
+}
+
 // researchStub 顶替 orchestration 与 data 两个读面，记录命中与最后一次请求。
 type researchStub struct {
 	hits     int32
@@ -136,17 +193,9 @@ func newResearchStub(t *testing.T) (*researchStub, string) {
 	t.Helper()
 	u := fixtureUniverse(t)
 	p := fixtureProtocol(t, u)
-	rawP, err := json.Marshal(p)
-	if err != nil {
-		t.Fatalf("marshal protocol: %v", err)
-	}
-	rawU, err := json.Marshal(u)
-	if err != nil {
-		t.Fatalf("marshal universe: %v", err)
-	}
 	s := &researchStub{
-		protocol: rawP,
-		universe: rawU,
+		protocol: ownerProtocolView(t, p),
+		universe: ownerUniverseView(t, u),
 		replay:   `{"trial_id":"` + testTrialID + `","attempt":1,"parent_job_id":"wf-job-1","run_id":null}`,
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +274,7 @@ func TestResearchClient_ProtocolHashMismatchRejected(t *testing.T) {
 }
 
 // TestResearchClient_TamperedProtocolRejected 证明解码走契约的严格入口：
-// 响应体把 canonical 内容改了一处而不换 hash ⇒ 契约 Hash 重算比对失败 ⇒ 409 语义。
+// 读面 canonical 的内容被改了一处而不换 hash ⇒ 契约 Hash 重算比对失败 ⇒ 409 语义。
 func TestResearchClient_TamperedProtocolRejected(t *testing.T) {
 	stub, url := newResearchStub(t)
 	c := NewResearchClient(url, url, "", WithBearerToken("t"))
@@ -234,33 +283,202 @@ func TestResearchClient_TamperedProtocolRejected(t *testing.T) {
 	p := fixtureProtocol(t, u)
 	// 改一个 canonical 字段（协议 ID），但不重算 content_hash。
 	p.ProtocolID = "rp-momentum-tampered"
-	raw, err := json.Marshal(p)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	stub.protocol = raw
+	stub.protocol = ownerProtocolView(t, p)
 
 	ref := studied.ProtocolRef{ProtocolID: "rp-momentum-tampered", Version: p.Version, ContentHash: p.ContentHash}
-	_, err = c.GetProtocol(context.Background(), ref)
+	_, err := c.GetProtocol(context.Background(), ref)
 	if !errors.Is(err, ErrResearchHashMismatch) {
 		t.Fatalf("改动 canonical 内容必须被契约 hash 重算挡住，got %v", err)
 	}
 }
 
-// TestResearchClient_UnknownFieldRejected：契约严格解码拒绝未登记字段。
-func TestResearchClient_UnknownFieldRejected(t *testing.T) {
+// TestResearchClient_UnknownFieldInCanonicalRejected：契约严格解码仍然作用在
+// **对象**上 —— canonical 里多一个未登记字段必须拒绝（多带一个字段而 hash 照旧
+// 正是最容易被静默吞掉的漂移）。
+func TestResearchClient_UnknownFieldInCanonicalRejected(t *testing.T) {
 	stub, url := newResearchStub(t)
 	c := NewResearchClient(url, url, "", WithBearerToken("t"))
-	stub.protocol = []byte(`{"protocol_id":"rp-momentum","version":"v1","content_hash":"` + strings.Repeat("1", 64) + `","unexpected":1}`)
 
-	_, err := c.GetProtocol(context.Background(), studied.ProtocolRef{
-		ProtocolID: "rp-momentum", Version: "v1", ContentHash: strings.Repeat("1", 64),
+	u := fixtureUniverse(t)
+	p := fixtureProtocol(t, u)
+	var canonical map[string]any
+	if err := json.Unmarshal(mustCanonical(t, p), &canonical); err != nil {
+		t.Fatalf("decode canonical: %v", err)
+	}
+	canonical["unexpected"] = 1
+	raw, err := json.Marshal(map[string]any{
+		"protocol_id": p.ProtocolID, "version": p.Version,
+		"content_hash": p.ContentHash, "canonical": canonical,
+		"frozen_at": p.FrozenAt,
+	})
+	if err != nil {
+		t.Fatalf("marshal view: %v", err)
+	}
+	stub.protocol = raw
+
+	_, err = c.GetProtocol(context.Background(), studied.ProtocolRef{
+		ProtocolID: p.ProtocolID, Version: p.Version, ContentHash: p.ContentHash,
 	})
 	if err == nil {
-		t.Fatal("未知字段必须拒绝")
+		t.Fatal("canonical 里的未知字段必须拒绝")
 	}
 	if !strings.Contains(err.Error(), "unknown") && !errors.Is(err, studied.ErrUnknownField) {
 		t.Errorf("错误必须点名未知字段，got %v", err)
+	}
+}
+
+// TestResearchClient_ViewExtrasTolerated：读面是 owner 的存储视图，不是契约
+// 对象 —— 它多带的展示字段不得让读取失败（data 侧真实带 created_at /
+// pit_assertion / registration_mode）。
+func TestResearchClient_ViewExtrasTolerated(t *testing.T) {
+	stub, url := newResearchStub(t)
+	c := NewResearchClient(url, url, "", WithBearerToken("t"))
+
+	u := fixtureUniverse(t)
+	p := fixtureProtocol(t, u)
+	var view map[string]any
+	if err := json.Unmarshal(stub.protocol, &view); err != nil {
+		t.Fatalf("decode view: %v", err)
+	}
+	view["display_note"] = "owner 自己的展示字段"
+	raw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal view: %v", err)
+	}
+	stub.protocol = raw
+
+	got, err := c.GetProtocol(context.Background(), studied.ProtocolRef{
+		ProtocolID: p.ProtocolID, Version: p.Version, ContentHash: p.ContentHash,
+	})
+	if err != nil {
+		t.Fatalf("读面多带展示字段不得拒绝: %v", err)
+	}
+	if got.ContentHash != p.ContentHash {
+		t.Errorf("content_hash = %s", got.ContentHash)
+	}
+}
+
+// TestResearchClient_ViewMissingPiecesRejected：读面缺 canonical / frozen_at /
+// content_hash 时必须拒绝，不得按 ref 猜一个对象，也不得用当前时间伪造冻结时刻。
+func TestResearchClient_ViewMissingPiecesRejected(t *testing.T) {
+	u := fixtureUniverse(t)
+	p := fixtureProtocol(t, u)
+	ref := studied.ProtocolRef{ProtocolID: p.ProtocolID, Version: p.Version, ContentHash: p.ContentHash}
+
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		word   string
+	}{
+		{"缺 canonical", func(v map[string]any) { delete(v, "canonical") }, "canonical"},
+		{"canonical 为 null", func(v map[string]any) { v["canonical"] = nil }, "canonical"},
+		{"缺 frozen_at", func(v map[string]any) { delete(v, "frozen_at") }, "frozen_at"},
+		{"缺 content_hash", func(v map[string]any) { delete(v, "content_hash") }, "content_hash"},
+		{"canonical 里出现 content_hash", func(v map[string]any) {
+			canonical, _ := v["canonical"].(string)
+			v["canonical"] = strings.Replace(canonical, `"protocol_id"`, `"content_hash":"`+p.ContentHash+`","protocol_id"`, 1)
+		}, "content_hash"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub, url := newResearchStub(t)
+			c := NewResearchClient(url, url, "", WithBearerToken("t"))
+			var view map[string]any
+			if err := json.Unmarshal(stub.protocol, &view); err != nil {
+				t.Fatalf("decode view: %v", err)
+			}
+			tc.mutate(view)
+			raw, err := json.Marshal(view)
+			if err != nil {
+				t.Fatalf("marshal view: %v", err)
+			}
+			stub.protocol = raw
+
+			_, err = c.GetProtocol(context.Background(), ref)
+			if err == nil {
+				t.Fatal("读面缺关键件必须拒绝")
+			}
+			if !errors.Is(err, ErrResearchRejected) {
+				t.Errorf("必须可判定为 ErrResearchRejected，got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.word) {
+				t.Errorf("错误必须点名 %s，got %v", tc.word, err)
+			}
+		})
+	}
+}
+
+func mustCanonical(t *testing.T, p *studied.ResearchProtocol) []byte {
+	t.Helper()
+	canonical, err := p.CanonicalBytes()
+	if err != nil {
+		t.Fatalf("CanonicalBytes: %v", err)
+	}
+	return canonical
+}
+
+// TestResearchClient_UnconfiguredBaseURLIsUnavailable：未装配是 503 语义，
+// 不是「请求被拒」（502）—— 未装配时绝不降级成按请求值裸跑。
+func TestResearchClient_UnconfiguredBaseURLIsUnavailable(t *testing.T) {
+	u := fixtureUniverse(t)
+	p := fixtureProtocol(t, u)
+
+	c := NewResearchClient("", "", "", WithBearerToken("t"))
+	_, err := c.GetProtocol(context.Background(), studied.ProtocolRef{
+		ProtocolID: p.ProtocolID, Version: p.Version, ContentHash: p.ContentHash,
+	})
+	if !errors.Is(err, ErrResearchUnavailable) {
+		t.Fatalf("未装配 orchestration base URL 必须 ErrResearchUnavailable，got %v", err)
+	}
+	_, err = c.GetUniverse(context.Background(), studied.SpecRef{
+		ID: u.UniverseID, Version: u.Version, ContentHash: u.ContentHash,
+	})
+	if !errors.Is(err, ErrResearchUnavailable) {
+		t.Fatalf("未装配 data base URL 必须 ErrResearchUnavailable，got %v", err)
+	}
+	_, err = c.SubmitReplay(context.Background(), studied.ProtocolRef{
+		ProtocolID: p.ProtocolID, Version: p.Version, ContentHash: p.ContentHash,
+	}, "k")
+	if !errors.Is(err, ErrResearchUnavailable) {
+		t.Fatalf("未装配时 replay 也必须 ErrResearchUnavailable，got %v", err)
+	}
+}
+
+// TestResearchClient_StatusClassification：owner 仓的错误码逐条映射 ——
+// 409 承载四种语义，不能一律当 hash 不一致；401 / 403 / 503 各有处置。
+func TestResearchClient_StatusClassification(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		sentinel error
+	}{
+		{"401 无凭证", http.StatusUnauthorized, `{"error":"missing bearer","code":"unauthorized"}`, ErrResearchUnauthorized},
+		{"403 角色不足", http.StatusForbidden, `{"error":"role required","code":"forbidden"}`, ErrResearchForbidden},
+		{"404 引用不存在", http.StatusNotFound, `{"error":"protocol not found","code":"ref_not_found"}`, ErrResearchNotFound},
+		{"409 ref hash 不符", http.StatusConflict, `{"error":"hash differs","code":"ref_hash_mismatch"}`, ErrResearchHashMismatch},
+		{"409 预算耗尽", http.StatusConflict, `{"error":"budget gone","code":"trial_budget_exhausted"}`, research.ErrTrialBudgetExhausted},
+		{"409 票池不完整", http.StatusConflict, `{"error":"incomplete","code":"universe_unavailable"}`, ErrResearchConflict},
+		{"409 非研究档", http.StatusConflict, `{"error":"not research only","code":"universe_not_research_only"}`, ErrResearchConflict},
+		{"503 日历不可用", http.StatusServiceUnavailable, `{"error":"no calendar","code":"calendar_unavailable"}`, ErrResearchUnavailable},
+		{"503 walk-forward 未装配", http.StatusServiceUnavailable, `{"error":"no submitter","code":"walkforward_unavailable"}`, ErrResearchUnavailable},
+		{"503 票池解析门未装配", http.StatusServiceUnavailable, `{"error":"no resolver","code":"universe_resolver_unavailable"}`, ErrResearchUnavailable},
+		{"500 未知", http.StatusInternalServerError, `{"error":"boom","code":"internal"}`, ErrResearchRejected},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub, url := newResearchStub(t)
+			stub.status = tc.status
+			stub.errBody = tc.body
+			c := NewResearchClient(url, url, "", WithBearerToken("t"))
+
+			_, err := c.GetProtocol(context.Background(), studied.ProtocolRef{
+				ProtocolID: "rp-momentum", Version: "v1", ContentHash: strings.Repeat("1", 64),
+			})
+			if !errors.Is(err, tc.sentinel) {
+				t.Fatalf("want %v，got %v", tc.sentinel, err)
+			}
+		})
 	}
 }
 

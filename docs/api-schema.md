@@ -77,10 +77,25 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 **协议化研究（V3.0 M0-01）**：给出 `protocol_ref` 时，启动前从 orchestration 读回 `ResearchProtocol`、从 data 读回 `UniverseSpec`，并逐项校验：
 
 - `content_hash` 必须与已登记协议一致；不一致 → `409`（点名 `content_hash`）；协议/宇宙不存在 → `404`；
-- 请求的 `start_date` / `end_date` / `stock_pool` / `lookback_min` / `lookback_max` 只允许与冻结值一致（票池按集合逐项相等），任何覆盖 → `400` 并点名字段；
-- `max_tries` 超过 `trial_budget.max_trials`（按 attempt 计数）→ `409` `trial_budget_exhausted`；
+- 请求的 `start_date` / `end_date` / `stock_pool` / `lookback_min` / `lookback_max` 只允许与冻结值一致（票池按集合逐项相等），任何覆盖 → `400` 并点名字段。**成本与参数空间没有请求字段**（`StartExploreRequest` 不收 `commission_rate` / `slippage_rate` / `parameter_space`），因此结构上不可覆盖；owner 侧 replay 的请求体同样只有 `idempotency_key` / `trial_id`，多传字段在传输层即 `400`；
+- `max_tries` 超过 `trial_budget.max_trials`（按 attempt 计数）→ `409` `trial_budget_exhausted`；owner 侧预算耗尽时 replay 同样 `409 trial_budget_exhausted`；
 - 每次尝试向 orchestration 登记一次 replay（幂等键 `run_id#seq`），返回的 `trial_id` 写进该次尝试的 `research_context`；登记失败则该次尝试失败可见（`error` 带服务端原文），不伪造坐标；
 - 读面/受理无凭证时 `401`（fail-closed，**无 loopback 匿名例外**）；协议读面未装配（`research_service.url` 为空）时带 `protocol_ref` 的请求 `503`。
+
+**owner 读面形状（2026-12-07 C2 联调定案）**：orchestration `GET /api/research/protocols/{id}/{version}` 与 data `GET /internal/research/universes/{id}/{version}` 给的是**身份 + `canonical`**（外加协议侧 `frozen_at`），不是契约对象本身。`pkg/ai/client` 把 `canonical` 原样还原成对象字节、补回 `content_hash` / `frozen_at` 两个派生字段（契约规定它们**不**参与 canonical；canonical 里若出现这两个键即判读面漂移并拒绝），再交契约的严格入口 `ParseResearchProtocol` / `ParseUniverseSpec`（未知字段拒绝 + `content_hash` 重算比对）。**本仓不重算 canonical、不自己算 hash**；读面缺 `canonical` / `content_hash` / `frozen_at` 一律拒绝，不按 ref 猜对象、不用当前时间伪造冻结时刻。
+
+**owner 状态码映射**（`classifyResearchStatus` 按 `code` 分流，不按状态码一刀切；`researchFailureStatus` 再映射成本端点状态码）：
+
+| owner `code` | 哨兵 | 本端点 |
+|---|---|---|
+| `hash_mismatch` / `ref_hash_mismatch` | `ErrResearchHashMismatch` | `409` |
+| `trial_budget_exhausted` | `research.ErrTrialBudgetExhausted` | `409` |
+| `universe_unavailable` / `universe_not_research_only` / `research_conflict` / `legacy_unfrozen` / `idempotency_conflict` | `ErrResearchConflict` | `409` |
+| `ref_not_found` / `research_not_found` | `ErrResearchNotFound` | `404` |
+| `calendar_unavailable` / `walkforward_unavailable` / `universe_resolver_unavailable` / `window_lock_unavailable` / `kernel_filter_unavailable` / `auth_unavailable` / `dependency_unavailable` | `ErrResearchUnavailable` | `503` |
+| `401`（无凭证 / token 无效） | `ErrResearchUnauthorized` | `401` |
+| `403`（角色不足） | `ErrResearchForbidden` | `403` |
+| 其余非 2xx / 解码失败 | `ErrResearchRejected`（文案逐字带服务端原文） | `502` |
 
 不带 `protocol_ref` 的请求是 `legacy/unfrozen`：行为不变，但轮次读面写 `registration_mode=legacy_unfrozen`，**每次尝试不写 `research_context`**（契约 `ResearchContext` 只有 `retrospective_replay` 一态），不可晋级。
 

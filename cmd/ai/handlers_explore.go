@@ -352,18 +352,25 @@ func (h *ExploreHandler) resolveResearchPlan(ctx context.Context, req StartExplo
 // researchFailureStatus 把 research 错误映射成 HTTP 状态码。
 //
 // 映射不是「一律 500」：调用方要能区分「协议不存在」「hash 不对」「无凭证」
-// 与「请求覆盖了冻结值」，否则只能一遍遍重试同一个坏引用。
+// 「请求覆盖了冻结值」「依赖未装配」，否则只能一遍遍重试同一个坏引用。
+//
+// 状态码与 owner 仓的错误码表逐条对齐（orchestration `docs/api-schema.md` §2）：
+// `ref_hash_mismatch` / `trial_budget_exhausted` / `universe_unavailable` 都是
+// 409，但语义不同，必须分别可判定；`calendar_unavailable` /
+// `walkforward_unavailable` / `universe_resolver_unavailable` 与本端未装配同为 503。
 func researchFailureStatus(err error) int {
 	switch {
-	case errors.Is(err, errResearchUnwired):
+	case errors.Is(err, errResearchUnwired), errors.Is(err, client.ErrResearchUnavailable):
 		return http.StatusServiceUnavailable
-	case errors.Is(err, client.ErrResearchNoCredentials):
+	case errors.Is(err, client.ErrResearchNoCredentials), errors.Is(err, client.ErrResearchUnauthorized):
 		return http.StatusUnauthorized
+	case errors.Is(err, client.ErrResearchForbidden):
+		return http.StatusForbidden
 	case errors.Is(err, client.ErrResearchNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, client.ErrResearchHashMismatch):
-		return http.StatusConflict
-	case errors.Is(err, research.ErrTrialBudgetExhausted):
+	case errors.Is(err, client.ErrResearchHashMismatch),
+		errors.Is(err, research.ErrTrialBudgetExhausted),
+		errors.Is(err, client.ErrResearchConflict):
 		return http.StatusConflict
 	case errors.Is(err, research.ErrFrozenOverride), errors.Is(err, research.ErrProtocolInvalid):
 		return http.StatusBadRequest
