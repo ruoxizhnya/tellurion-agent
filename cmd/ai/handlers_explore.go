@@ -139,6 +139,10 @@ type ExploreHandler struct {
 	// 请求直接 503（没有协议账就无从校验冻结点，不得按请求值裸跑）。
 	research researchSource
 
+	// contexts 是「读回已落库研究坐标」的读面（V3.0 M0 消费腿）。
+	// nil = 未装配：读面 503，不给一个看起来正常的空数组。
+	contexts researchContextReader
+
 	mu   sync.Mutex
 	runs map[string]*exploreRun
 }
@@ -386,6 +390,9 @@ func (h *ExploreHandler) RegisterExploreRoutes(router *gin.RouterGroup) {
 		g.POST("/runs", h.Start)
 		g.GET("/runs/:runID", h.Status)
 		g.GET("/runs/:runID/stream", h.Stream)
+		// 已落库研究坐标的历史读面（V3.0 M0 消费腿）：三态 present /
+		// legacy_unfrozen / invalid，读不到就 503。
+		g.GET("/runs/:runID/research-contexts", h.ResearchContexts)
 		g.POST("/runs/:runID/stop", h.Stop)
 		// 三条人工干预写面（B-06 G2/G3/G4）：指方向、追问、标记。
 		// 三处上下文入口（候选卡 / 被放弃的尝试 / 结果流）共用同一组坐标：
@@ -432,6 +439,10 @@ func registerExploreRoutes(router *gin.Engine, runner pipeline.BacktestRunner, s
 	// 待审阅计数同样从 sink 上探；接不上就让读面 503，由 core 报 unavailable。
 	if ps, ok := sink.(reviewPendingSource); ok {
 		handler.pending = ps
+	}
+	// 已落库研究坐标的历史读面同源：接不上就 503，不给空数组冒充「没有坐标」。
+	if rc, ok := sink.(researchContextReader); ok {
+		handler.contexts = rc
 	}
 	// 因果维要真调一次模型：没配 key 就不配叙述者，那一维老老实实记成
 	// 未评估。配了却调不通也一样 —— ValidateCausal 返回的错误只记日志，
@@ -585,6 +596,21 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 	// /api/backtest 至少 trader）。值显式放回独立 ctx —— 不能带 gin 的
 	// 请求 ctx（响应一返回就被取消）。
 	ctx = client.WithBearerTokenInContext(ctx, bearerToken)
+	// 协议轮次：core 自 AD-3 起要求 initial_capital 必填，而冻结口径是
+	// `base_run_spec.initial_capital` —— 「协议冻结值是重放唯一来源」在这里
+	// 落地成「发出去的本金取自协议」，不是让 core 拿部署默认去顶。
+	// legacy 轮次不写 ctx，由 runner 的部署默认兜底（行为不变）。
+	if plan != nil {
+		ctx = client.WithInitialCapitalInContext(ctx, plan.Protocol.BaseRunSpec.InitialCapital)
+		// core 自 V-40.P2 起没有 locked_params 就 400 params_unlocked（三键全必填）。
+		// 协议冻结的成交时点 / 滑点 / 佣金就是这次运行的测量口径，原样声明出去；
+		// 不声明会被 core 拿部署配置去顶，等于「冻结」只冻了一半。
+		ctx = client.WithLockedParamsInContext(ctx, client.LockedParams{
+			FillTiming:     string(plan.Protocol.BaseRunSpec.FillTiming),
+			SlippageRate:   plan.Protocol.BaseRunSpec.SlippageRate,
+			CommissionRate: plan.Protocol.BaseRunSpec.CommissionRate,
+		})
+	}
 
 	runID := uuid.New().String()
 	ctrl := loop.NewController(h.tryRunner, proposer, h.runner).WithCommittee(h.committee)

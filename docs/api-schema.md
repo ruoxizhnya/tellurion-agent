@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-11
-verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完整定义**（参数 / 响应 / 错误码），并钉住 core 侧只做纯反代 + `x-served-by: agent`；此前补 `/readyz` / `/api/readyz`（`cmd/ai/readyz.go` 实际注册）、QT-32-A promote 闸门与留痕 fail-closed、QT-32-B 字段实况
+last-verified: 2026-12-07
+verified-by: 2026-12-07 M0 补做 —— 新增 `GET /api/explore/runs/{runID}/research-contexts`（三态读回）+ 出网回测请求补 `initial_capital` / `locked_params`；此前：裁决 2026-11-11 —— 本文升级为四组端点的**唯一完整定义**（参数 / 响应 / 错误码），并钉住 core 侧只做纯反代 + `x-served-by: agent`；此前补 `/readyz` / `/api/readyz`（`cmd/ai/readyz.go` 实际注册）、QT-32-A promote 闸门与留痕 fail-closed、QT-32-B 字段实况
 ---
 
 # API Schema — tellurion-agent
@@ -21,6 +21,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | POST | `/api/explore/runs` | 启动一轮探索（实验循环），立即返回 `run_id` |
 | GET | `/api/explore/runs/{runID}` | 查状态（快照） |
 | GET | `/api/explore/runs/{runID}/stream` | SSE 推状态（`progress` / `complete`） |
+| GET | `/api/explore/runs/{runID}/research-contexts` | 读回**已落库**的研究坐标（三态 present / legacy_unfrozen / invalid） |
 | POST | `/api/explore/runs/{runID}/stop` | 停止（只停调度，不 cancel 已开跑的回测） |
 | POST | `/api/explore/runs/{runID}/steer` | G2 指方向：把人的约束注入后续尝试 |
 | POST | `/api/explore/runs/{runID}/attempts/{seq}/ask` | G3 追问：针对被放弃尝试的证据问答 |
@@ -122,6 +123,31 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 错误：`404` `run not found`。
 
 **`GET /api/explore/runs/{runID}/stream`** — SSE；`progress` 的 payload 与上面的快照**同 JSON 形状**，跑完推一帧 `complete`；`404` 同快照端点。断线只停推，不取消 run。
+
+**`GET /api/explore/runs/{runID}/research-contexts`** — 读回这一轮**已落库**的研究坐标（V3.0 M0 消费腿；2026-12-07 新增）。
+
+为什么读库而不是读内存快照：内存里的 run 在进程重启后就没了，而「旧 run / artifact / evidence 仍可读且明确 `legacy`/`unfrozen`」是 M0 出口 #4；`ai.experiments` 的行才是历史读面的真相源。
+
+响应 `200`：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `run_id` | string | 本轮标识 |
+| `count` | int | 读回的行数；`0` = 这一轮库里没有尝试行（真答案，不是读失败） |
+| `experiments` | `ResearchContextView[]` | 按 `seq` 升序 |
+
+`ResearchContextView`：`experiment_id`(int64) / `seq`(int) / `status`(string) / `state`(string) / `research_context`(object, 仅 present) / `reason`(string, 仅 invalid) / `promotable`(bool)。
+
+**三态（不可合并）**：
+
+| `state` | 判定 | `promotable` |
+|---|---|---|
+| `present` | `params.research_context` 存在且经契约 `ParseResearchContext`（严格解码 + `Validate`）通过 | `true` |
+| `legacy_unfrozen` | 该键**不存在** —— 旧轮次不写坐标，这是它的合法形态 | `false` |
+| `invalid` | 该键存在但解码/校验失败 —— **账本漂移**，契约原文进 `reason` | `false` |
+
+`invalid` **不得**降级成 `legacy_unfrozen`（那会把漂移藏起来）；`legacy_unfrozen` **不得**被读成「空坐标」。
+错误：`503 research_context_unavailable` —— 读面未装配，或读库失败。**不给一个看起来正常的空数组**（读失败与「这一轮没有坐标」必须可分）。
 
 **`POST /api/explore/runs/{runID}/stop`** — 响应 `200` `{"run_id": "...", "stopping": true}`；`404`。
 

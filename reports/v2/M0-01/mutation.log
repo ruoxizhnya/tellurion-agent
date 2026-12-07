@@ -324,3 +324,137 @@ C2 · agent ↔ orchestration 真实联调（2026-12-07 追加；上文「未覆
     4. 第 3 阶段之前失败的尝试：已登记 trial，但 ai.experiments 不写
        params.research_context（无坐标可写），预算照扣。
     5. orchestration/core 的 purge>0 窗口切分分歧需先裁决再谈 OOS 三态。
+
+================================================================================
+M0 补做 · agent→core 回测腿真跑通 + ResearchContext 读回消费（2026-12-07 追加）
+================================================================================
+
+基线
+    agent        worktree copilot-worktrees/m0-agent-consume/tellurion-agent
+                 @ a203944（= origin/main，C2 已推）
+    契约         tellurion-contracts v0.25.1（真实 tag；无 replace / go.work / 伪版本）
+    栈           C:/Users/ruoxi/Workspace/.c3-stack
+                 compose.yaml + compose.c2.yaml + compose.c3b.yaml
+                 + compose.c2-core.yaml（core 真鉴权 + 三枚服务令牌）
+                 + compose.m0-agent.yaml（ai-service 换成本工作树镜像）
+                 令牌/secret 存 .c3-stack/.env.c2-core（mode 600，全程不打印）
+
+一、回测腿的三个真实阻塞（全部实测，逐条处置）
+
+  B1 凭证：agent 的 `WithInsecureLoopback` 拒绝「非 loopback 且无凭证」。
+     `.env`（tellurion 仓）里**没有** agent↔core 服务令牌，只有
+     AI_API_KEY / AI_API_URL / AI_MODEL / TUSHARE_TOKEN / DATABASE_PASSWORD；
+     基线栈四个服务的 JWT_SECRET 在运行期为空（compose 写的是
+     `${JWT_SECRET:-}`）⇒ core 是第 3 态 open-access。
+     处置：给 analysis-service 打开真鉴权（JWT_SECRET），用 core 仓自带签发
+     入口 `tools/issue_service_token.go` 给 ai-service / orchestration /
+     analytics 各签一枚 capabilities=run:read,run:execute 的服务令牌。
+     实测：无凭证直连 core `POST /api/walkforward/metrics` ⇒ 401；
+     带令牌 ⇒ 400（空 body 的校验错误，即鉴权已通过）。
+     **未伪造、未绕过**：没有改 agent 的 fail-closed 判据，也没有用
+     loopback 例外。
+
+  B2 `initial_capital`：core 自 AD-3（CONTRACTS-REQ-02）起必填（未填与 0 都
+     400），而 agent 的 `client.BacktestRequest` **根本没有这个字段**
+     ⇒ 协议轮次与 legacy 轮次的回测全部 400。
+     首跑证据（协议 c3-real-replay-01，run fd0d03aa-…）：
+       attempt error「用户输入错误（client.RunBacktest）：回测请求（HTTP 400，
+       code=bad_request）—— core 以 4xx 拒绝：initial_capital 必填且必须为正
+       有限值（未填与 0 都拒，不再默认 1e6），得到 0」
+     处置：两个请求体补字段；协议轮次取冻结 `base_run_spec.initial_capital`
+     （ctx），legacy 轮次用部署默认 1e6（与本仓 YAML 默认、core 旧默认同值）。
+
+  B3 `locked_params`：core 自 V-40.P2 起缺锁即 400 `params_unlocked`
+     （fill_timing / slippage_rate / commission_rate 三键全必填）。
+     次跑证据（协议 c2-stack-ok，run d607fe7e-…）：
+       attempt error「平台配置错误（client.RunBacktest）：回测请求体字段
+       locked_params —— core 以 400 params_unlocked 拒绝：请求没有锁定参数块
+       （没有锁定的运行不算可复现结果）…（declare "fill_timing",
+       "slippage_rate", "commission_rate"）」
+     处置：协议轮次**原样声明冻结值**；技能显式声明的锁优先；都没有就保持 nil
+     （可见的 400，不代填一份自述的锁）。
+
+二、真栈证据（core 全闸 + 真实服务令牌）
+
+  协议 c3-real-replay-e2e-20261207120943/v1（hash fd0b2f308ca9f52ba05684c66ba
+  374b53547ad7e2a2a2292a9b16d9762a13806），请求 max_tries=1：
+    POST /api/explore/runs ⇒ 200，run d29c2974-2d81-4c85-a140-384ab61a890e
+    （stock_pool_size=50、window_bars=451、purge 2 + embargo 2）
+    attempt seq=0：ok=true、experiment_id=12、sharpe=-1.2106914844691665
+    research_context.trial_id=055bcbeba67fc01f2acb96da105928f5
+    core 侧 backtest_id=475c1d46-1db5-4113-8626-2f708392d86a 实跑
+    （日志逐日推进，strategy=expression_template、fill_timing=next_open、
+     区间 2025-01-02..2026-11-13）
+    DB：ai.experiments id=12 has_rc=t、registration_mode=retrospective_replay
+
+  读回消费端点 `GET /api/explore/runs/{runID}/research-contexts` 真栈三态：
+    present        run d29c2974-…  exp 12  promotable=true
+    legacy_unfrozen run 4c84c67c-… exp 4   promotable=false（C2 的旧轮次）
+    未知 run        count=0、experiments=[]（真答案，不是 503）
+
+三、破坏验证（N1~N5；改动前 / 改坏态 / 还原后 SHA256 三态）
+
+  N1 · pkg/ai/research/consume.go：缺键（legacy）改判 present
+       go test ./pkg/ai/research -run TestConsume -count=1
+       ⇒ FAIL：TestConsume_AbsentIsLegacyUnfrozen  want legacy_unfrozen, got "present"
+       MUTATION_N1_EXIT=1
+       改动前 = 还原后 SHA256 = d2f37128191ebcf074dc3bf06550323f747ac3457d7a1e837faec86effdb45d0
+       改坏态 SHA256          = 140599be4c46978c10941f488d28d3ea70b2158605ac72ec336c68e0a1b2058d
+       RESTORED_N1_EXIT=0
+  N2 · pkg/ai/research/consume.go：invalid 降级成 legacy_unfrozen
+       ⇒ FAIL：TestConsume_InvalidIsNotDowngradedToLegacy（未知字段 / trial_id 非
+         32 位 / 词表越界 / 缺 protocol_ref 四条全红：want invalid, got
+         "legacy_unfrozen"）
+       MUTATION_N2_EXIT=1
+       改动前 = 还原后 SHA256 = d2f37128191ebcf074dc3bf06550323f747ac3457d7a1e837faec86effdb45d0
+       改坏态 SHA256          = 058d1ee953b22c43cbe9402b7a6fd103d73d261ca10989600f9694f2d81ec5ce
+       RESTORED_N2_EXIT=0
+  N3 · cmd/ai/handlers_explore_research_contexts.go：读库失败降级成 200 空数组
+       go test ./cmd/ai -run TestResearchContexts -count=1
+       ⇒ FAIL：TestResearchContexts_ReadFailureIs503  expected 503 / actual 200；
+         body 不含 research_context_unavailable
+       MUTATION_N3_EXIT=1
+       改动前 = 还原后 SHA256 = 42acb76c2b2b207bcf100fecba661eefe80eb0c882bb165e275c690a82897f77
+       改坏态 SHA256          = 5e70613650077bac75656a343d8f300366e106c2ec7ebbf2aac78ba1f1adcbf6
+       RESTORED_N3_EXIT=0
+  N4 · cmd/ai/http_runner.go：忽略 ctx 里的协议冻结锁
+       go test ./cmd/ai -run TestHTTPBacktestRunner_ -count=1
+       ⇒ FAIL：TestHTTPBacktestRunner_FrozenLockFromContext
+         「协议冻结口径必须以 locked_params 发出」
+       MUTATION_N4_EXIT=1
+       改动前 = 还原后 SHA256 = 1123f626ed80a3230e30b3c9a020d14c5b4629bcd957efa803fd3b2e7455039c
+       改坏态 SHA256          = 4c00bbf9568d17973a5e4a7c04b310a124861eb828499822795b34c755358958
+       RESTORED_N4_EXIT=0
+  N5 · cmd/ai/http_runner.go：忽略 ctx 里的冻结本金
+       ⇒ FAIL：TestHTTPBacktestRunner_FrozenCapitalFromContextWins
+         expected 2.5e+06 / actual 1e+06
+       MUTATION_N5_EXIT=1
+       改动前 = 还原后 SHA256 = 1123f626ed80a3230e30b3c9a020d14c5b4629bcd957efa803fd3b2e7455039c
+       改坏态 SHA256          = a67d38094a11372cb4df3204b55de184361ce20520eecc8c0255bd6c55a6cb98
+       RESTORED_N5_EXIT=0
+
+四、本地门（本工作树，未接 TEST_DATABASE_DSN ⇒ 库侧用例按设计 skip）
+
+    gofmt -l .            无输出
+    go build ./...        EXIT=0
+    go vet ./...          EXIT=0
+    go test ./... -count=1 -p 1 -coverprofile=coverage.out   EXIT=0（0 FAIL）
+    覆盖率 total          68.9%（门 60%）
+    go test ./... -race -count=1 -p 1                        EXIT=0（0 FAIL，无 DATA RACE）
+                                                          （CGO_ENABLED=1、CC=gcc；
+                                                           WinLibs GCC 16.2.0）
+
+五、如实边界
+
+    - **legacy 轮次的回测仍跑不通**：core 要求 locked_params，legacy 没有冻结口径
+      可声明；本轮不代填。需裁决 legacy 的锁值来源。
+    - agent 实际跑的是 expression_template，**不等于**协议冻结的
+      base_run_spec.strategy=momentum —— 冻结策略标识在 agent 侧未被消费。
+    - 协议冻结的 commission_rate / slippage_rate 已由 agent 声明进 locked_params，
+      但 core 的 POST /api/backtest 契约没有成本字段，实际生效值仍来自 core 部署
+      配置；seed 无处可发。
+    - core 开全闸后，orchestration 的 OOS 证据腿读 `GET /api/backtest/{id}/report`
+      被能力闸拒（no_capability_for_route）—— 属 core 路由能力表缺口。
+    - 读面的 503 两条（未装配 / 读库失败）只由单测覆盖，未在真栈注入故障验证。
+    - 既有红 `TestExperimentCount_PersistsAcrossRestart`（ec9aeab 起）本轮未修；
+      本机无 TEST_DATABASE_DSN 时该用例按设计 skip，不影响上面 EXIT=0。

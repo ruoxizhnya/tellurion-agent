@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-10-25
-verified-by: QT-32-A —— copilot 那条链路终点改到「沙箱编译 + promote 闸门」，生成链逐段落 ai.generation_chain
+last-verified: 2026-12-07
+verified-by: 2026-12-07 M0 补做 —— 探索一轮补「出网带 initial_capital / locked_params」与「读回已落库研究坐标」两段；此前：QT-32-A —— copilot 那条链路终点改到「沙箱编译 + promote 闸门」，生成链逐段落 ai.generation_chain
 ---
 
 # Dataflow — tellurion-agent
@@ -64,11 +64,14 @@ POST /api/copilot/generate
 
 ### 探索一轮
 1. `POST /api/explore/runs` → 建 run（内存态）+ 返回 `runID`
-2. 后台 goroutine 跑 loop：每轮 attempt → 组策略 → 一次 `POST /api/backtest`（core 的 `expression_template` + `strategy_params`）。异步 goroutine 的 ctx 必须保留入站 JWT（`WithBearerTokenInContext`），否则回测客户端 fail-closed
+2. 后台 goroutine 跑 loop：每轮 attempt → 组策略 → 一次 `POST /api/backtest`（core 的 `expression_template` + `strategy_params`）。异步 goroutine 的 ctx 必须保留入站 JWT（`WithBearerTokenInContext`），否则回测客户端 fail-closed。**出网请求另带两项运行级输入**（2026-12-07 补做）：
+   - `initial_capital`：core 自 AD-3 起必填（未填与 0 都 400）。协议轮次取冻结的 `base_run_spec.initial_capital`（handler 放进 ctx，`WithInitialCapitalInContext`）；legacy 轮次用部署默认 1e6（与本仓 YAML 默认、core 旧默认同值，行为不变）。
+   - `locked_params`：core 自 V-40.P2 起没有这个块就 400 `params_unlocked`（`fill_timing` / `slippage_rate` / `commission_rate` 三键全必填）。协议轮次原样声明冻结值（`WithLockedParamsInContext`）；技能显式声明的锁优先；**都没有就保持 nil** —— 缺锁是可见的 400，不代填一份自述的锁。
 3. 每次 attempt 落 `ai.experiments`（**QT-17 ④ 起单写**）：`main.go` 把 `*aistore.Store` 直接注入 pipeline / explore 的 sink，双写适配器已删除；legacy `public.experiments` 在存量环境**停写并冻结**在 30 行（历史行已回填归档，行级对拍 0 差异），**core 的建表 DDL 已于 2026-11-10 随 `SVC-CORE-AI-RETIRE` 删除**（新环境无此表）。`parent_id` 因此直接在 `ai` 的 id 空间内自洽，不再需要 legacyID→aiID 映射
 4. V3.0 M0-01 协议化研究（可选）：请求带 `protocol_ref` 时，**启动前**先读 orchestration 的 `GET /api/research/protocols/{id}/{version}` 与 data 的 `GET /internal/research/universes/{id}/{version}`（owner 读面给的是**身份 + `canonical`**；本仓把 canonical 原样还原成对象、补回 `content_hash` / `frozen_at` 两个派生字段后交契约严格解码：未知字段拒绝、hash 由契约重算比对 —— **本仓不重算 canonical、不自己算 hash**），并拒绝任何覆盖冻结字段的请求；随后每次 attempt 先 `POST .../replay`（幂等键 `run_id#seq`）取 `trial_id`，把契约 `research_context` 写进该次 experiment 的 `params`。replay 受理失败 ⇒ 该次 attempt 失败（`error` 带服务端原文）且 `research_context` 为 null，不伪造坐标；`research_context` 落库失败 ⇒ 该次 attempt 判失败并记 `params.degraded.research_context=failed`。owner 的非 2xx 按 `code` 分流成 401 / 403 / 404 / 409（hash / 预算 / 状态冲突三类分开）/ 503（依赖未装配），映射表见 `docs/api-schema.md` §1.1。无 `protocol_ref` 的旧请求在轮次读面标 `registration_mode=legacy_unfrozen`，不写 `research_context`（契约只有 retrospective 一态），行为不变、不可晋级。
-5. ui 订阅 `GET .../stream`：每 tick 推 `progress`（快照与轮询端点同形状）
-6. 结束推 `complete`；`POST .../stop` 只停调度，不 cancel 正在跑的回测
+5. **读回已落库的研究坐标（V3.0 M0 消费腿，2026-12-07）**：`GET /api/explore/runs/{runID}/research-contexts` 从 `ai.experiments` 读回每行的 `params->'research_context'`（原样 JSONB + 「键在不在」分开取），交 `research.Consume` 判三态 —— `present`（契约严格解码 + `Validate` 通过，可晋级）/ `legacy_unfrozen`（键不存在，旧轮次的合法形态，不可晋级）/ `invalid`（键存在但读不懂，账本漂移，原文进 `reason`，**不降级成 legacy**）。读面未装配或读库失败 ⇒ 503 `research_context_unavailable`，不给空数组冒充「没有坐标」。内存里的 run 重启即失，落库的行才是历史读面的真相源。
+6. ui 订阅 `GET .../stream`：每 tick 推 `progress`（快照与轮询端点同形状）
+7. 结束推 `complete`；`POST .../stop` 只停调度，不 cancel 正在跑的回测
 
 ### 候选生成与落库（DBT-18）
 - `POST /api/explore/runs` 接受 `seed`（未传则墙上时钟，实际值回显并写入日志 / `ai.experiments.hypothesis`）和 `proposer=tpe|mcts`；两者都实现 `loop.Proposer`，编排层不变。

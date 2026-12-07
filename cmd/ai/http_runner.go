@@ -27,23 +27,68 @@ import (
 
 // ── 回测 ──────────────────────────────────────────────────────────────
 
+// DefaultInitialCapital 是本进程在调用方没有声明本金时发出去的值。
+//
+// core 自 AD-3 起把 `initial_capital` 变成必填（未填与 0 都 400），而本仓
+// 的 YAML 生成器默认就是 1e6（`pkg/ai/yaml` 的 `initial_capital`），core 旧的
+// 隐式默认也是 1e6 —— 取同一个值，legacy 轮次的行为因此不变。协议轮次**不**
+// 用它：探索 handler 把冻结的 `base_run_spec.initial_capital` 放进 ctx，
+// runner 优先取 ctx。
+const DefaultInitialCapital = 1_000_000
+
+// RunnerOption 配置 runner 的运行级默认值。
+type RunnerOption func(*runnerOptions)
+
+type runnerOptions struct {
+	initialCapital float64
+}
+
+// WithDefaultInitialCapital 覆盖部署默认本金（必须为正，否则忽略）。
+func WithDefaultInitialCapital(v float64) RunnerOption {
+	return func(o *runnerOptions) {
+		if v > 0 {
+			o.initialCapital = v
+		}
+	}
+}
+
+func resolveRunnerOptions(opts []RunnerOption) runnerOptions {
+	o := runnerOptions{initialCapital: DefaultInitialCapital}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// initialCapitalOf 取本次请求实际发出去的本金：ctx 声明优先，否则部署默认。
+func initialCapitalOf(ctx context.Context, fallback float64) float64 {
+	if v, ok := client.InitialCapitalFromContext(ctx); ok {
+		return v
+	}
+	return fallback
+}
+
 // HTTPBacktestRunner 实现 contracts.BacktestRunner。
 type HTTPBacktestRunner struct {
 	c *client.BacktestClient
 	// pools 把 universe 解析成显式股票池。它是本进程唯一的回测出网点，
 	// 因此也是「别名解析」唯一该落的地方。
 	pools *StockPoolResolver
+	// initialCapital 是部署默认本金；ctx 里声明的冻结值优先于它。
+	initialCapital float64
 }
 
 // NewHTTPBacktestRunner 构造 HTTP 回测适配器。nil 依赖是装配错误，fail loud。
-func NewHTTPBacktestRunner(c *client.BacktestClient, pools *StockPoolResolver) *HTTPBacktestRunner {
+func NewHTTPBacktestRunner(c *client.BacktestClient, pools *StockPoolResolver, opts ...RunnerOption) *HTTPBacktestRunner {
 	if c == nil {
 		panic("cmd/ai: NewHTTPBacktestRunner called with nil BacktestClient")
 	}
 	if pools == nil {
 		panic("cmd/ai: NewHTTPBacktestRunner called with nil StockPoolResolver")
 	}
-	return &HTTPBacktestRunner{c: c, pools: pools}
+	return &HTTPBacktestRunner{c: c, pools: pools, initialCapital: resolveRunnerOptions(opts).initialCapital}
 }
 
 // RunBacktest 实现 contracts.BacktestRunner（无策略参数）。
@@ -98,15 +143,26 @@ func (r *HTTPBacktestRunner) run(
 	if err != nil {
 		return nil, err
 	}
-	// 本金（initial_capital）由另一路改动接入：本提交只保留出网声明，
-	// 不携带未落地的半成品（否则 HEAD 会依赖未提交的 client API 而不可构建）。
+	// 本金：core 自 AD-3 起必填（未填与 0 都 400）。协议轮次的冻结值由
+	// handler 放进 ctx；没有声明时用部署默认，**不**再让 core 猜。
+	//
+	// 锁定口径：core 自 V-40.P2 起没有 locked_params 就 400 params_unlocked。
+	// 显式入参（技能声明的锁）优先；否则取 ctx 里协议冻结的那一份；都没有就
+	// 保持 nil —— 缺锁是可见的 400，不在这里代填一份自述的锁。
+	lock := locked
+	if lock == nil {
+		if lp, ok := client.LockedParamsFromContext(ctx); ok {
+			lock = &lp
+		}
+	}
 	req := client.BacktestRequest{
 		Strategy:       strategyName,
 		StockPool:      pool,
 		StartDate:      startDate,
 		EndDate:        endDate,
+		InitialCapital: initialCapitalOf(ctx, r.initialCapital),
 		StrategyParams: strategyParams,
-		LockedParams:   locked,
+		LockedParams:   lock,
 	}
 
 	outcome, err := r.c.RunBacktest(ctx, req)
@@ -127,15 +183,16 @@ func (r *HTTPBacktestRunner) run(
 
 // HTTPWalkForwardRunner 实现 builtin.WalkForwardRunner。
 type HTTPWalkForwardRunner struct {
-	c *client.BacktestClient
+	c              *client.BacktestClient
+	initialCapital float64
 }
 
 // NewHTTPWalkForwardRunner 构造 HTTP walk-forward 适配器。
-func NewHTTPWalkForwardRunner(c *client.BacktestClient) *HTTPWalkForwardRunner {
+func NewHTTPWalkForwardRunner(c *client.BacktestClient, opts ...RunnerOption) *HTTPWalkForwardRunner {
 	if c == nil {
 		panic("cmd/ai: NewHTTPWalkForwardRunner called with nil BacktestClient")
 	}
-	return &HTTPWalkForwardRunner{c: c}
+	return &HTTPWalkForwardRunner{c: c, initialCapital: resolveRunnerOptions(opts).initialCapital}
 }
 
 // NetworkTargets 返回本 runner 的出网声明（只打 core 分析服务）。
@@ -166,6 +223,7 @@ func (r *HTTPWalkForwardRunner) RunWalkForward(
 		StockPool:         stockPool,
 		StartDate:         startDate,
 		EndDate:           endDate,
+		InitialCapital:    initialCapitalOf(ctx, r.initialCapital),
 		WalkForwardParams: params,
 		PurgeEmbargo: client.PurgeEmbargo{
 			PurgeDays:   band.PurgeDays,

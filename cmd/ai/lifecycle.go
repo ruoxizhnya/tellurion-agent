@@ -83,6 +83,9 @@ func loadConfig(defaultPath string) (*viper.Viper, error) {
 	// V3.0 M0-01 协议化研究：orchestration 的协议读面/replay 与自己的服务 token。
 	// 与 core/data 的 token 分开注入 —— 下游权限面不同（orchestration 能写协议账）。
 	_ = v.BindEnv("research_service.token", "RESEARCH_SERVICE_TOKEN")
+	// 部署默认本金：core 自 AD-3 起 initial_capital 必填，legacy 轮次没有协议
+	// 冻结值可声明，用它兜底（未设置 ⇒ DefaultInitialCapital = 1e6）。
+	_ = v.BindEnv("backtest.initial_capital", "BACKTEST_INITIAL_CAPITAL")
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, err

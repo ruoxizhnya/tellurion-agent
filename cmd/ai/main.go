@@ -123,8 +123,10 @@ func main() {
 			Msg("data_service.token is empty: index-constituent / trading-calendar reads will 401 on a stack with JWT_SECRET; set DATA_SERVICE_TOKEN")
 	}
 	poolResolver := NewStockPoolResolver(dataClient)
-	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver)
-	wfRunner := NewHTTPWalkForwardRunner(btClient)
+	// 部署默认本金（协议轮次由 ctx 里的冻结值覆盖；未设置 ⇒ 1e6）。
+	runnerOpts := []RunnerOption{WithDefaultInitialCapital(v.GetFloat64("backtest.initial_capital"))}
+	backtestRunner := NewHTTPBacktestRunner(btClient, poolResolver, runnerOpts...)
+	wfRunner := NewHTTPWalkForwardRunner(btClient, runnerOpts...)
 
 	// 工具出网闸门（ADR-0004）：工具侧 client 挂闸门（默认拒绝、声明外拒绝、
 	// 拒绝留痕），流水线/explore 继续用不带闸门的实例 —— 同一个 core 端点，
@@ -141,8 +143,8 @@ func main() {
 	toolWfRunner := wfRunner
 	if netGuard != nil {
 		toolBtClient := btClient.CloneWithTransport(netGuard)
-		toolBacktestRunner = NewHTTPBacktestRunner(toolBtClient, poolResolver)
-		toolWfRunner = NewHTTPWalkForwardRunner(toolBtClient)
+		toolBacktestRunner = NewHTTPBacktestRunner(toolBtClient, poolResolver, runnerOpts...)
+		toolWfRunner = NewHTTPWalkForwardRunner(toolBtClient, runnerOpts...)
 	}
 	// explore 的 lookback 搜索上界要按窗口可用 bar 数派生（EXPLORE-LOOKBACK-BAR-BOUND）：
 	// bar 数取自 data 的交易日历，与成分股读取同一个 DataSourceClient（同一份凭证）。

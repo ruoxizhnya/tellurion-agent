@@ -53,6 +53,7 @@ func TestWire_WalkForwardRequestSnakeCaseAndTriState(t *testing.T) {
 		Strategy:          "expression_template",
 		StartDate:         "2021-01-01",
 		EndDate:           "2023-12-31",
+		InitialCapital:    1_000_000,
 		PurgeEmbargo:      PurgeEmbargo{PurgeDays: 5},
 		WalkForwardParams: domain.WalkForwardParams{},
 	}
@@ -77,7 +78,7 @@ func TestWire_WalkForwardRequestSnakeCaseAndTriState(t *testing.T) {
 				return r
 			}(),
 			wantTop: []string{
-				"strategy", "stock_pool", "start_date", "end_date",
+				"strategy", "stock_pool", "start_date", "end_date", "initial_capital",
 				"strategy_params", "walk_forward_params", "purge_embargo",
 			},
 			wantWFP: map[string]any{
@@ -89,7 +90,7 @@ func TestWire_WalkForwardRequestSnakeCaseAndTriState(t *testing.T) {
 		{
 			name:    "未提供窗口 = null（不是 0、也不是省略键）",
 			req:     baseReq,
-			wantTop: []string{"strategy", "start_date", "end_date", "walk_forward_params", "purge_embargo"},
+			wantTop: []string{"strategy", "start_date", "end_date", "initial_capital", "walk_forward_params", "purge_embargo"},
 			wantWFP: map[string]any{
 				"train_days": nil, "test_days": nil, "step_days": nil, "min_train_days": nil,
 			},
@@ -102,7 +103,7 @@ func TestWire_WalkForwardRequestSnakeCaseAndTriState(t *testing.T) {
 				r.WalkForwardParams = domain.WalkForwardParams{TrainDays: iptr(0)}
 				return r
 			}(),
-			wantTop: []string{"strategy", "start_date", "end_date", "walk_forward_params", "purge_embargo"},
+			wantTop: []string{"strategy", "start_date", "end_date", "initial_capital", "walk_forward_params", "purge_embargo"},
 			wantWFP: map[string]any{
 				"train_days": float64(0), "test_days": nil, "step_days": nil, "min_train_days": nil,
 			},

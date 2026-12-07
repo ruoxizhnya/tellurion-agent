@@ -262,10 +262,11 @@ func TestRunBacktest_PendingJobIsNotSuccess(t *testing.T) {
 func TestRunBacktest_RequestMatchesCoreContract(t *testing.T) {
 	stub, c := newStub(t, completedFlatBody)
 	_, err := c.RunBacktest(context.Background(), BacktestRequest{
-		Strategy:  "momentum",
-		StockPool: []string{"600000.SH"},
-		StartDate: "2024-01-01",
-		EndDate:   "2024-06-01",
+		Strategy:       "momentum",
+		StockPool:      []string{"600000.SH"},
+		StartDate:      "2024-01-01",
+		EndDate:        "2024-06-01",
+		InitialCapital: 1_000_000,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -279,7 +280,9 @@ func TestRunBacktest_RequestMatchesCoreContract(t *testing.T) {
 	if err := json.Unmarshal(req.Body, &body); err != nil {
 		t.Fatalf("请求体不是 JSON：%v（body=%s）", err, req.Body)
 	}
-	want := []string{"strategy", "stock_pool", "start_date", "end_date"}
+	// initial_capital 自 core AD-3（CONTRACTS-REQ-02）起必填：未填与显式 0 都 400，
+	// 所以它必须在键集里，且发出去的是正数。
+	want := []string{"end_date", "initial_capital", "start_date", "stock_pool", "strategy"}
 	if len(body) != len(want) {
 		t.Errorf("请求键集应与契约一致：want %v got %v", want, keysOf(body))
 	}
@@ -287,6 +290,13 @@ func TestRunBacktest_RequestMatchesCoreContract(t *testing.T) {
 		if _, ok := body[k]; !ok {
 			t.Errorf("请求缺契约字段 %q，got %v", k, keysOf(body))
 		}
+	}
+	var capital float64
+	if err := json.Unmarshal(body["initial_capital"], &capital); err != nil {
+		t.Fatalf("initial_capital 不是数字：%v（raw=%s）", err, body["initial_capital"])
+	}
+	if capital != 1_000_000 {
+		t.Errorf("initial_capital 应原样发出：want 1000000 got %v", capital)
 	}
 	if _, ok := body["strategy_name"]; ok {
 		t.Error("请求里不许出现 strategy_name：core 的 BacktestRequest 没有这个字段")
