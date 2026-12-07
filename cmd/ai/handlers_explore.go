@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"github.com/ruoxizhnya/tellurion-kit/httpserver"
 	aicausal "tellurion-agent/pkg/ai/causal"
 	"tellurion-agent/pkg/ai/client"
@@ -154,13 +155,14 @@ type exploreMarkSink interface {
 
 // researchSource 是 V3.0 M0-01 的协议读面 + replay 受理面。
 //
-// *client.ResearchClient 满足它；测试注入 httptest 驱动的真客户端，或直接
-// 注入替身。凭证由客户端自己按 ctx/服务 token 解析，handler 只负责把入站
-// JWT 放进 ctx —— 无凭证时客户端 fail-closed，handler 映射成 401。
+// 形状走 `tellurion-contracts/research`：*client.ResearchClient 满足它；测试
+// 注入 httptest 驱动的真客户端，或直接注入替身。凭证由客户端自己按 ctx/服务
+// token 解析，handler 只负责把入站 JWT 放进 ctx —— 无凭证时客户端 fail-closed，
+// handler 映射成 401。
 type researchSource interface {
-	GetProtocol(ctx context.Context, ref research.ProtocolRef) (*research.Protocol, error)
-	GetUniverse(ctx context.Context, ref research.ProtocolRef) (*research.Universe, error)
-	SubmitReplay(ctx context.Context, ref research.ProtocolRef, idempotencyKey string) (*client.Trial, error)
+	GetProtocol(ctx context.Context, ref studied.ProtocolRef) (*studied.ResearchProtocol, error)
+	GetUniverse(ctx context.Context, ref studied.SpecRef) (*studied.UniverseSpec, error)
+	SubmitReplay(ctx context.Context, ref studied.ProtocolRef, idempotencyKey string) (*client.Trial, error)
 }
 
 // biasInput 组装这一轮的偏差维输入（P2-4）。
@@ -199,6 +201,9 @@ type exploreRun struct {
 	// 所以「这一轮用的哪个 seed、哪个提议器」有库里的行可查。
 	seed     int64
 	proposer string
+	// registrationMode 是本轮的研究口径读面标签（M0-01）：
+	// retrospective_replay（协议轮次）或 legacy_unfrozen（旧请求）。
+	registrationMode string
 }
 
 // StartExploreRequest 启动一轮探索的请求。
@@ -227,7 +232,7 @@ type StartExploreRequest struct {
 	// 提供后：日期 / 票池 / 回测窗口 / max_tries 都取协议值；请求里的同名字段
 	// 只允许与冻结值一致，不一致即 400（不是「以请求为准」）。不提供时是
 	// legacy/unfrozen：保持既有行为，但本轮不具晋级资格。
-	ProtocolRef *research.ProtocolRef `json:"protocol_ref"`
+	ProtocolRef *studied.ProtocolRef `json:"protocol_ref"`
 }
 
 // AttemptView 是一次尝试的对外视图。
@@ -251,8 +256,8 @@ type AttemptView struct {
 	// v2 口径：模型挂了可以继续跑，但「用的是规则结果」必须可见。
 	Degraded aistore.Degradation `json:"degraded,omitempty"`
 
-	// ResearchContext 是这次尝试的研究坐标（M0-01）；nil = 未启用。
-	ResearchContext *research.Context `json:"research_context,omitempty"`
+	// ResearchContext 是这次尝试的研究坐标（M0-01，契约类型）；nil = 未启用。
+	ResearchContext *studied.ResearchContext `json:"research_context,omitempty"`
 }
 
 // ExploreStatusResponse 是一轮探索的实时状态。
@@ -268,9 +273,13 @@ type ExploreStatusResponse struct {
 	// Seed / Proposer 是这一轮的可复现坐标（DBT-18）。
 	Seed     int64  `json:"seed"`
 	Proposer string `json:"proposer"`
-	// ResearchContext 是每次尝试的协议化研究坐标（M0-01）；legacy 轮次
-	// 也带 registration_mode=legacy_unfrozen，不写成「已冻结」。
-	ResearchContext *research.Context `json:"research_context,omitempty"`
+	// RegistrationMode 是本轮研究口径标签（M0-01）：协议轮次是
+	// retrospective_replay，旧请求是 legacy_unfrozen。它不是契约枚举的复制，
+	// 而是读面词 —— legacy 轮次没有 research_context（契约只允许一态）。
+	RegistrationMode string `json:"registration_mode,omitempty"`
+	// ResearchContext 是每次尝试的协议化研究坐标（M0-01，契约类型）；
+	// legacy 轮次为 nil，不写成「已冻结」。
+	ResearchContext *studied.ResearchContext `json:"research_context,omitempty"`
 }
 
 // NewExploreHandler 构造探索处理器。
@@ -582,6 +591,11 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		seed:     seed,
 		proposer: proposerName,
 	}
+	if plan != nil {
+		run.registrationMode = string(research.RegistrationRetrospectiveReplay)
+	} else {
+		run.registrationMode = research.LegacyUnfrozen
+	}
 	log.Printf("explore run %s: proposer=%s seed=%d", runID, proposerName, seed)
 	h.mu.Lock()
 	h.runs[runID] = run
@@ -603,12 +617,13 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 			StockPool:   pool,
 			// M0-01：每次尝试都带研究坐标。legacy 轮次也带（标 legacy_unfrozen）；
 			// 协议轮次在跑前向 orchestration 登记 trial，失败则该次尝试失败可见。
-			ResearchTrial: func(callCtx context.Context, seq int) (*research.Context, error) {
+			ResearchTrial: func(callCtx context.Context, seq int) (*studied.ResearchContext, error) {
 				if plan == nil {
-					legacy := research.LegacyContext()
-					return &legacy, nil
+					// legacy/unfrozen：契约没有这一态，因此不写研究坐标；
+					// 轮次读面单独标 legacy_unfrozen。
+					return nil, nil
 				}
-				trial, err := h.research.SubmitReplay(callCtx, *plan.ProtocolRef(),
+				trial, err := h.research.SubmitReplay(callCtx, plan.ProtocolRef(),
 					fmt.Sprintf("%s#%d", runID, seq))
 				if err != nil {
 					return nil, err
@@ -658,7 +673,7 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 			"purge_embargo":        plan.PurgeEmbargo,
 			"trial_budget":         plan.MaxTrials,
 			"registration_mode":    research.RegistrationRetrospectiveReplay,
-			"evidence_eligibility": research.EligibilityResearchOnly,
+			"evidence_eligibility": research.EvidenceResearchOnly,
 		})
 		return
 	}
@@ -671,8 +686,8 @@ func (h *ExploreHandler) Start(c *gin.Context) {
 		// 可查，否则「为什么这轮最多只试到 57」在库与日志里都找不到依据。
 		"lookback_min": lbMin, "lookback_max": lbMax, "window_bars": windowBars,
 		// legacy/unfrozen：没有 protocol_ref 的旧请求，保持既有行为但不可晋级。
-		"registration_mode":    research.RegistrationLegacyUnfrozen,
-		"evidence_eligibility": research.EligibilityResearchOnly,
+		"registration_mode":    research.LegacyUnfrozen,
+		"evidence_eligibility": research.EvidenceResearchOnly,
 	})
 }
 
@@ -868,11 +883,12 @@ func (h *ExploreHandler) statusOf(runID string, run *exploreRun) ExploreStatusRe
 	}
 
 	resp := ExploreStatusResponse{
-		RunID:    runID,
-		Running:  !run.done,
-		Attempts: views,
-		Seed:     run.seed,
-		Proposer: run.proposer,
+		RunID:            runID,
+		Running:          !run.done,
+		Attempts:         views,
+		Seed:             run.seed,
+		Proposer:         run.proposer,
+		RegistrationMode: run.registrationMode,
 	}
 	if run.result != nil {
 		resp.Stopped = string(run.result.Stopped)

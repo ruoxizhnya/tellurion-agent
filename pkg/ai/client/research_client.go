@@ -12,16 +12,22 @@ import (
 	"strings"
 	"time"
 
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
+
 	"tellurion-agent/pkg/ai/research"
 )
 
 // ResearchClient 是 orchestration / data 的 research 读面与 replay 受理面
 // （V3.0 M0-01，设计 §7.1–§7.4）。
 //
-// 它沿用本包既有的鉴权模型：入站 JWT（WithTokenFromContext）优先，其次服务间
-// token（WithServiceToken）。与 BacktestClient 不同的地方只有一处：
-// **没有 loopback 匿名例外** —— 协议校验与 trial 登记是研究证据的坐标，
-// 无凭证时直接拒绝（ErrResearchNoCredentials），不降级成匿名调用。
+// 形状一律走 `tellurion-contracts/research` 的严格解码入口
+// （`ParseResearchProtocol` / `ParseUniverseSpec`）：那是「未知字段拒绝 +
+// content_hash 重算比对」的唯一实现，本包不再自己解一遍。
+//
+// 鉴权沿用本包既有模型：入站 JWT（WithTokenFromContext）优先，其次服务间
+// token（WithServiceToken）。与 BacktestClient 不同的只有一处：**没有 loopback
+// 匿名例外** —— 协议校验与 trial 登记是研究证据的坐标，无凭证直接拒绝
+// （ErrResearchNoCredentials），不降级成匿名调用。
 //
 // 只在 protocol_ref 这条腿上使用；legacy/unfrozen 请求不经过这里，既有行为不变。
 type ResearchClient struct {
@@ -29,9 +35,8 @@ type ResearchClient struct {
 	dataURL         string
 	httpClient      *http.Client
 	auth            authSettings
-	// dataToken 是 data 读面（UniverseSpec）的服务 token。空则回落到
-	// 与 orchestration 同一条凭证链 —— data 的 service 档与 orchestration 的
-	// 凭证在部署里可以分开注入。
+	// dataToken 是 data 读面（UniverseSpec）的服务 token；空则回落到
+	// 与 orchestration 同一条凭证链。
 	dataToken string
 }
 
@@ -41,10 +46,11 @@ var ErrResearchNoCredentials = errors.New("research request has no bearer token 
 // ErrResearchNotFound 表示协议/宇宙不存在（404 / 422）—— 引用不可读，不得猜默认。
 var ErrResearchNotFound = errors.New("research object not found")
 
-// ErrResearchHashMismatch 表示 ref 与 owner 仓登记值不一致（409 ref_hash_mismatch）。
+// ErrResearchHashMismatch 表示 ref 与 owner 仓登记值不一致，或契约重算出
+// `ErrHashMismatch`（→ 409 ref_hash_mismatch）。
 var ErrResearchHashMismatch = errors.New("research content_hash mismatch")
 
-// ErrResearchRejected 是其余非 2xx 的兜底哨兵；错误文案带服务端原文。
+// ErrResearchRejected 是其余非 2xx 与解码失败的兜底哨兵；错误文案带服务端原文。
 var ErrResearchRejected = errors.New("research request rejected")
 
 // NewResearchClient 构造 research 客户端。
@@ -78,51 +84,64 @@ func (c *ResearchClient) Configured() bool {
 }
 
 // GetProtocol 读回冻结协议并校验 ref（id/version/content_hash 三向一致）。
-func (c *ResearchClient) GetProtocol(ctx context.Context, ref research.ProtocolRef) (*research.Protocol, error) {
+//
+// 解码走契约的 `ParseResearchProtocol`：未知字段、缺字段、hash 与 canonical
+// 重算值不符都会在解码期失败 —— 客户端不是「自己再算一遍」，而是消费契约的判定。
+func (c *ResearchClient) GetProtocol(ctx context.Context, ref studied.ProtocolRef) (*studied.ResearchProtocol, error) {
 	if err := ref.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", research.ErrProtocolInvalid, err)
 	}
 	if !c.Configured() {
 		return nil, fmt.Errorf("orchestration research base URL 未装配：拒绝读取协议 %s/%s", ref.ProtocolID, ref.Version)
 	}
 	path := "/api/research/protocols/" + url.PathEscape(ref.ProtocolID) + "/" + url.PathEscape(ref.Version)
-	var out research.Protocol
-	if err := c.doJSON(ctx, c.orchestratorURL, "", http.MethodGet, path, nil, &out); err != nil {
+	raw, err := c.doRaw(ctx, c.orchestratorURL, "", http.MethodGet, path, nil)
+	if err != nil {
 		return nil, fmt.Errorf("读取协议 %s/%s 失败: %w", ref.ProtocolID, ref.Version, err)
 	}
-	if err := out.Validate(); err != nil {
-		return nil, err
+	proto, err := studied.ParseResearchProtocol(raw)
+	if err != nil {
+		return nil, classifyDecodeError("协议", err)
 	}
-	if err := out.ValidateRef(ref); err != nil {
+	if err := research.ValidateProtocolRef(&proto, ref); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrResearchHashMismatch, err)
 	}
-	return &out, nil
+	return &proto, nil
 }
 
-// GetUniverse 从 data 读回协议引用的 UniverseSpec 成员表，并校验三元组。
-func (c *ResearchClient) GetUniverse(ctx context.Context, ref research.ProtocolRef) (*research.Universe, error) {
+// GetUniverse 从 data 读回协议引用的 UniverseSpec，并校验三元组。
+//
+// 解码走契约的 `ParseUniverseSpec`（含 content_hash 重算比对）。
+func (c *ResearchClient) GetUniverse(ctx context.Context, ref studied.SpecRef) (*studied.UniverseSpec, error) {
 	if err := ref.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: universe_ref 不合法: %w", research.ErrProtocolInvalid, err)
 	}
 	if c.dataURL == "" {
 		return nil, fmt.Errorf("data research base URL 未装配：无法解析 universe %s/%s（拒绝按请求票池放行）",
-			ref.ProtocolID, ref.Version)
+			ref.ID, ref.Version)
 	}
-	path := "/internal/research/universes/" + url.PathEscape(ref.ProtocolID) + "/" + url.PathEscape(ref.Version)
-	var out research.Universe
-	if err := c.doJSON(ctx, c.dataURL, c.dataToken, http.MethodGet, path, nil, &out); err != nil {
-		return nil, fmt.Errorf("读取 universe %s/%s 失败: %w", ref.ProtocolID, ref.Version, err)
+	path := "/internal/research/universes/" + url.PathEscape(ref.ID) + "/" + url.PathEscape(ref.Version)
+	raw, err := c.doRaw(ctx, c.dataURL, c.dataToken, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("读取 universe %s/%s 失败: %w", ref.ID, ref.Version, err)
 	}
-	if err := out.ValidateRef(ref); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrResearchHashMismatch, err)
+	u, err := studied.ParseUniverseSpec(raw)
+	if err != nil {
+		return nil, classifyDecodeError("universe", err)
 	}
-	return &out, nil
+	if u.UniverseID != ref.ID || u.Version != ref.Version || u.ContentHash != ref.ContentHash {
+		return nil, fmt.Errorf("%w: universe_ref 指向 %s/%s@%s，读回是 %s/%s@%s",
+			ErrResearchHashMismatch, ref.ID, ref.Version, ref.ContentHash, u.UniverseID, u.Version, u.ContentHash)
+	}
+	return &u, nil
 }
 
-// Trial 是 replay 受理回执：trial 坐标、attempt 序号与父作业坐标（设计 §4.1 / §9.2）。
+// Trial 是 replay 受理回执：trial 坐标、attempt 序号与父作业坐标（设计 §4.1）。
 //
 // `parent_job_id` / `run_id` 允许为 null：父作业在受理后才建立，run 身份可能
 // 尚未产生（§4.1「run_id 可空」）。收到时原样透出，缺省时 handler 不得编造。
+// 契约不持有这份回执类型（它属于 orchestration 的提交面），因此这里保留为
+// agent 侧**读回执**形状，不是被复制的契约对象。
 type Trial struct {
 	TrialID     string  `json:"trial_id"`
 	Attempt     int     `json:"attempt"`
@@ -130,13 +149,13 @@ type Trial struct {
 	RunID       *string `json:"run_id"`
 }
 
-// SubmitReplay 按冻结协议登记一次 replay（每次提交 = 1 trial，设计 §5.2）。
+// SubmitReplay 按冻结协议登记一次 replay（每次提交 = 1 attempt，设计 §5.2）。
 //
 // 请求体只带幂等键：冻结值由协议决定，客户端**不把请求日期/票池/参数再发一遍**，
 // 避免出现「发上去的覆盖值被忽略但看起来生效了」的旧缺陷形态。
-func (c *ResearchClient) SubmitReplay(ctx context.Context, ref research.ProtocolRef, idempotencyKey string) (*Trial, error) {
+func (c *ResearchClient) SubmitReplay(ctx context.Context, ref studied.ProtocolRef, idempotencyKey string) (*Trial, error) {
 	if err := ref.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", research.ErrProtocolInvalid, err)
 	}
 	if strings.TrimSpace(idempotencyKey) == "" {
 		return nil, fmt.Errorf("%w: replay 必须带幂等键", ErrResearchRejected)
@@ -145,10 +164,14 @@ func (c *ResearchClient) SubmitReplay(ctx context.Context, ref research.Protocol
 		return nil, fmt.Errorf("orchestration research base URL 未装配：拒绝登记 trial（%s/%s）", ref.ProtocolID, ref.Version)
 	}
 	path := "/api/research/protocols/" + url.PathEscape(ref.ProtocolID) + "/" + url.PathEscape(ref.Version) + "/replay"
-	var out Trial
-	if err := c.doJSON(ctx, c.orchestratorURL, "", http.MethodPost, path,
-		map[string]string{"idempotency_key": idempotencyKey}, &out); err != nil {
+	raw, err := c.doRaw(ctx, c.orchestratorURL, "", http.MethodPost, path,
+		map[string]string{"idempotency_key": idempotencyKey})
+	if err != nil {
 		return nil, fmt.Errorf("登记 trial（%s/%s）失败: %w", ref.ProtocolID, ref.Version, err)
+	}
+	var out Trial
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("%w: replay 回执不是合法 JSON: %w", ErrResearchRejected, err)
 	}
 	if !isLowerHex32(out.TrialID) {
 		return nil, fmt.Errorf("%w: replay 回执的 trial_id 必须是 32 位小写 hex，实际 %q", ErrResearchRejected, out.TrialID)
@@ -159,23 +182,23 @@ func (c *ResearchClient) SubmitReplay(ctx context.Context, ref research.Protocol
 	return &out, nil
 }
 
-// doJSON 发一次 JSON 请求并解响应。
-func (c *ResearchClient) doJSON(ctx context.Context, baseURL, explicitToken, method, path string, body any, out any) error {
+// doRaw 发一次请求并返回响应原文（解码交给契约的严格入口）。
+func (c *ResearchClient) doRaw(ctx context.Context, baseURL, explicitToken, method, path string, body any) ([]byte, error) {
 	if baseURL == "" {
-		return fmt.Errorf("research base URL 未装配")
+		return nil, fmt.Errorf("research base URL 未装配")
 	}
 	var payload io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("序列化请求失败: %w", err)
+			return nil, fmt.Errorf("序列化请求失败: %w", err)
 		}
 		payload = bytes.NewReader(raw)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, payload)
 	if err != nil {
-		return fmt.Errorf("构造 research 请求失败: %w", err)
+		return nil, fmt.Errorf("构造 research 请求失败: %w", err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -183,31 +206,24 @@ func (c *ResearchClient) doJSON(ctx context.Context, baseURL, explicitToken, met
 
 	token := c.resolveToken(ctx, explicitToken)
 	if token == "" {
-		return ErrResearchNoCredentials
+		return nil, ErrResearchNoCredentials
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("research 请求失败: %w", err)
+		return nil, fmt.Errorf("research 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return classifyResearchStatus(resp)
+		return nil, classifyResearchStatus(resp)
 	}
-	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("解码 research 响应失败: %w", err)
-	}
-	return nil
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
-// resolveToken 按「显式服务 token > 静态 token > 入站 ctx token > 服务间 token」
-// 取值；空串即无凭证（调用方 fail-closed）。
+// resolveToken 按「显式服务 token（data 读面）> 静态 token > 入站 ctx token >
+// 服务间 token」取值；空串即无凭证（调用方 fail-closed）。
 func (c *ResearchClient) resolveToken(ctx context.Context, explicit string) string {
 	if explicit != "" {
 		return explicit
@@ -221,6 +237,16 @@ func (c *ResearchClient) resolveToken(ctx context.Context, explicit string) stri
 		}
 	}
 	return c.auth.serviceToken
+}
+
+// classifyDecodeError 把契约解码/校验错误映射成哨兵：hash 不符 → 409 语义，
+// 其余（未知字段、缺字段、枚举越界）→ 拒绝（400 语义）。
+func classifyDecodeError(object string, err error) error {
+	if errors.Is(err, studied.ErrHashMismatch) {
+		return fmt.Errorf("%w: %s content_hash 与 canonical 重算值不符: %w",
+			ErrResearchHashMismatch, object, err)
+	}
+	return fmt.Errorf("%w: %s 未通过契约校验: %w", ErrResearchRejected, object, err)
 }
 
 // classifyResearchStatus 把非 2xx 映射成哨兵 + 服务端原文。

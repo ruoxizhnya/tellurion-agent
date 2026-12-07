@@ -82,7 +82,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 - 每次尝试向 orchestration 登记一次 replay（幂等键 `run_id#seq`），返回的 `trial_id` 写进该次尝试的 `research_context`；登记失败则该次尝试失败可见（`error` 带服务端原文），不伪造坐标；
 - 读面/受理无凭证时 `401`（fail-closed，**无 loopback 匿名例外**）；协议读面未装配（`research_service.url` 为空）时带 `protocol_ref` 的请求 `503`。
 
-不带 `protocol_ref` 的请求是 `legacy/unfrozen`：行为不变，但每次尝试的 `research_context` 写 `registration_mode=legacy_unfrozen`、`protocol_ref=null`、`trial_id=null`，不可晋级。
+不带 `protocol_ref` 的请求是 `legacy/unfrozen`：行为不变，但轮次读面写 `registration_mode=legacy_unfrozen`，**每次尝试不写 `research_context`**（契约 `ResearchContext` 只有 `retrospective_replay` 一态），不可晋级。
 
 **lookback 上界派生（EXPLORE-LOOKBACK-BAR-BOUND）**：带显式区间时，`lookback_max` 取 `min(请求上界, 窗口可用 bar 数 - 1)`。`1` 是默认信号模板的最小 bar 余量（`ts_pct_change(close,N)` 需 `N+1` 根）；窗口连最小 lookback（5）都支撑不了时 400，不启动一轮注定 `zero_trades` 的探索。bar 数取自 tellurion-data 的 `GET /api/v1/trading/calendar`（与成分股读取同一条匿名只读通道）。不传区间时沿用 5..250（YAML 默认区间远超 250 根）。
 
@@ -103,7 +103,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 
 `AttemptView`：`seq`(int) / `num_trials`(int) / `hypothesis`(string) / `params`(object) / `experiment_id`(int64) / `sharpe`(float) / `ok`(bool) / `error`(string, 仅失败) / `verdict`(object, 仅成功尝试；失败为 null) / `research_context`(object, V3.0 M0；见下)。`num_trials` 是统计维实际使用的累计尝试数（含持久化基数），与进程内 `seq` 不同：重启后 `seq` 归零，`num_trials` 不会。
 
-`research_context`（`registration_mode` / `evidence_eligibility` / `protocol_ref` / `trial_id`）只作坐标，不承载结论。协议轮次为 `retrospective_replay` + 非 null 的 `protocol_ref`/`trial_id`；legacy 轮次为 `legacy_unfrozen` + `protocol_ref=null`/`trial_id=null`。该对象同时写进每次 experiment 的 `params.research_context`；写回失败时该次尝试判失败，并记 `params.degraded.research_context=failed`。
+`research_context`（`registration_mode` / `evidence_eligibility` / `protocol_ref` / `trial_id`，契约 `research.ResearchContext`）只作坐标，不承载结论。协议轮次为 `retrospective_replay` + 非 null 的 `protocol_ref`/`trial_id`；legacy 轮次**没有该对象**（`research_context` 为 null），轮次层 `registration_mode=legacy_unfrozen`。该对象同时写进每次 experiment 的 `params.research_context`；写回失败时该次尝试判失败，并记 `params.degraded.research_context=failed`。
 错误：`404` `run not found`。
 
 **`GET /api/explore/runs/{runID}/stream`** — SSE；`progress` 的 payload 与上面的快照**同 JSON 形状**，跑完推一帧 `complete`；`404` 同快照端点。断线只停推，不取消 run。

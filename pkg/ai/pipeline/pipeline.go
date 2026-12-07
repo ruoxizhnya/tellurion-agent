@@ -15,9 +15,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/ruoxizhnya/tellurion-contracts/engine"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"tellurion-agent/pkg/ai"
 	"tellurion-agent/pkg/ai/intent"
-	"tellurion-agent/pkg/ai/research"
 	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
 )
@@ -136,11 +136,11 @@ type ExperimentContext struct {
 	ParentID     *int64 // 由哪次尝试衍生而来（首轮为 nil）
 	Hypothesis   string // 假设来源：为什么试这个
 	DatasetSplit string // train / hold / test；空则按 train 记
-	// ResearchContext 是这次尝试的「协议化研究」坐标（V3.0 M0-01）。
-	// nil = 未启用研究坐标（也不会被写进 params）；非 nil 时其序列化结果
-	// 必须写进 params.research_context，写不进去就判这次尝试失败 —— 坐标
+	// ResearchContext 是这次尝试的「协议化研究」坐标（V3.0 M0-01，契约类型）。
+	// nil = 旧请求/非协议轮次，不写 params.research_context；非 nil 时其序列化
+	// 结果必须写进 params.research_context，写不进去就判这次尝试失败 —— 坐标
 	// 丢了等于「查不到这行属于哪份协议」，比没有结论更糟。
-	ResearchContext *research.Context
+	ResearchContext *studied.ResearchContext
 }
 
 type experimentCtxKey struct{}
@@ -960,7 +960,11 @@ func (p *Pipeline) recordWhatWasTried(ctx context.Context, id int64, result *Res
 			p.fail(result, StageRegister, msg)
 			return fmt.Errorf("%s", msg)
 		}
-		rc, err := ec.ResearchContext.Marshal()
+		var rc map[string]any
+		encoded, err := json.Marshal(ec.ResearchContext)
+		if err == nil {
+			err = json.Unmarshal(encoded, &rc)
+		}
 		if err != nil {
 			msg := fmt.Sprintf("研究坐标序列化失败：%v", err)
 			result.Degraded.Set("research_context", aistore.DegradedFailed, msg)

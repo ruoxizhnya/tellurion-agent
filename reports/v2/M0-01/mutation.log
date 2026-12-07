@@ -1,5 +1,77 @@
-M0-01 · agent 腿：protocol_ref / research_context / legacy
-================================================================
+M0-01 · agent 腿：protocol_ref / research_context / legacy（contracts v0.25.1）
+================================================================================
+
+设计真相源：tellurion-docs:docs/design/v3-0-m0-implementation-design.md @ f435309
+契约真相源：github.com/ruoxizhnya/tellurion-contracts/research @ v0.25.1
+（`v0.25.1` = commit 4208b17，已发 tag 并推 origin）。
+
+本仓的姿态：**不复制契约**。`pkg/ai/research` 只剩适配层（Plan / CheckOverrides /
+ValidateProtocolRef / legacy 读面词），wire 形状、canonical 与 hash 全部由契约
+的 `ParseResearchProtocol` / `ParseUniverseSpec`（严格解码 + hash 重算比对）判定。
+go.mod pin = v0.25.1；无 replace、无 go.work、无伪版本。
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/research -count=1 -v
+    go test ./pkg/ai/client -run 'TestResearchClient|TestRunWalkForward|TestWire' -count=1 -v
+    go test ./cmd/ai -run 'TestExploreProtocol|TestExploreLegacy|TestTrialWriteback|TestExploreRejects' -count=1 -v
+    go test ./pkg/ai/pipeline -run 'TestExecute_Research' -count=1 -v
+
+实测（2026-12-07）
+    research：Plan 取自契约（日期/票池/lookback/max_trials/wfa_plan/purge_embargo 逐项）；
+      universe_ref 三向不一致拒；parameter_space 缺 lookback_days 拒；
+      CheckOverrides 逐项点名字段、超预算另判 ErrTrialBudgetExhausted；
+      Context 产出契约 ResearchContext（零值/缺 trial 被契约 Validate 拒）；
+      ValidateProtocolRef 三向对账；legacy_unfrozen 仍是本仓读面词（契约无此态）。
+    client：读面走契约严格解码——hash 重算不符（含「改 canonical 不换 hash」）⇒
+      ErrResearchHashMismatch；未知字段 ⇒ 拒绝；404 ⇒ ErrResearchNotFound；
+      无凭证零请求 fail-closed（无 loopback 匿名例外）；replay 只发 idempotency_key
+      （精确键集合、无 Go 名键）；回执校验 trial_id/attempt，parent_job_id/run_id
+      可空透出；500 原文不吞。
+    cmd/ai：有效 protocol_ref 按冻结日期/票池/窗口/预算启动；每尝试带契约坐标；
+      覆盖冻结字段 400 且零 replay；超预算 409；legacy 轮次零协议读面请求、
+      registration_mode=legacy_unfrozen 且 attempts 的 research_context=nil；
+      replay 失败该尝试 error 带原文、无坐标、无 best_seq；hash 不符 409；无凭证 401。
+    pipeline：params.research_context 精确键集合（契约 JSON 落库）；update/insert
+      失败判 StageFailed 并记 Degraded["research_context"]=failed。
+    全量：gofmt 干净、go build ./...=0、go vet ./...=0、go test ./... -count=1 -p 1 全 ok；
+    walk-forward wire guard（TestRunWalkForward|TestWire）绿。
+
+破坏验证（改动前 SHA256 记录如下）
+
+  A · pkg/ai/client/research_client.go：GetProtocol 跳过 research.ValidateProtocolRef
+      go test ./pkg/ai/client -run TestResearchClient_ProtocolHashMismatchRejected -count=1
+      ⇒ FAIL：hash 不一致必须可判定为 ErrResearchHashMismatch，got <nil>
+      MUTATION_A_EXIT=1
+      改动前 SHA256 = 3597075F93CD649DC60542FFE12CB2F00EC0F2ABF76E84037727B5967B7EB1DB
+      还原后 SHA256 = 3597075F93CD649DC60542FFE12CB2F00EC0F2ABF76E84037727B5967B7EB1DB
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_A_EXIT=0（ok tellurion-agent/pkg/ai/client）
+
+  B · cmd/ai/handlers_explore.go：legacy 分支返回伪造的契约 ResearchContext
+      （retrospective_replay + 真 ref + trial）而不是 nil
+      go test ./cmd/ai -run TestExploreLegacyUnfrozen -count=1
+      ⇒ FAIL：「legacy 轮次不得携带 research_context（契约没有 legacy 一态）」，
+               got &research.ResearchContext{ProtocolID:"rp-momentum", ...}
+      MUTATION_B_EXIT=1
+      改动前 SHA256 = 734EC2A38BAB04E2F3CE3BE83C72ED4238413C0AE3060D8E849E6183EA46F34F
+      还原后 SHA256 = 734EC2A38BAB04E2F3CE3BE83C72ED4238413C0AE3060D8E849E6183EA46F34F
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_B_EXIT=0（ok tellurion-agent/cmd/ai）
+
+结论
+    「协议 hash 必须比对」与「legacy 不得伪装冻结坐标」各有一条可破坏判据：
+    改坏即红、逐字节还原即绿（哈希一致）。
+    设计 §9.3 的 #1（hash 不符拒绝）由 A 覆盖；#3（legacy 伪装）由 B 覆盖；
+    #2（重试计数）与 #4（OOS unavailable）、canonical 小数/时间归一与引用分型
+    均属 owner 仓（contracts / orchestration），本仓只消费其判定，不重算。
+
+未覆盖 / 待联调（不得声称已完成）
+    - orchestration 的 replay/trials **真实联调未做**：回执字段按设计 §4.1 透出
+      （run_id 可空），trials 计数读面未接；预算「已用 attempt」由 orchestration 409 兜底。
+    - base_run_spec 成本/seed 在 agent 请求里没有对应字段（无可拒绝项），
+      重放一致性依赖 orchestration 与 YAML 夹具。
+    - 跨仓 e2e（登记 → 重放 → OOS 三态）未跑。
+
 
 设计真相源：tellurion-docs:docs/design/v3-0-m0-implementation-design.md @ f435309
 （canonical 排除 content_hash/frozen_at/created_at；小数/时间归一；引用分型；

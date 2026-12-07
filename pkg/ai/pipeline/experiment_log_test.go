@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai"
 	"tellurion-agent/pkg/ai/intent"
-	"tellurion-agent/pkg/ai/research"
 	yamlgen "tellurion-agent/pkg/ai/yaml"
 	"tellurion-agent/pkg/aistore"
 )
@@ -207,18 +207,18 @@ func TestExecute_RecordsWhatWasTried(t *testing.T) {
 	assert.NotEmpty(t, e.StrategyName)
 }
 
-// researchContext 构造一份合法的 frozen 坐标（M0-01）。
-func researchContext(t *testing.T) *research.Context {
+// researchContext 构造一份合法的 frozen 坐标（M0-01，契约类型）。
+func researchContext(t *testing.T) *studied.ResearchContext {
 	t.Helper()
-	trialID := "33333333333333333333333333333333"
-	return &research.Context{
-		ProtocolRef: &research.ProtocolRef{
-			ProtocolID: "rp-momentum", Version: "v1",
-			ContentHash: "1111111111111111111111111111111111111111111111111111111111111111",
+	return &studied.ResearchContext{
+		ProtocolRef: studied.ProtocolRef{
+			ProtocolID:  "rp-momentum",
+			Version:     "v1",
+			ContentHash: strings.Repeat("1", 64),
 		},
-		TrialID:             &trialID,
-		RegistrationMode:    research.RegistrationRetrospectiveReplay,
-		EvidenceEligibility: research.EligibilityResearchOnly,
+		TrialID:             "33333333333333333333333333333333",
+		RegistrationMode:    studied.RegistrationRetrospectiveReplay,
+		EvidenceEligibility: studied.EvidenceResearchOnly,
 	}
 }
 
@@ -246,8 +246,8 @@ func TestExecute_WritesResearchContextInParams(t *testing.T) {
 	for _, key := range want {
 		assert.Contains(t, rc, key, "research_context 缺键 %q", key)
 	}
-	assert.Equal(t, research.RegistrationRetrospectiveReplay, rc["registration_mode"])
-	assert.Equal(t, research.EligibilityResearchOnly, rc["evidence_eligibility"])
+	assert.Equal(t, string(studied.RegistrationRetrospectiveReplay), rc["registration_mode"])
+	assert.Equal(t, string(studied.EvidenceResearchOnly), rc["evidence_eligibility"])
 	assert.Equal(t, "33333333333333333333333333333333", rc["trial_id"])
 	ref, ok := rc["protocol_ref"].(map[string]any)
 	require.True(t, ok, "protocol_ref 必须是对象")

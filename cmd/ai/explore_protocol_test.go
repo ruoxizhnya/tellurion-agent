@@ -10,53 +10,141 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	contracts "github.com/ruoxizhnya/tellurion-contracts/engine"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
+	"github.com/ruoxizhnya/tellurion-contracts/run"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai/client"
-	"tellurion-agent/pkg/ai/research"
+	agentresearch "tellurion-agent/pkg/ai/research"
 )
 
-const (
-	m0ProtocolHash = "1111111111111111111111111111111111111111111111111111111111111111"
-	m0UniverseHash = "2222222222222222222222222222222222222222222222222222222222222222"
-)
+func m0NumScalar(t *testing.T, v float64) studied.Scalar {
+	t.Helper()
+	s, err := studied.NewNumberScalar(v)
+	if err != nil {
+		t.Fatalf("NewNumberScalar(%v): %v", v, err)
+	}
+	return s
+}
 
-const m0ProtocolBody = `{
-	"protocol_id":"rp-momentum","version":"v1",
-	"content_hash":"` + m0ProtocolHash + `",
-	"registration_mode":"retrospective_replay",
-	"evidence_eligibility":"research_only",
-	"universe_ref":{"protocol_id":"u-csi300-50","version":"v1","content_hash":"` + m0UniverseHash + `"},
-	"base_run_spec":{"strategy":"momentum","strategy_params":{"lookback_days":10,"top_n":5},
-		"start_date":"2025-01-02","end_date":"2026-11-13",
-		"initial_capital":1000000,"commission_rate":0.0003,"slippage_rate":0.001,
-		"fill_timing":"next_open","seed":42},
-	"wfa_plan":{"train_days":90,"test_days":90,"step_days":90,"min_train_days":30},
-	"purge_embargo":{"purge_days":2,"embargo_days":2},
-	"parameter_space":{"lookback_days":10},
-	"trial_budget":{"max_trials":3,"counting_rule":"attempts"}
-}`
+// m0Universe 是顶替 data 读面的合法 UniverseSpec（hash 由契约派生）。
+func m0Universe(t *testing.T) *studied.UniverseSpec {
+	t.Helper()
+	u := studied.UniverseSpec{
+		UniverseID:          "u-csi300-50",
+		Version:             studied.VersionV1,
+		MembershipRule:      studied.MembershipExplicitSymbols,
+		EffectiveStart:      "2025-01-02",
+		EffectiveEnd:        "2026-11-13",
+		Symbols:             []string{"000001.SZ", "600000.SH"},
+		ListingAgeRule:      "at least 120 trading days before a fold starts",
+		SuspensionRule:      "use last tradable close",
+		STRule:              "exclude ST names at the fold start",
+		LiquidityRule:       "20-day median turnover >= 10m CNY",
+		PriceRule:           "exclude limit-up/limit-down fills",
+		DelistingRule:       "force exit on the last tradable day",
+		CorporateActionRule: "adjust prices with the core ledger",
+		Members: []studied.UniverseMember{
+			{Symbol: "000001.SZ", InclusionReason: "survivor", SourceRef: "fixture#000001.SZ", ListedOn: "1991-04-03"},
+			{Symbol: "600000.SH", InclusionReason: "survivor", SourceRef: "fixture#600000.SH", ListedOn: "1999-11-10"},
+		},
+		PITAssertion:        studied.PITNotAsserted,
+		RegistrationMode:    studied.RegistrationRetrospectiveReplay,
+		EvidenceEligibility: studied.EvidenceResearchOnly,
+	}
+	h, err := u.Hash()
+	if err != nil {
+		t.Fatalf("universe Hash: %v", err)
+	}
+	u.ContentHash = h
+	if err := u.Validate(); err != nil {
+		t.Fatalf("fixture universe: %v", err)
+	}
+	return &u
+}
 
-const m0UniverseBody = `{
-	"universe_id":"u-csi300-50","version":"v1","content_hash":"` + m0UniverseHash + `",
-	"symbols":["000001.SZ","600000.SH"]
-}`
+func m0Protocol(t *testing.T, u *studied.UniverseSpec) *studied.ResearchProtocol {
+	t.Helper()
+	p := studied.ResearchProtocol{
+		ProtocolID: "rp-momentum",
+		Version:    studied.VersionV1,
+		ResearchRef: studied.SpecRef{
+			ID: "e-v44-2-momentum", Version: studied.VersionV1,
+			ContentHash: strings.Repeat("1", 64),
+		},
+		SnapshotRef: studied.SnapshotRef{
+			DatasetIdentity: "tellurion-data:bars:ashare",
+			Source:          "tellurion-data:fixture:e-v44-2@2026-11-13",
+		},
+		UniverseRef: studied.SpecRef{ID: u.UniverseID, Version: u.Version, ContentHash: u.ContentHash},
+		LabelRef:    studied.SpecRef{ID: "wfa-eval-v1", Version: studied.VersionV1, ContentHash: strings.Repeat("4", 64)},
+		BaseRunSpec: studied.BaseRunSpec{
+			Strategy: "momentum",
+			StrategyParams: map[string]studied.Scalar{
+				"lookback_days": m0NumScalar(t, 10),
+			},
+			StartDate:      "2025-01-02",
+			EndDate:        "2026-11-13",
+			InitialCapital: 1_000_000,
+			CommissionRate: 0.0003,
+			SlippageRate:   0.001,
+			FillTiming:     contracts.FillTimingNextOpen,
+			Seed:           7,
+		},
+		WFAPlan:      studied.WFAPlan{TrainDays: 90, TestDays: 90, StepDays: 90, MinTrainDays: 90},
+		PurgeEmbargo: run.PurgeEmbargoSpec{PurgeDays: 2, EmbargoDays: 2},
+		ParameterSpace: map[string]studied.Scalar{
+			"lookback_days": m0NumScalar(t, 10),
+		},
+		TrialBudget:               studied.TrialBudget{MaxTrials: 3, CountingRule: studied.CountingRuleAttempts},
+		PrimaryMetric:             string(studied.MetricOverallPass),
+		SecondaryMetrics:          []string{"avg_test_return"},
+		RiskConstraints:           "max 2% daily loss",
+		CostModelRef:              "core.fees.ashare/v1",
+		ExecutionAssumptions:      "next_open fills",
+		RandomSeeds:               []int64{7},
+		StoppingRules:             []string{"trial_budget_exhausted"},
+		PassFailInconclusiveRules: "passed only when locked+valid+nonzero OOS fills+overall_pass",
+		RegistrationMode:          studied.RegistrationRetrospectiveReplay,
+		EvidenceEligibility:       studied.EvidenceResearchOnly,
+		FrozenAt:                  "2026-12-06T15:30:00Z",
+	}
+	h, err := p.Hash()
+	if err != nil {
+		t.Fatalf("protocol Hash: %v", err)
+	}
+	p.ContentHash = h
+	if err := p.Validate(); err != nil {
+		t.Fatalf("fixture protocol: %v", err)
+	}
+	return &p
+}
 
 // researchBackend 顶替 orchestration（协议读 + replay 受理）与 data（universe）。
 type researchBackend struct {
 	hits         int32
 	replayHits   int32
 	replayStatus int
-	// replayBody 非空时原样返回；空则按序号生成合法 trial_id（每次提交是新 trial，
-	// 与真实 orchestration 的「不同 trial 不同 id」一致）。
-	replayBody string
+	protocol     []byte
+	universe     []byte
 }
 
 func (b *researchBackend) trialCount() int { return int(atomic.LoadInt32(&b.replayHits)) }
 
 func newResearchBackend(t *testing.T) (*researchBackend, *httptest.Server) {
 	t.Helper()
-	b := &researchBackend{}
+	u := m0Universe(t)
+	p := m0Protocol(t, u)
+	rawP, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("marshal protocol: %v", err)
+	}
+	rawU, err := json.Marshal(u)
+	if err != nil {
+		t.Fatalf("marshal universe: %v", err)
+	}
+	b := &researchBackend{protocol: rawP, universe: rawU}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&b.hits, 1)
 		switch {
@@ -67,17 +155,13 @@ func newResearchBackend(t *testing.T) (*researchBackend, *httptest.Server) {
 				_, _ = w.Write([]byte(`{"error":"trial log unavailable","code":"environment_failed"}`))
 				return
 			}
-			var body string
-			if b.replayBody != "" {
-				body = b.replayBody
-			} else {
-				body = fmt.Sprintf(`{"trial_id":"%032d","attempt":1,"parent_job_id":"wf-job-1","run_id":null}`, n)
-			}
-			_, _ = w.Write([]byte(body))
+			// 每次提交是新 trial：32 位十六进制、补零到 32 位。
+			_, _ = w.Write([]byte(fmt.Sprintf(
+				`{"trial_id":"%032x","attempt":1,"parent_job_id":"wf-job-1","run_id":null}`, n)))
 		case strings.HasPrefix(r.URL.Path, "/api/research/protocols/"):
-			_, _ = w.Write([]byte(m0ProtocolBody))
+			_, _ = w.Write(b.protocol)
 		case strings.HasPrefix(r.URL.Path, "/internal/research/universes/"):
-			_, _ = w.Write([]byte(m0UniverseBody))
+			_, _ = w.Write(b.universe)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":"unknown path"}`))
@@ -97,6 +181,12 @@ func newM0Router(t *testing.T, srvURL string, opts ...client.Option) (*gin.Engin
 	return r, h
 }
 
+// m0ProtocolRefHash 返回 fixture 协议的 content_hash（契约派生）。
+func m0ProtocolRefHash(t *testing.T) string {
+	t.Helper()
+	return m0Protocol(t, m0Universe(t)).ContentHash
+}
+
 func postJSONAuth(r *gin.Engine, path, body, token string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	req, _ := http.NewRequest(http.MethodPost, path, strings.NewReader(body))
@@ -108,16 +198,18 @@ func postJSONAuth(r *gin.Engine, path, body, token string) *httptest.ResponseRec
 	return w
 }
 
-func protocolBody(extra string) string {
+func m0ProtocolBody(t *testing.T, extra string) string {
+	t.Helper()
+	ref := `"protocol_ref":{"protocol_id":"rp-momentum","version":"v1","content_hash":"` + m0ProtocolRefHash(t) + `"}`
 	if extra == "" {
-		return `{"description":"做一个动量策略","protocol_ref":{"protocol_id":"rp-momentum","version":"v1","content_hash":"` + m0ProtocolHash + `"}}`
+		return `{"description":"做一个动量策略",` + ref + `}`
 	}
-	return `{"description":"做一个动量策略",` + extra + `,"protocol_ref":{"protocol_id":"rp-momentum","version":"v1","content_hash":"` + m0ProtocolHash + `"}}`
+	return `{"description":"做一个动量策略",` + extra + `,` + ref + `}`
 }
 
 func startWithRef(t *testing.T, r *gin.Engine, extra string) (int, map[string]any, *httptest.ResponseRecorder) {
 	t.Helper()
-	w := postJSONAuth(r, "/api/explore/runs", protocolBody(extra), "")
+	w := postJSONAuth(r, "/api/explore/runs", m0ProtocolBody(t, extra), "")
 	var out map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out, w
@@ -138,22 +230,22 @@ func TestExploreProtocolRef(t *testing.T) {
 	assert.EqualValues(t, 10, start["lookback_max"])
 	assert.EqualValues(t, 2, start["max_tries"])
 	assert.EqualValues(t, 3, start["trial_budget"])
-	assert.Equal(t, research.RegistrationRetrospectiveReplay, start["registration_mode"])
+	assert.Equal(t, string(studied.RegistrationRetrospectiveReplay), start["registration_mode"])
 
 	runID, _ := start["run_id"].(string)
 	require.NotEmpty(t, runID)
 	st := waitDone(t, r, runID)
 	require.Len(t, st.Attempts, 2)
+	assert.Equal(t, string(studied.RegistrationRetrospectiveReplay), st.RegistrationMode)
 
 	seenTrials := map[string]bool{}
 	for _, a := range st.Attempts {
-		require.NotNil(t, a.ResearchContext, "每次尝试都要带 research_context")
-		assert.Equal(t, research.RegistrationRetrospectiveReplay, a.ResearchContext.RegistrationMode)
-		assert.Equal(t, research.EligibilityResearchOnly, a.ResearchContext.EvidenceEligibility)
-		require.NotNil(t, a.ResearchContext.ProtocolRef)
-		assert.Equal(t, m0ProtocolHash, a.ResearchContext.ProtocolRef.ContentHash)
-		require.NotNil(t, a.ResearchContext.TrialID, "frozen 坐标必须带 trial_id（不得省略成 null）")
-		seenTrials[*a.ResearchContext.TrialID] = true
+		require.NotNil(t, a.ResearchContext, "协议轮次每次尝试都要带 research_context")
+		assert.Equal(t, studied.RegistrationRetrospectiveReplay, a.ResearchContext.RegistrationMode)
+		assert.Equal(t, studied.EvidenceResearchOnly, a.ResearchContext.EvidenceEligibility)
+		assert.Equal(t, m0ProtocolRefHash(t), a.ResearchContext.ProtocolRef.ContentHash)
+		assert.NotEmpty(t, a.ResearchContext.TrialID)
+		seenTrials[a.ResearchContext.TrialID] = true
 	}
 	assert.Len(t, seenTrials, 2, "每次尝试是新 trial（不同幂等键）")
 	assert.Equal(t, 2, backend.trialCount())
@@ -179,7 +271,7 @@ func TestExploreRejectsProtocolOverrides(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			w := postJSONAuth(r, "/api/explore/runs", protocolBody(tc.extra), "")
+			w := postJSONAuth(r, "/api/explore/runs", m0ProtocolBody(t, tc.extra), "")
 			assert.Equal(t, tc.wantCode, w.Code, w.Body.String())
 			assert.Contains(t, w.Body.String(), tc.wantWord)
 			assert.Equal(t, 0, backend.trialCount(), "被拒绝的请求不得登记 trial")
@@ -188,7 +280,7 @@ func TestExploreRejectsProtocolOverrides(t *testing.T) {
 }
 
 // TestExploreLegacyUnfrozen：没有 protocol_ref 的旧请求保持既有行为，
-// 但每次尝试都标 legacy_unfrozen —— 不得写成 frozen / retrospective。
+// 轮次读面标 legacy_unfrozen，且不写 research_context（契约没有这一态）。
 func TestExploreLegacyUnfrozen(t *testing.T) {
 	backend, srv := newResearchBackend(t)
 	r, _ := newM0Router(t, srv.URL, client.WithBearerToken("svc"))
@@ -196,13 +288,10 @@ func TestExploreLegacyUnfrozen(t *testing.T) {
 	runID := startRun(t, r, `{"description":"做一个动量策略","max_tries":2}`)
 	st := waitDone(t, r, runID)
 	require.Len(t, st.Attempts, 2)
+	assert.Equal(t, agentresearch.LegacyUnfrozen, st.RegistrationMode)
 
 	for _, a := range st.Attempts {
-		require.NotNil(t, a.ResearchContext, "legacy 轮次也必须留下研究坐标")
-		assert.Equal(t, research.RegistrationLegacyUnfrozen, a.ResearchContext.RegistrationMode)
-		assert.Equal(t, research.EligibilityResearchOnly, a.ResearchContext.EvidenceEligibility)
-		assert.Nil(t, a.ResearchContext.ProtocolRef, "legacy 不得携带协议 ref")
-		assert.Nil(t, a.ResearchContext.TrialID, "legacy 不得携带 trial_id")
+		assert.Nil(t, a.ResearchContext, "legacy 轮次不得携带 research_context（契约没有 legacy 一态）")
 	}
 	assert.Equal(t, 0, backend.trialCount(), "legacy 不登记 trial")
 	assert.Equal(t, 0, int(atomic.LoadInt32(&backend.hits)), "legacy 不访问协议读面")
@@ -250,7 +339,7 @@ func TestExploreProtocolNoCredentials(t *testing.T) {
 	backend, srv := newResearchBackend(t)
 	r, _ := newM0Router(t, srv.URL, client.WithTokenFromContext())
 
-	w := postJSONAuth(r, "/api/explore/runs", protocolBody(""), "")
+	w := postJSONAuth(r, "/api/explore/runs", m0ProtocolBody(t, ""), "")
 	assert.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
 	assert.Equal(t, 0, int(atomic.LoadInt32(&backend.hits)), "无凭证时不得发出协议请求")
 }
@@ -261,7 +350,7 @@ func TestExploreProtocolUnwired(t *testing.T) {
 	h.windowBars = &fakeWindowBars{bars: 60}
 	r := newExploreRouter(h)
 
-	w := postJSONAuth(r, "/api/explore/runs", protocolBody(""), "")
+	w := postJSONAuth(r, "/api/explore/runs", m0ProtocolBody(t, ""), "")
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
 	assert.Contains(t, w.Body.String(), "未装配协议化研究读面")
 

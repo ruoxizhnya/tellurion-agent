@@ -16,10 +16,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"tellurion-agent/pkg/ai/debate"
 	"tellurion-agent/pkg/ai/memory"
 	"tellurion-agent/pkg/ai/pipeline"
-	"tellurion-agent/pkg/ai/research"
 	"tellurion-agent/pkg/ai/validation"
 	"tellurion-agent/pkg/aistore"
 )
@@ -102,10 +102,10 @@ type Attempt struct {
 	// 它与 Verdict 一样是「可解释性证据」：回看一行实验就知道当时记住了什么。
 	MemoryRefs []string `json:"memory_refs,omitempty"`
 
-	// ResearchContext 是这次尝试的协议化研究坐标（V3.0 M0-01）。
-	// nil = 没有研究坐标（正常 pipeline 行为）；非 nil 时 pipeline 会把它写进
+	// ResearchContext 是这次尝试的协议化研究坐标（V3.0 M0-01，契约类型）。
+	// nil = 没有研究坐标（旧请求 / 非协议轮次）；非 nil 时 pipeline 会把它写进
 	// params.research_context，且写不进去就判这次尝试失败。
-	ResearchContext *research.Context `json:"research_context,omitempty"`
+	ResearchContext *studied.ResearchContext `json:"research_context,omitempty"`
 }
 
 // RunResult 是一轮探索的结果。
@@ -158,9 +158,9 @@ type Config struct {
 	// ResearchTrial 为每次尝试登记研究坐标（V3.0 M0-01）。
 	//
 	// nil = 不启用研究坐标（既有行为，pipeline 不写 params.research_context）。
-	// 非 nil 时返回的坐标会写进该次 experiment；返回 error 则该次尝试直接判
-	// 失败并把原因放进 Attempt.Err —— 登记失败不得被静默忽略后照常跑。
-	ResearchTrial func(ctx context.Context, seq int) (*research.Context, error)
+	// 非 nil 时返回的坐标（契约类型）会写进该次 experiment；返回 error 则该次
+	// 尝试直接判失败并把原因放进 Attempt.Err —— 登记失败不得被静默忽略。
+	ResearchTrial func(ctx context.Context, seq int) (*studied.ResearchContext, error)
 }
 
 // TrialCounter 提供某一轮已落库的尝试计数。
@@ -387,7 +387,7 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		// M0-01：先登记这次尝试的研究坐标（协议 ref + trial）。登记失败
 		// 不吞：该次尝试直接判失败，原因进 Attempt.Err，循环继续跑下一次。
 		// 坐标拿不到就照常跑并写日志，等于事后查不到这行属于哪份协议。
-		var rc *research.Context
+		var rc *studied.ResearchContext
 		if cfg.ResearchTrial != nil {
 			got, err := cfg.ResearchTrial(ctx, seq)
 			if err != nil {
