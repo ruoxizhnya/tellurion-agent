@@ -8,7 +8,7 @@ require (
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/prometheus/client_golang v1.23.2
 	github.com/rs/zerolog v1.33.0
-	github.com/ruoxizhnya/tellurion-contracts v0.17.0
+	github.com/ruoxizhnya/tellurion-contracts v0.25.1
 	github.com/ruoxizhnya/tellurion-kit v0.5.0
 	github.com/spf13/viper v1.18.2
 	github.com/stretchr/testify v1.11.1

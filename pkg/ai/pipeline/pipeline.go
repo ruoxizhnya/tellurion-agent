@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
 	"github.com/ruoxizhnya/tellurion-contracts/engine"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"tellurion-agent/pkg/ai"
 	"tellurion-agent/pkg/ai/client"
 	"tellurion-agent/pkg/ai/diag"
@@ -179,6 +180,11 @@ type ExperimentContext struct {
 	ParentID     *int64 // 由哪次尝试衍生而来（首轮为 nil）
 	Hypothesis   string // 假设来源：为什么试这个
 	DatasetSplit string // train / hold / test；空则按 train 记
+	// ResearchContext 是这次尝试的「协议化研究」坐标（V3.0 M0-01，契约类型）。
+	// nil = 旧请求/非协议轮次，不写 params.research_context；非 nil 时其序列化
+	// 结果必须写进 params.research_context，写不进去就判这次尝试失败 —— 坐标
+	// 丢了等于「查不到这行属于哪份协议」，比没有结论更糟。
+	ResearchContext *studied.ResearchContext
 }
 
 type experimentCtxKey struct{}
@@ -448,11 +454,24 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	//
 	// 「先落行」是刻意的 —— 回测可能跑很久，进程崩在半路时那行 running
 	// 是「跑到第几步断的」的唯一证据。等跑完再写，崩了就什么都没留下。
-	expID := p.openExperiment(ctx, result, description)
+	//
+	// M0-01：带 research_context 的尝试对写回是硬要求 —— 坐标没落库就无法
+	// 回查这行属于哪份协议/trial，因此写入失败判这次尝试失败，而不是像
+	// 无坐标的旧尝试那样只记日志继续跑。
+	expID, openErr := p.openExperiment(ctx, result, description)
 	result.ExperimentID = expID
 	defer func() {
 		p.closeExperiment(ctx, expID, result, err)
 	}()
+	if ec := ExperimentContextFrom(ctx); openErr != nil && ec.ResearchContext != nil {
+		msg := fmt.Sprintf("研究坐标写回实验日志失败（实验行未落库）：%v", openErr)
+		if result.Degraded == nil {
+			result.Degraded = aistore.Degradation{}
+		}
+		result.Degraded.Set("research_context", aistore.DegradedFailed, msg)
+		p.fail(result, StageParse, msg)
+		return fmt.Errorf("%s", msg)
+	}
 
 	// Stage 1: Parse intent
 	p.log(result, "Stage 1/5: Parsing intent...")
@@ -556,8 +575,9 @@ func (p *Pipeline) run(ctx context.Context, result *Result, description string, 
 	if pool := StockPoolFrom(ctx); len(pool) > 0 {
 		universe = pool
 	}
-	p.recordWhatWasTried(ctx, expID, result, parsedIntent, resolved.Label, cfg, startDate, endDate, universe)
-
+	if werr := p.recordWhatWasTried(ctx, expID, result, parsedIntent, resolved.Label, cfg, startDate, endDate, universe); werr != nil {
+		return werr
+	}
 	// Stage 4: Optional artifact —— LLM 写一段 Go 代码并编译校验。
 	// 产物不加载、不执行，只留在结果里供人审阅，所以失败不阻断。
 	p.log(result, "Stage 4/5: Generating code artifact (optional)...")
@@ -1090,9 +1110,9 @@ func (p *Pipeline) recordBacktestOutcome(result *Result, btResult *domain.Backte
 //
 // 此刻还不知道参数与表达式 —— 那些要等 YAML 生成并注册之后才存在。先记下
 // 原始意图，万一后面几步崩了，至少知道「本来想试什么」。
-func (p *Pipeline) openExperiment(ctx context.Context, result *Result, description string) int64 {
+func (p *Pipeline) openExperiment(ctx context.Context, result *Result, description string) (int64, error) {
 	if p.expSink == nil {
-		return 0
+		return 0, nil
 	}
 	ec := ExperimentContextFrom(ctx)
 	if ec.RunID == "" {
@@ -1115,18 +1135,18 @@ func (p *Pipeline) openExperiment(ctx context.Context, result *Result, descripti
 		// 写不进去不能把实验搞挂，但必须留下可见痕迹：「库里没行」若被读成
 		// 「没试过」，方向就完全反了 —— 实际是「试过但没记上」。
 		p.log(result, fmt.Sprintf("实验日志写入失败，本次尝试不会被记录: %v", err))
-		return 0
+		return 0, err
 	}
-	return id
+	return id, nil
 }
 
 // recordWhatWasTried 把「试了什么」补进已落的那一行。
 //
 // 分两步写不是啰嗦，是顺序不能反：先落行（崩溃时有证据），参数确定后再补。
 // 到这一刻 YAML 已生成、策略已注册，表达式与回测区间才真正存在。
-func (p *Pipeline) recordWhatWasTried(ctx context.Context, id int64, result *Result, i *intent.Intent, strategyLabel string, cfg *yamlgen.Config, startDate, endDate string, universe []string) {
+func (p *Pipeline) recordWhatWasTried(ctx context.Context, id int64, result *Result, i *intent.Intent, strategyLabel string, cfg *yamlgen.Config, startDate, endDate string, universe []string) error {
 	if id == 0 {
-		return
+		return nil
 	}
 	params := map[string]any{
 		"intent":     i.RawText,
@@ -1157,14 +1177,50 @@ func (p *Pipeline) recordWhatWasTried(ctx context.Context, id int64, result *Res
 		}
 	}
 
+	// M0-01：每次 experiment 必须带研究坐标（协议 ref / trial / 注册模式）。
+	// 非法坐标或写回失败都判这次尝试失败 —— 坐标缺失时，这行实验事后
+	// 无法归入任何协议，看起来「跑过了」却不可引用。
+	ec := ExperimentContextFrom(ctx)
+	if ec.ResearchContext != nil {
+		if err := ec.ResearchContext.Validate(); err != nil {
+			msg := fmt.Sprintf("研究坐标不合法，拒绝写入实验日志：%v", err)
+			result.Degraded.Set("research_context", aistore.DegradedFailed, msg)
+			p.recordDegradation(ctx, id, result)
+			p.fail(result, StageRegister, msg)
+			return fmt.Errorf("%s", msg)
+		}
+		var rc map[string]any
+		encoded, err := json.Marshal(ec.ResearchContext)
+		if err == nil {
+			err = json.Unmarshal(encoded, &rc)
+		}
+		if err != nil {
+			msg := fmt.Sprintf("研究坐标序列化失败：%v", err)
+			result.Degraded.Set("research_context", aistore.DegradedFailed, msg)
+			p.recordDegradation(ctx, id, result)
+			p.fail(result, StageRegister, msg)
+			return fmt.Errorf("%s", msg)
+		}
+		params["research_context"] = rc
+	}
+
 	if err := p.expSink.UpdateExperiment(ctx, id, aistore.ExperimentUpdate{
 		Params:       params,
 		StrategyName: strategyLabel,
 		Expression:   cfg.Expression.Signal.Expression,
 	}); err != nil {
-		// 补写失败同样不阻断：主行已经在库里，只是参数粗一点。
+		// 无研究坐标时维持「补写失败不阻断」的旧取舍；有坐标时不能吞 ——
+		// 坐标写丢了，这行实验就回查不到属于哪份协议。
 		p.log(result, fmt.Sprintf("实验日志补写参数失败: %v", err))
+		if ec.ResearchContext != nil {
+			msg := fmt.Sprintf("研究坐标写回实验日志失败：%v", err)
+			result.Degraded.Set("research_context", aistore.DegradedFailed, msg)
+			p.recordDegradation(ctx, id, result)
+			p.fail(result, StageRegister, msg)
+			return fmt.Errorf("%s", msg)
+		}
 	}
+	return nil
 }
 
 // closeExperiment 收尾一次尝试。err 是 run 的最终错误，决定落成 completed

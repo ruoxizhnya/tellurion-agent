@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"tellurion-agent/pkg/ai/debate"
 	"tellurion-agent/pkg/ai/memory"
 	"tellurion-agent/pkg/ai/pipeline"
@@ -100,6 +101,11 @@ type Attempt struct {
 	// MemoryRefs 是这次尝试的提议所引用的经验（V-41 P5）。
 	// 它与 Verdict 一样是「可解释性证据」：回看一行实验就知道当时记住了什么。
 	MemoryRefs []string `json:"memory_refs,omitempty"`
+
+	// ResearchContext 是这次尝试的协议化研究坐标（V3.0 M0-01，契约类型）。
+	// nil = 没有研究坐标（旧请求 / 非协议轮次）；非 nil 时 pipeline 会把它写进
+	// params.research_context，且写不进去就判这次尝试失败。
+	ResearchContext *studied.ResearchContext `json:"research_context,omitempty"`
 }
 
 // RunResult 是一轮探索的结果。
@@ -148,6 +154,13 @@ type Config struct {
 	// 没有它，一轮几十上百次尝试在跑完之前完全是黑盒 —— 观察者既不知道
 	// 正在试什么，也没法中途判断该不该叫停。回调是同步的，别在里面做慢事。
 	OnAttempt func(Attempt)
+
+	// ResearchTrial 为每次尝试登记研究坐标（V3.0 M0-01）。
+	//
+	// nil = 不启用研究坐标（既有行为，pipeline 不写 params.research_context）。
+	// 非 nil 时返回的坐标（契约类型）会写进该次 experiment；返回 error 则该次
+	// 尝试直接判失败并把原因放进 Attempt.Err —— 登记失败不得被静默忽略。
+	ResearchTrial func(ctx context.Context, seq int) (*studied.ResearchContext, error)
 }
 
 // TrialCounter 提供某一轮已落库的尝试计数。
@@ -371,12 +384,37 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		// 与假设（落到 ai.experiments 行），已经跑完的尝试不重算。
 		description, hypothesis := c.applyDirections(cfg.Description, sug.Hypothesis)
 
+		// M0-01：先登记这次尝试的研究坐标（协议 ref + trial）。登记失败
+		// 不吞：该次尝试直接判失败，原因进 Attempt.Err，循环继续跑下一次。
+		// 坐标拿不到就照常跑并写日志，等于事后查不到这行属于哪份协议。
+		var rc *studied.ResearchContext
+		if cfg.ResearchTrial != nil {
+			got, err := cfg.ResearchTrial(ctx, seq)
+			if err != nil {
+				failed++
+				ra := Attempt{
+					Seq:        seq,
+					Params:     sug.Params,
+					Hypothesis: hypothesis,
+					Err:        fmt.Errorf("研究 trial 登记失败（第 %d 次尝试）: %w", seq, err),
+				}
+				out.Tries = append(out.Tries, ra)
+				observed = append(observed, Observation{Seq: seq, OK: false})
+				if cfg.OnAttempt != nil {
+					cfg.OnAttempt(ra)
+				}
+				continue
+			}
+			rc = got
+		}
+
 		execCtx := pipeline.WithExperimentContext(ctx, pipeline.ExperimentContext{
-			RunID:        cfg.RunID,
-			Seq:          seq,
-			ParentID:     resolveParent(idBySeq, sug.ParentSeq),
-			Hypothesis:   hypothesis,
-			DatasetSplit: cfg.DatasetSplit,
+			RunID:           cfg.RunID,
+			Seq:             seq,
+			ParentID:        resolveParent(idBySeq, sug.ParentSeq),
+			Hypothesis:      hypothesis,
+			DatasetSplit:    cfg.DatasetSplit,
+			ResearchContext: rc,
 		})
 		// P1-2b：把这次的参数真的交给底座。少了这一步，控制器搜它的、
 		// 底座跑自己的 —— 一轮下来是同一个策略重复 N 遍，搜索等于没搜。
@@ -395,12 +433,13 @@ func (c *Controller) Run(ctx context.Context, cfg Config) (*RunResult, error) {
 		res, err := c.runner.Execute(execCtx, description, c.backtest)
 
 		a := Attempt{
-			Seq:        seq,
-			Params:     sug.Params,
-			Hypothesis: hypothesis,
-			Result:     res,
-			Err:        err,
-			MemoryRefs: sug.MemoryRefs,
+			Seq:             seq,
+			Params:          sug.Params,
+			Hypothesis:      hypothesis,
+			Result:          res,
+			Err:             err,
+			MemoryRefs:      sug.MemoryRefs,
+			ResearchContext: rc,
 		}
 		if res != nil {
 			a.ExperimentID = res.ExperimentID

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ruoxizhnya/tellurion-contracts/domain"
+	studied "github.com/ruoxizhnya/tellurion-contracts/research"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tellurion-agent/pkg/ai"
@@ -37,6 +38,7 @@ type memSink struct {
 	completed []completeCall
 	merged    map[int64]map[string]aistore.DegradedStep
 	insertErr error
+	updateErr error
 	nextID    int64
 }
 
@@ -51,6 +53,9 @@ func (m *memSink) InsertExperiment(ctx context.Context, e *aistore.Experiment) (
 }
 
 func (m *memSink) UpdateExperiment(ctx context.Context, id int64, u aistore.ExperimentUpdate) error {
+	if m.updateErr != nil {
+		return m.updateErr
+	}
 	for _, e := range m.inserted {
 		if e.ID != id {
 			continue
@@ -200,6 +205,99 @@ func TestExecute_RecordsWhatWasTried(t *testing.T) {
 	assert.NotEmpty(t, e.Expression, "要能看出这次跑的是什么信号")
 	assert.NotEmpty(t, e.Params, "参数向量不能是空的")
 	assert.NotEmpty(t, e.StrategyName)
+}
+
+// researchContext 构造一份合法的 frozen 坐标（M0-01，契约类型）。
+func researchContext(t *testing.T) *studied.ResearchContext {
+	t.Helper()
+	return &studied.ResearchContext{
+		ProtocolRef: studied.ProtocolRef{
+			ProtocolID:  "rp-momentum",
+			Version:     "v1",
+			ContentHash: strings.Repeat("1", 64),
+		},
+		TrialID:             "33333333333333333333333333333333",
+		RegistrationMode:    studied.RegistrationRetrospectiveReplay,
+		EvidenceEligibility: studied.EvidenceResearchOnly,
+	}
+}
+
+// TestExecute_WritesResearchContextInParams：M0-01 要求每次 experiment 的
+// params 里都能看到 research_context（协议 ref / trial / 注册模式 / 证据资格），
+// 且键名是线上 snake_case —— 缺了它，这一行事后无法归入任何协议。
+func TestExecute_WritesResearchContextInParams(t *testing.T) {
+	sink := &memSink{}
+	ctx := WithExperimentContext(context.Background(), ExperimentContext{
+		RunID: "run-m0", Seq: 0, Hypothesis: "h", DatasetSplit: aistore.DatasetSplitTrain,
+		ResearchContext: researchContext(t),
+	})
+
+	_, err := newLoggedPipeline(sink).Execute(ctx, "做一个动量策略", &mockBacktestRunner{})
+	require.NoError(t, err)
+	require.Len(t, sink.inserted, 1)
+
+	raw, ok := sink.inserted[0].Params["research_context"]
+	require.True(t, ok, "params 必须带 research_context: %v", sink.inserted[0].Params)
+	rc, ok := raw.(map[string]any)
+	require.True(t, ok, "research_context 必须是对象: %T", raw)
+
+	want := []string{"protocol_ref", "trial_id", "registration_mode", "evidence_eligibility"}
+	assert.Len(t, rc, len(want), "research_context 键集合必须精确: %v", rc)
+	for _, key := range want {
+		assert.Contains(t, rc, key, "research_context 缺键 %q", key)
+	}
+	assert.Equal(t, string(studied.RegistrationRetrospectiveReplay), rc["registration_mode"])
+	assert.Equal(t, string(studied.EvidenceResearchOnly), rc["evidence_eligibility"])
+	assert.Equal(t, "33333333333333333333333333333333", rc["trial_id"])
+	ref, ok := rc["protocol_ref"].(map[string]any)
+	require.True(t, ok, "protocol_ref 必须是对象")
+	assert.Equal(t, "rp-momentum", ref["protocol_id"])
+	assert.Equal(t, "v1", ref["version"])
+}
+
+// TestExecute_ResearchContextWriteFailureVisible：坐标写回失败不得被吞。
+// 没有坐标的旧尝试仍维持「写失败只记日志」的取舍；有坐标时判这次尝试失败，
+// 并把降级状态写进 params.degraded.research_context。
+func TestExecute_ResearchContextWriteFailureVisible(t *testing.T) {
+	sink := &memSink{updateErr: errors.New("db unavailable")}
+	ctx := WithExperimentContext(context.Background(), ExperimentContext{
+		RunID: "run-m0", Seq: 0, DatasetSplit: aistore.DatasetSplitTrain,
+		ResearchContext: researchContext(t),
+	})
+
+	res, err := newLoggedPipeline(sink).Execute(ctx, "做一个动量策略", &mockBacktestRunner{})
+	require.Error(t, err, "研究坐标写回失败必须变成 error")
+	assert.Contains(t, err.Error(), "研究坐标写回实验日志失败")
+	assert.Equal(t, StageFailed, res.Status)
+	step, ok := res.Degraded["research_context"]
+	require.True(t, ok, "降级状态必须点名 research_context: %v", res.Degraded)
+	assert.Equal(t, aistore.DegradedFailed, step.State)
+
+	// 无坐标时同样的写失败不阻断（既有取舍不变）。
+	legacyCtx := WithExperimentContext(context.Background(), ExperimentContext{
+		RunID: "run-legacy", Seq: 0, DatasetSplit: aistore.DatasetSplitTrain,
+	})
+	legacyRes, legacyErr := newLoggedPipeline(sink).Execute(legacyCtx, "做一个动量策略", &mockBacktestRunner{})
+	require.NoError(t, legacyErr, "无研究坐标时补写失败不阻断")
+	assert.Equal(t, StageComplete, legacyRes.Status)
+}
+
+// TestExecute_ResearchContextInsertFailureVisible：连实验行都没落库时，
+// 研究坐标同样不可能写回 —— 也必须判失败，而不是悄悄跑完。
+func TestExecute_ResearchContextInsertFailureVisible(t *testing.T) {
+	sink := &memSink{insertErr: errors.New("insert failed")}
+	ctx := WithExperimentContext(context.Background(), ExperimentContext{
+		RunID: "run-m0", Seq: 0, DatasetSplit: aistore.DatasetSplitTrain,
+		ResearchContext: researchContext(t),
+	})
+
+	res, err := newLoggedPipeline(sink).Execute(ctx, "做一个动量策略", &mockBacktestRunner{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "研究坐标写回实验日志失败")
+	assert.Equal(t, StageFailed, res.Status)
+	step, ok := res.Degraded["research_context"]
+	require.True(t, ok)
+	assert.Equal(t, aistore.DegradedFailed, step.State)
 }
 
 // TestExecute_NoSinkIsSilent：没配日志落点也要能正常跑完 ——

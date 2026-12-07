@@ -1,7 +1,7 @@
 ---
 status: active
-last-verified: 2026-11-11
-verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完整定义**（参数 / 响应 / 错误码），并钉住 core 侧只做纯反代 + `x-served-by: agent`；此前补 `/readyz` / `/api/readyz`（`cmd/ai/readyz.go` 实际注册）、QT-32-A promote 闸门与留痕 fail-closed、QT-32-B 字段实况
+last-verified: 2026-12-07
+verified-by: 2026-12-07 M0 补做 —— 新增 `GET /api/explore/runs/{runID}/research-contexts`（三态读回）+ 出网回测请求补 `initial_capital` / `locked_params`；此前：裁决 2026-11-11 —— 本文升级为四组端点的**唯一完整定义**（参数 / 响应 / 错误码），并钉住 core 侧只做纯反代 + `x-served-by: agent`；此前补 `/readyz` / `/api/readyz`（`cmd/ai/readyz.go` 实际注册）、QT-32-A promote 闸门与留痕 fail-closed、QT-32-B 字段实况
 ---
 
 # API Schema — tellurion-agent
@@ -21,6 +21,7 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | POST | `/api/explore/runs` | 启动一轮探索（实验循环），立即返回 `run_id` |
 | GET | `/api/explore/runs/{runID}` | 查状态（快照） |
 | GET | `/api/explore/runs/{runID}/stream` | SSE 推状态（`progress` / `complete`） |
+| GET | `/api/explore/runs/{runID}/research-contexts` | 读回**已落库**的研究坐标（三态 present / legacy_unfrozen / invalid） |
 | POST | `/api/explore/runs/{runID}/stop` | 停止（只停调度，不 cancel 已开跑的回测） |
 | POST | `/api/explore/runs/{runID}/steer` | G2 指方向：把人的约束注入后续尝试 |
 | POST | `/api/explore/runs/{runID}/attempts/{seq}/ask` | G3 追问：针对被放弃尝试的证据问答 |
@@ -70,10 +71,38 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `lookback_max` | int | 否 | `250` | 上界；`<=lookback_min` 时取 250。**带 `start_date`/`end_date` 时还会按该窗口实际可用的 bar 数收敛**（见下） |
 | `seed` | int64 | 否 | 墙上时钟 | 提议器随机种子；实际使用值在响应 / 状态 / 日志回显 |
 | `proposer` | string | 否 | `tpe` | 仅 `tpe` / `mcts`；其他值 400 |
+| `start_date` / `end_date` | string | 否 | YAML 默认 | 回测区间（`YYYY-MM-DD`），必须成对给出 |
+| `stock_pool` | string[] | 否 | 空 | 显式票池；给了就不再解析 universe 别名 |
+| `protocol_ref` | object | 否 | 空 | V3.0 M0：`{protocol_id, version, content_hash}` 协议三元组。给出时按**冻结协议**重放（见下） |
+
+**协议化研究（V3.0 M0-01）**：给出 `protocol_ref` 时，启动前从 orchestration 读回 `ResearchProtocol`、从 data 读回 `UniverseSpec`，并逐项校验：
+
+- `content_hash` 必须与已登记协议一致；不一致 → `409`（点名 `content_hash`）；协议/宇宙不存在 → `404`；
+- 请求的 `start_date` / `end_date` / `stock_pool` / `lookback_min` / `lookback_max` 只允许与冻结值一致（票池按集合逐项相等），任何覆盖 → `400` 并点名字段。**成本与参数空间没有请求字段**（`StartExploreRequest` 不收 `commission_rate` / `slippage_rate` / `parameter_space`），因此结构上不可覆盖；owner 侧 replay 的请求体同样只有 `idempotency_key` / `trial_id`，多传字段在传输层即 `400`；
+- `max_tries` 超过 `trial_budget.max_trials`（按 attempt 计数）→ `409` `trial_budget_exhausted`；owner 侧预算耗尽时 replay 同样 `409 trial_budget_exhausted`；
+- 每次尝试向 orchestration 登记一次 replay（幂等键 `run_id#seq`），返回的 `trial_id` 写进该次尝试的 `research_context`；登记失败则该次尝试失败可见（`error` 带服务端原文），不伪造坐标；
+- 读面/受理无凭证时 `401`（fail-closed，**无 loopback 匿名例外**）；协议读面未装配（`research_service.url` 为空）时带 `protocol_ref` 的请求 `503`。
+
+**owner 读面形状（2026-12-07 C2 联调定案）**：orchestration `GET /api/research/protocols/{id}/{version}` 与 data `GET /internal/research/universes/{id}/{version}` 给的是**身份 + `canonical`**（外加协议侧 `frozen_at`），不是契约对象本身。`pkg/ai/client` 把 `canonical` 原样还原成对象字节、补回 `content_hash` / `frozen_at` 两个派生字段（契约规定它们**不**参与 canonical；canonical 里若出现这两个键即判读面漂移并拒绝），再交契约的严格入口 `ParseResearchProtocol` / `ParseUniverseSpec`（未知字段拒绝 + `content_hash` 重算比对）。**本仓不重算 canonical、不自己算 hash**；读面缺 `canonical` / `content_hash` / `frozen_at` 一律拒绝，不按 ref 猜对象、不用当前时间伪造冻结时刻。
+
+**owner 状态码映射**（`classifyResearchStatus` 按 `code` 分流，不按状态码一刀切；`researchFailureStatus` 再映射成本端点状态码）：
+
+| owner `code` | 哨兵 | 本端点 |
+|---|---|---|
+| `hash_mismatch` / `ref_hash_mismatch` | `ErrResearchHashMismatch` | `409` |
+| `trial_budget_exhausted` | `research.ErrTrialBudgetExhausted` | `409` |
+| `universe_unavailable` / `universe_not_research_only` / `research_conflict` / `legacy_unfrozen` / `idempotency_conflict` | `ErrResearchConflict` | `409` |
+| `ref_not_found` / `research_not_found` | `ErrResearchNotFound` | `404` |
+| `calendar_unavailable` / `walkforward_unavailable` / `universe_resolver_unavailable` / `window_lock_unavailable` / `kernel_filter_unavailable` / `auth_unavailable` / `dependency_unavailable` | `ErrResearchUnavailable` | `503` |
+| `401`（无凭证 / token 无效） | `ErrResearchUnauthorized` | `401` |
+| `403`（角色不足） | `ErrResearchForbidden` | `403` |
+| 其余非 2xx / 解码失败 | `ErrResearchRejected`（文案逐字带服务端原文） | `502` |
+
+不带 `protocol_ref` 的请求是 `legacy/unfrozen`：行为不变，但轮次读面写 `registration_mode=legacy_unfrozen`，**每次尝试不写 `research_context`**（契约 `ResearchContext` 只有 `retrospective_replay` 一态），不可晋级。
 
 **lookback 上界派生（EXPLORE-LOOKBACK-BAR-BOUND）**：带显式区间时，`lookback_max` 取 `min(请求上界, 窗口可用 bar 数 - 1)`。`1` 是默认信号模板的最小 bar 余量（`ts_pct_change(close,N)` 需 `N+1` 根）；窗口连最小 lookback（5）都支撑不了时 400，不启动一轮注定 `zero_trades` 的探索。bar 数取自 tellurion-data 的 `GET /api/v1/trading/calendar`（与成分股读取同一条匿名只读通道）。不传区间时沿用 5..250（YAML 默认区间远超 250 根）。
 
-响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。
+响应 `200`：`{"run_id": "<uuid>", "max_tries": <int>, "seed": <int64>, "proposer": "<tpe|mcts>", "start_date": "<YYYY-MM-DD|空>", "end_date": "<YYYY-MM-DD|空>", "stock_pool_size": <int>, "lookback_min": <int>, "lookback_max": <int>, "window_bars": <int>, "registration_mode": "<retrospective_replay|legacy_unfrozen>", "evidence_eligibility": "research_only"}`。`lookback_min` / `lookback_max` 是实际生效的搜索区间；`window_bars` 是窗口可用 bar 数（`0` = 未按窗口派生）。协议轮次另带 `protocol_ref` / `wfa_plan` / `purge_embargo` / `trial_budget`，这几项都取自冻结协议，不是请求值。
 错误：`400`（JSON 非法 / 未知 proposer / 窗口过短 / `lookback_min` 超过派生上界 / `description` 疑似非 UTF-8 编码或已被错误转码 —— 后者在启动前拒绝，错误信息点名编码问题并要求以 UTF-8 重发）；`503`（窗口 bar 数读面未装配或读取失败 —— 不静默退回 250）。
 
 **`GET /api/explore/runs/{runID}`** — 响应 `200` `ExploreStatusResponse`：
@@ -88,10 +117,37 @@ verified-by: 裁决 2026-11-11 —— 本文升级为四组端点的**唯一完�
 | `seed` | int64 | 本轮实际种子 |
 | `proposer` | string | 本轮提议器 |
 
-`AttemptView`：`seq`(int) / `num_trials`(int) / `hypothesis`(string) / `params`(object) / `experiment_id`(int64) / `sharpe`(float) / `ok`(bool) / `error`(string, 仅失败) / `verdict`(object, 仅成功尝试；失败为 null)。`num_trials` 是统计维实际使用的累计尝试数（含持久化基数），与进程内 `seq` 不同：重启后 `seq` 归零，`num_trials` 不会。
+`AttemptView`：`seq`(int) / `num_trials`(int) / `hypothesis`(string) / `params`(object) / `experiment_id`(int64) / `sharpe`(float) / `ok`(bool) / `error`(string, 仅失败) / `verdict`(object, 仅成功尝试；失败为 null) / `research_context`(object, V3.0 M0；见下)。`num_trials` 是统计维实际使用的累计尝试数（含持久化基数），与进程内 `seq` 不同：重启后 `seq` 归零，`num_trials` 不会。
+
+`research_context`（`registration_mode` / `evidence_eligibility` / `protocol_ref` / `trial_id`，契约 `research.ResearchContext`）只作坐标，不承载结论。协议轮次为 `retrospective_replay` + 非 null 的 `protocol_ref`/`trial_id`；legacy 轮次**没有该对象**（`research_context` 为 null），轮次层 `registration_mode=legacy_unfrozen`。该对象同时写进每次 experiment 的 `params.research_context`；写回失败时该次尝试判失败，并记 `params.degraded.research_context=failed`。
 错误：`404` `run not found`。
 
 **`GET /api/explore/runs/{runID}/stream`** — SSE；`progress` 的 payload 与上面的快照**同 JSON 形状**，跑完推一帧 `complete`；`404` 同快照端点。断线只停推，不取消 run。
+
+**`GET /api/explore/runs/{runID}/research-contexts`** — 读回这一轮**已落库**的研究坐标（V3.0 M0 消费腿；2026-12-07 新增）。
+
+为什么读库而不是读内存快照：内存里的 run 在进程重启后就没了，而「旧 run / artifact / evidence 仍可读且明确 `legacy`/`unfrozen`」是 M0 出口 #4；`ai.experiments` 的行才是历史读面的真相源。
+
+响应 `200`：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `run_id` | string | 本轮标识 |
+| `count` | int | 读回的行数；`0` = 这一轮库里没有尝试行（真答案，不是读失败） |
+| `experiments` | `ResearchContextView[]` | 按 `seq` 升序 |
+
+`ResearchContextView`：`experiment_id`(int64) / `seq`(int) / `status`(string) / `state`(string) / `research_context`(object, 仅 present) / `reason`(string, 仅 invalid) / `promotable`(bool)。
+
+**三态（不可合并）**：
+
+| `state` | 判定 | `promotable` |
+|---|---|---|
+| `present` | `params.research_context` 存在且经契约 `ParseResearchContext`（严格解码 + `Validate`）通过 | `true` |
+| `legacy_unfrozen` | 该键**不存在** —— 旧轮次不写坐标，这是它的合法形态 | `false` |
+| `invalid` | 该键存在但解码/校验失败 —— **账本漂移**，契约原文进 `reason` | `false` |
+
+`invalid` **不得**降级成 `legacy_unfrozen`（那会把漂移藏起来）；`legacy_unfrozen` **不得**被读成「空坐标」。
+错误：`503 research_context_unavailable` —— 读面未装配，或读库失败。**不给一个看起来正常的空数组**（读失败与「这一轮没有坐标」必须可分）。
 
 **`POST /api/explore/runs/{runID}/stop`** — 响应 `200` `{"run_id": "...", "stopping": true}`；`404`。
 

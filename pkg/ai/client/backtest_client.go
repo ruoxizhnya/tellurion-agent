@@ -91,6 +91,70 @@ func WithBearerTokenInContext(ctx context.Context, token string) context.Context
 	return context.WithValue(ctx, bearerTokenContextKey{}, token)
 }
 
+// initialCapitalContextKey 是本包在 context 里携带「本次运行的本金」的键。
+//
+// 为什么走 ctx 而不是请求参数：core 自 AD-3（CONTRACTS-REQ-02）起把
+// `initial_capital` 变成**必填**（未填与显式 0 都 400，不再默认 1e6），
+// 而本金是「这一轮按什么口径跑」的运行级输入 —— 协议轮次取协议冻结值，
+// legacy 轮次取部署默认。runner 是全进程共用的一个实例，按轮次覆盖只能走
+// ctx（与入站 JWT 同一套做法）；调用方不写就由 runner 的部署默认兜底。
+type initialCapitalContextKey struct{}
+
+// WithInitialCapitalInContext 声明本次运行的初始资金（必须为正有限值）。
+//
+// 非正数直接忽略：ctx 里放一个 0 会让 core 400，而「没声明」与「声明了 0」
+// 在这里必须可分 —— 前者走部署默认，后者是调用方的错，不该被静默改写成默认。
+func WithInitialCapitalInContext(ctx context.Context, capital float64) context.Context {
+	if !(capital > 0) || math.IsInf(capital, 0) || math.IsNaN(capital) {
+		return ctx
+	}
+	return context.WithValue(ctx, initialCapitalContextKey{}, capital)
+}
+
+// InitialCapitalFromContext 读出 ctx 里声明的本金；第二个返回值表示「有没有声明」。
+func InitialCapitalFromContext(ctx context.Context) (float64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(initialCapitalContextKey{}).(float64)
+	if !ok || !(v > 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// lockedParamsContextKey 是本包在 context 里携带「本次运行的锁定口径」的键。
+//
+// 为什么需要它：core 自 V-40.P2 起**没有 locked_params 就 400 params_unlocked**
+// （三键全必填），而协议轮次的这三个值是**冻结**的（`base_run_spec.fill_timing`
+// / `slippage_rate` / `commission_rate`）—— 设计口径是「协议冻结值是重放唯一
+// 来源」，因此协议轮次必须把它们原样声明出去，而不是让 core 拿部署配置去顶。
+//
+// 与 WithInitialCapitalInContext 同一套做法（runner 全进程共用，按轮次覆盖只能
+// 走 ctx），但语义不同：这里**不代填默认值** —— 没有声明就是没有锁，core 会 400，
+// 那是可见的失败，不是一份自述的锁。
+type lockedParamsContextKey struct{}
+
+// WithLockedParamsInContext 声明本次运行的锁定口径（协议冻结值）。
+func WithLockedParamsInContext(ctx context.Context, lp LockedParams) context.Context {
+	if lp.FillTiming == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, lockedParamsContextKey{}, lp)
+}
+
+// LockedParamsFromContext 读出 ctx 里声明的锁定口径；第二个返回值表示「有没有声明」。
+func LockedParamsFromContext(ctx context.Context) (LockedParams, bool) {
+	if ctx == nil {
+		return LockedParams{}, false
+	}
+	v, ok := ctx.Value(lockedParamsContextKey{}).(LockedParams)
+	if !ok || v.FillTiming == "" {
+		return LockedParams{}, false
+	}
+	return v, true
+}
+
 // BearerTokenFromContext 读出 WithBearerTokenInContext 放进来的 token。
 func BearerTokenFromContext(ctx context.Context) string {
 	if ctx == nil {
@@ -225,8 +289,6 @@ type LockedParams struct {
 // 拒绝发生在本仓（否则就得多打一次出网，再把根因记成「core 400」）。
 var ErrInitialCapitalInvalid = errors.New("backtest: initial_capital 缺失或不是正有限值（AD-3 起必填，本包不代填默认值）")
 
-type initialCapitalContextKey struct{}
-
 // WithInitialCapital 把本次运行**声明**的本金放进 ctx。
 //
 // 只该有一个调用点：pipeline 在解析完 YAML 之后（值取自
@@ -237,18 +299,6 @@ func WithInitialCapital(ctx context.Context, capital float64) context.Context {
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, initialCapitalContextKey{}, capital)
-}
-
-// InitialCapitalFromContext 读出本次运行声明的本金；没有声明时 ok=false。
-//
-// 适配器（HTTPBacktestRunner）把它原样搬进 BacktestRequest.InitialCapital，
-// 不在本函数里补默认值 —— 「没声明」必须一路传到 RunBacktest 的闸门上。
-func InitialCapitalFromContext(ctx context.Context) (float64, bool) {
-	if ctx == nil {
-		return 0, false
-	}
-	capital, ok := ctx.Value(initialCapitalContextKey{}).(float64)
-	return capital, ok
 }
 
 // validateInitialCapital 是本金唯一的判定点：必须为**正有限值**。
@@ -268,8 +318,6 @@ func validateInitialCapital(capital float64) error {
 
 // ── 锁定口径（locked_params）──────────────────────────────────────────
 
-type lockedParamsContextKey struct{}
-
 // WithLockedParams 把本次运行**派生自策略产物**的锁定口径放进 ctx。
 //
 // 与 WithInitialCapital 同一形状、同一理由：真正认识锁的是 pipeline（它解析
@@ -285,19 +333,6 @@ func WithLockedParams(ctx context.Context, locked LockedParams) context.Context 
 	return context.WithValue(ctx, lockedParamsContextKey{}, locked)
 }
 
-// LockedParamsFromContext 读出本次运行声明的锁定口径；没有声明时 ok=false。
-//
-// 适配器（HTTPBacktestRunner）把它原样搬进 BacktestRequest.LockedParams，
-// 不在本函数里补默认值 —— 「没声明」必须一路传到出网口，由调用方决定拒还是
-// 明确地不带锁（本仓 pipeline 选择在派生失败时**根本不发请求**）。
-func LockedParamsFromContext(ctx context.Context) (LockedParams, bool) {
-	if ctx == nil {
-		return LockedParams{}, false
-	}
-	locked, ok := ctx.Value(lockedParamsContextKey{}).(LockedParams)
-	return locked, ok
-}
-
 // BacktestRequest 是 POST /api/backtest 的请求体。
 //
 // 字段名逐条对齐 core 的 `contracts.BacktestRequest`（`tellurion:docs/openapi.yaml`
@@ -309,9 +344,11 @@ type BacktestRequest struct {
 	StockPool []string `json:"stock_pool,omitempty"`
 	StartDate string   `json:"start_date"`
 	EndDate   string   `json:"end_date"`
-	// InitialCapital 是本次 run 的本金（AD-3 起 core 必填）：
+	// InitialCapital 是初始资金。**必填**（core AD-3 / CONTRACTS-REQ-02）：
+	// 未填与显式 0 都会被 core 400 拒绝，不再有「0 ⇒ 默认 1e6」的兜底。
 	// **不加 omitempty** —— 缺键就是缺声明，而这里要让它看得见地缺。
-	// 取值来源见 WithInitialCapital 的说明，RunBacktest 会做正有限值校验。
+	// 协议轮次由探索 handler 把冻结的 `base_run_spec.initial_capital` 放进
+	// ctx（WithInitialCapitalInContext）；legacy 轮次由 runner 的部署默认兜底。
 	InitialCapital float64 `json:"initial_capital"`
 	// StrategyParams 是 run 级参数覆写（QT-20）。pipeline 用它提交
 	// expression_template 的表达式与仓位/风控参数，生效值仍由 core 按
@@ -683,10 +720,12 @@ func (p PurgeEmbargo) Gap() int { return p.PurgeDays + p.EmbargoDays }
 // （该 DTO 是 core 自有类型，只收 stock_pool）；`strategy_params` 由 QT-68
 // 补齐，每个窗口的 train/test 两段原样带上它。
 type WalkForwardRequest struct {
-	Strategy          string                   `json:"strategy"`
-	StockPool         []string                 `json:"stock_pool,omitempty"`
-	StartDate         string                   `json:"start_date"`
-	EndDate           string                   `json:"end_date"`
+	Strategy  string   `json:"strategy"`
+	StockPool []string `json:"stock_pool,omitempty"`
+	StartDate string   `json:"start_date"`
+	EndDate   string   `json:"end_date"`
+	// InitialCapital 同 BacktestRequest：core 的 walkforward 入口同样必填（AD-3）。
+	InitialCapital    float64                  `json:"initial_capital"`
 	StrategyParams    map[string]any           `json:"strategy_params,omitempty"`
 	WalkForwardParams domain.WalkForwardParams `json:"walk_forward_params"`
 	// PurgeEmbargo 必填（V-27 fail-closed）。刻意不加 omitempty：请求体里必须

@@ -102,20 +102,6 @@ func TestHTTPBacktestRunner_CarriesDeclaredInitialCapital(t *testing.T) {
 		"出网体的本金必须是声明的那个值，不许被本层改写或代填")
 }
 
-// TestHTTPBacktestRunner_WithoutDeclaredCapitalFailClosed：没有声明（ctx 里没有
-// 本金）就一次请求都不发，并点名缺的是哪一项 —— 这正是工具侧（backtest.run
-// 没有 YAML）的合法结局：缺声明就停，不发明一个 1e6。
-func TestHTTPBacktestRunner_WithoutDeclaredCapitalFailClosed(t *testing.T) {
-	stub, runner := newRunnerStub(t, runnerCompletedBody)
-
-	_, err := runner.RunBacktest(context.Background(), "momentum", []string{"600000.SH"}, "2026-10-30", "2026-11-13")
-	require.Error(t, err)
-	assert.True(t, errors.Is(err, client.ErrInitialCapitalInvalid),
-		"必须按 ErrInitialCapitalInvalid 分类：%v", err)
-	assert.Contains(t, err.Error(), "initial_capital")
-	assert.Empty(t, stub.reqs, "缺本金声明时不得向 core 发任何请求")
-}
-
 // declaredLockCtx 是测试里的**显式**锁声明：走的是生产同一条通道（pipeline
 // 从策略 YAML 派生锁后放进 ctx），值由用例给出，不靠任何默认值。
 func declaredLockCtx(locked client.LockedParams) context.Context {

@@ -93,10 +93,12 @@ func TestPipeline_BacktestCarriesYAMLInitialCapital(t *testing.T) {
 }
 
 // TestPipeline_MissingInitialCapitalIsNotDefaulted：YAML 没写这一项时，
-// pipeline 下传 0（缺声明），而不是替调用方补一个 1e6。
+// pipeline 下传的是「未声明」，而不是替调用方补一个 1e6。
 //
-// 「补了」的后果不是多打了几个字：core 会拿到一份本金不是调用方意图、却
-// 看起来完全正常的回执 —— AD-3 删掉兜底正是为了这个。
+// V3.0 M0 起本金三态由 client 侧区分：「未声明」在读侧保持 ok=false，
+// 由 runner 的部署默认兜底；「声明了正数」原样下传。这里钉住 pipeline
+// 自身不发明默认值 —— 补了的话 core 会拿到一份本金不是调用方意图、
+// 却看起来完全正常的回执（AD-3 删掉兜底正是为了这个）。
 func TestPipeline_MissingInitialCapitalIsNotDefaulted(t *testing.T) {
 	p := NewPipeline()
 	runner := &capitalRecordingRunner{}
@@ -104,6 +106,6 @@ func TestPipeline_MissingInitialCapitalIsNotDefaulted(t *testing.T) {
 	_, err := p.ExecuteFromYAML(context.Background(), capitalYAML("capital_case_missing", ""), runner)
 	require.NoError(t, err)
 	capital, ok := runner.last()
-	require.True(t, ok, "没声明也要把「声明了 0」这件事送下去，由出网闸门拒绝")
+	require.False(t, ok, "缺声明必须保持「未声明」（ok=false），不得把它伪装成一份本金")
 	assert.Zero(t, capital, "pipeline 不得把缺失的本金补成 1e6")
 }

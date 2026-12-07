@@ -31,6 +31,7 @@ var phantomFactorEndpoints = []string{
 // 仍然没有 —— 任一侧变化都会红，逼着重新判断归属。
 var nonCoreClientEndpoints = map[string]string{
 	"/api/v1/trading/calendar": "由 tellurion-data 提供（GET /api/v1/trading/calendar，契约见 tellurion-data:docs/api-schema.md）；agent CI 不 checkout data，故不纳入 core openapi 对拍",
+	"/api/research/protocols/": "由 tellurion-orchestration 提供（POST /api/research/protocols 与 GET /api/research/protocols/{id}/{version}[/replay]，契约见 tellurion-orchestration:docs/api-schema.md）；V3.0 M0-01 研究协议面归编排仓，core 未代理",
 }
 
 var endpointLiteralRE = regexp.MustCompile(`"(/(?:api|health|metrics)[^"\s]*)"`)

@@ -1,0 +1,69 @@
+AGENT-DEFECT-WIRE-JSON-TAG · 消费侧 wire 守卫（`pkg/ai/client`）
+================================================================
+
+背景
+    contracts 守卫已于 v0.15.0 发布（`conformance/wire_tags_test.go` 的
+    `TestWireStructsHaveJSONTags`）；本仓 pin = `tellurion-contracts v0.17.0`
+    （`go.mod:11`），重开条件满足。修复提交 `2bdfd81` 只把测试改钉成
+    `train_days`，没有一条断言能挡住「键又漂回 Go 字段名」——本单补这条。
+
+判据命令（命中真实用例）
+    go test ./pkg/ai/client -run 'TestRunWalkForward|TestWire' -count=1 -v
+
+实测（2026-12-04）
+    PASS：TestRunWalkForward_RequestShapeAndDecode / _WindowParamsTriState /
+      _MissingLeakageControl / _Non200IsError / _RejectionNamesOffendingField
+    PASS：TestWire_WalkForwardRequestSnakeCaseAndTriState（窗口四字段三态 +
+      walk_forward_params / purge_embargo / 顶层键集合精确、结构层无 Go 名键）
+    PASS：TestWire_WalkForwardParamsTagsAreExplicitSnakeCase（反射：tag 显式、
+            键名与登记表一致、无 omitempty、导出字段数与登记表一致）
+    PASS：TestWire_GuardCatchesGoFieldNames（守卫自检：缺陷形状必须被判红）
+    ok   tellurion-agent/pkg/ai/client   0.068s
+
+全量门禁
+    go build ./...                  BUILD=0
+    go vet ./...                    VET=0
+    go test ./... -count=1 -p 1     TEST=0（全部包 ok；无 DSN 按设计 skip）
+    gofmt -l pkg/ai/client/wire_contract_test.go    空（EXIT=0）
+
+破坏验证（改动前 SHA256 = A4E76A89C60CE9266AAC43DA1612857B85199C895F21E98C4BD72681E652F874）
+
+  A · pkg/ai/client/backtest_client.go：`PurgeEmbargo.PurgeDays` 的 json tag
+      `purge_days` → `PurgeDays`（线上键改回 Go 字段名）
+      go test ./pkg/ai/client -run 'TestWire_WalkForwardRequestSnakeCaseAndTriState|TestRunWalkForward_RequestShapeAndDecode' -count=1
+      ⇒ FAIL：
+          --- FAIL: TestRunWalkForward_RequestShapeAndDecode
+              purge_embargo = map[PurgeDays:5 embargo_days:2]，隔离带没提交对
+          --- FAIL: TestWire_WalkForwardRequestSnakeCaseAndTriState
+              隔离带键集合不符：purge_embargo 缺键: purge_days；
+                                purge_embargo 多出未登记键: PurgeDays
+              隔离带出现 Go 字段名形状的键：purge_embargo.PurgeDays
+      MUTATION_A_EXIT=1
+      还原后 SHA256 = A4E76A89C60CE9266AAC43DA1612857B85199C895F21E98C4BD72681E652F874
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_A_EXIT=0（ok tellurion-agent/pkg/ai/client）
+
+  B · pkg/ai/client/backtest_client.go：`WalkForwardRequest.WalkForwardParams` 的
+      json tag `walk_forward_params` → `WalkForwardParams`（整段窗口参数从 wire 上消失）
+      go test ./pkg/ai/client -run TestWire_WalkForwardRequestSnakeCaseAndTriState -count=1
+      ⇒ FAIL：
+          --- FAIL: TestWire_WalkForwardRequestSnakeCaseAndTriState
+              请求体键集合不符：request 缺键: walk_forward_params；
+                                request 多出未登记键: WalkForwardParams
+              请求体出现 Go 字段名形状的键（该字段没有显式 json tag，core 会静默丢弃）：request.WalkForwardParams
+              请求体缺 walk_forward_params 对象: map[WalkForwardParams:map[...] ...]
+      MUTATION_B_EXIT=1
+      还原后 SHA256 = A4E76A89C60CE9266AAC43DA1612857B85199C895F21E98C4BD72681E652F874
+      两处 SHA256 **逐字节一致**（byte-identical）。
+      RESTORED_B_EXIT=0（ok tellurion-agent/pkg/ai/client）
+
+结论
+    「snake_case 键」「不出现 Go 字段名键」「三态 null/0」三件事各有一条可破坏的
+    判据：改坏即红、逐字节还原即绿（哈希一致）。窗口四字段的 tag 本身在 contracts，
+    本仓不改该仓、也不复制镜像 DTO；消费侧用精确键集合 + 反射登记表把
+    「键漂移」挡在 CI 里，contracts 仓守卫的破坏验证仍由该仓负责。
+
+边界
+    - 未新增 `hypothesis_source`（`AGENT-S2-HYPOTHESIS-SOURCE` 仍挂起，等 S1 出口）。
+    - 未改 `pkg/aistore`、未改 contracts 类型、未复制镜像 DTO。
+    - 提交：本单唯一 commit（分支 `ruoxizhnya-wire-json-tag-guard`，见 `git log -1`）。
