@@ -136,6 +136,29 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **复核（2026-11-12，挂起任务处置批次，维持 ⛔）**：本机 Docker 实测可用（engine 29.9.3，`docker version` EXIT=0）——**重开条件的环境半条已满足**；剩余唯一前置 = 主任的投入决策（继续 B / 接受 C 退路 / 维持挂起）。两条事实更新：运行镜像仍 `alpine:3.19` 无 Go 工具链（builder 已 `golang:1.26.11-alpine`）；kit 已 `v0.5.0`，原 ② 引 `v0.2.0` 的 runner 行号，施工时按新版重核四条底线缺口。
 - **复核（2026-11-30，维持 ⛔）**：环境半条仍满足（Docker 引擎在跑，本机 10 个容器 healthy）；**决策半条仍空缺**——主任未就「继续投入 Copilot 编译门 / 接受 C 退路」给出裁决，且 v2.0 目标架构全文 **0 处**提及 Copilot（`grep -i copilot docs/design/v2-0-target-architecture.md` 空），说明它不是 v2.0 的前置能力。⇒ 维持 ⛔，不自作主张解挂。
 
+- **更新（2026-12-10，随 `CORE-AI-GEN-WASM-CARRIER` C2 收口）**：② 里「`BuildExecutor` 接口没有 env 参数」已作废 ——
+  `pkg/copilot` 的 `Run` 现在接收显式 env，本地门固定 `GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0` +
+  每作业 `GOCACHE`，并优先使用 `copilot.wasm_working_dir`（空模块）编译零 import 的 ABI 源码。
+  但**本条维持 ⛔**：那只是「CI / 开发机上形状一致」，运行镜像仍无 Go 工具链，容器内启用仍取决于本节 ③ 的容器化沙箱。
+
+### CORE-AI-GEN-WASM-CARRIER-C2 · 生成目标与本地编译门收敛到 wasm ABI [P2] ✅（2026-12-10）
+
+- **① 目标**：Copilot 生成的是 wasm 台阶的源语言（host ABI `on_bar/2`），本地编译门用
+  `GOOS=wasip1 GOARCH=wasm` 编译**同一种形状**，而不是 core `strategy.Strategy` 形状。
+- **② 做了什么**：`pkg/ai/prompts.go` 换成 ABI v2 模板（`package main` + 空 `main`、零 import、
+  五个 `//go:wasmimport env` 标量、`//go:wasmexport OnBar`、权重语义 `-1` 不动 / `0` 清仓 / `(0,1]` 多头）；
+  `pkg/copilot` 的 `BuildExecutor.Run` 增加 env，构建目录优先 `copilot.wasm_working_dir`；
+  `cmd/ai/builders.go` 透传到 kit `runner.Options.Env`；`config/ai-service.yaml` 的
+  `abi_version` 改 `on_bar/2`、`toolchain` 明写 `tinygo 0.34.0`，新增 `config/copilot-wasm/go.mod`。
+- **③ 判据**：`go test ./pkg/ai -run 'TestSystemPrompt|TestPromptTemplate'`（模板在 wasip1 下真编译通过，
+  无 Go 才 skip）；`go test ./pkg/copilot -run TestCopilotService_Run_BuildUsesWasmABIEnv`。
+  破坏验证（独立 worktree）：摘掉 `GOOS/GOARCH` ⇒ 前者红；把模板的 `func main() {}` 改坏 ⇒ 编译腿红。
+- **④ 边界（未解决，不虚报）**：运行镜像 `alpine:3.19` 无 Go 工具链，本地门只在 CI / 开发机生效；
+  生产启用仍依赖 `AGENT-COPILOT-WORKING-DIR` ③ 的容器化构建沙箱。TinyGo 权威编译（`-target=wasm-unknown`）
+  的模板兼容性属于 `C5` 端到端，不在本条声称。
+- **⑤ 重开条件**：容器化构建沙箱落地（`AGENT-COPILOT-WORKING-DIR` 解⛔）时，把本地门从 wasip1 预检
+  扩展到「与资产服务同一个 TinyGo 镜像」。
+
 #### 2026-11-13 五角审查 · 档 2（产品设计）
 
 ### AGENT-S2-HYPOTHESIS-SOURCE · S2 因果来源字段（`hypothesis_source`）落地 [P2] ⏸ 维持挂起（2026-11-13 已裁决：等 S1 出口）
