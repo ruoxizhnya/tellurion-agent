@@ -25,6 +25,18 @@ import (
 
 const testVersionHash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
+// dslSource 是 dsl 台阶的形状（表达式定义）；wasmGuestSource 是 wasm 台阶的
+// 形状（Go ABI：//go:wasmexport OnBar + env 白名单导入）。两者不能互换——
+// 形状校验就是钉这件事（CORE-AI-GEN-WASM-CARRIER）。
+const (
+	dslSource       = "expression:\n  signal:\n    expression: \"close > 0\"\n"
+	wasmGuestSource = "package main\n\n" +
+		"//go:wasmimport env get_bar\n" +
+		"func getBar(tOffset, fieldID int32) float64\n\n" +
+		"//go:wasmexport OnBar\n" +
+		"func OnBar() int32 { return 0 }\n"
+)
+
 type recordedCall struct {
 	method string
 	path   string
@@ -114,7 +126,7 @@ func TestStrategyAssetClient_DSLRegistersSourceWithoutBuild(t *testing.T) {
 	c, err := NewStrategyAssetClient(StrategyAssetConfig{BaseURL: srv.URL, Carrier: AssetCarrierDSL})
 	require.NoError(t, err)
 
-	source := "package x\nfunc f() {}\n"
+	source := dslSource
 	ref, err := c.Register(context.Background(), source)
 	require.NoError(t, err)
 
@@ -160,7 +172,7 @@ func TestStrategyAssetClient_SendsServiceTokenOnEveryCall(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), wasmGuestSource)
 	require.NoError(t, err)
 
 	calls := fake.recorded()
@@ -181,7 +193,7 @@ func TestStrategyAssetClient_EmptyTokenSendsNoAuthorizationHeader(t *testing.T) 
 	})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), dslSource)
 	require.NoError(t, err, "缺 token 不得拒调用：公开期链路必须照早先行为工作")
 
 	calls := fake.recorded()
@@ -208,7 +220,7 @@ func TestStrategyAssetClient_WasmBuildsAndPollsToArtifact(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	ref, err := c.Register(context.Background(), "package x\n")
+	ref, err := c.Register(context.Background(), wasmGuestSource)
 	require.NoError(t, err)
 
 	assert.Equal(t, "stg-1", ref.StrategyID)
@@ -240,7 +252,7 @@ func TestStrategyAssetClient_BuildFailureCarriesErrorCode(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	ref, err := c.Register(context.Background(), "package x\n")
+	ref, err := c.Register(context.Background(), wasmGuestSource)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "job-1")
 	assert.Contains(t, err.Error(), "toolchain_unavailable", "错误码是运维的检索键，不能吞")
@@ -260,7 +272,7 @@ func TestStrategyAssetClient_SucceededWithoutArtifactIsError(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), wasmGuestSource)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "succeeded without artifact_hash",
 		"空串绝不能当成坐标：那会让下游拿到一个永远解析不到的唯一标识")
@@ -274,7 +286,7 @@ func TestStrategyAssetClient_PollTimeout(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), wasmGuestSource)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "still \"running\"", "超时错误要说清作业卡在哪个状态")
 }
@@ -286,10 +298,10 @@ func TestStrategyAssetClient_Non2xxSurfacesStatusAndBody(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, err := NewStrategyAssetClient(StrategyAssetConfig{BaseURL: srv.URL})
+	c, err := NewStrategyAssetClient(StrategyAssetConfig{BaseURL: srv.URL, Carrier: AssetCarrierDSL})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), dslSource)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "status 409")
 	assert.Contains(t, err.Error(), "strategy already exists",
@@ -308,11 +320,21 @@ func TestNewStrategyAssetClient_RequiresBaseURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "base url is empty")
 }
 
-// 缺省值：dsl + market + OnBar + 轮询上界；调用方不传也要有确定的形状。
+// carrier 必须显式给出：静默填 dsl 会把 Go 源码登记到错误的台阶
+// （CORE-AI-GEN-WASM-CARRIER）。
+func TestNewStrategyAssetClient_RequiresCarrier(t *testing.T) {
+	_, err := NewStrategyAssetClient(StrategyAssetConfig{BaseURL: "http://127.0.0.1:8090"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "carrier is required")
+}
+
+// 缺省值：market + OnBar + 轮询上界；调用方不传也要有确定的形状（carrier 除外）。
 func TestNewStrategyAssetClient_Defaults(t *testing.T) {
-	c, err := NewStrategyAssetClient(StrategyAssetConfig{BaseURL: "http://127.0.0.1:8090/"})
+	c, err := NewStrategyAssetClient(StrategyAssetConfig{
+		BaseURL: "http://127.0.0.1:8090/", Carrier: AssetCarrierWASM,
+	})
 	require.NoError(t, err)
-	assert.Equal(t, AssetCarrierDSL, c.Carrier())
+	assert.Equal(t, AssetCarrierWASM, c.Carrier(), "carrier 原样保留，不被缺省覆盖")
 	assert.Equal(t, "http://127.0.0.1:8090", c.cfg.BaseURL, "尾部斜杠要去掉，否则拼出 //api")
 	assert.Equal(t, "market", c.cfg.Scope)
 	assert.Equal(t, "OnBar", c.cfg.Entry)
@@ -329,7 +351,7 @@ func TestStrategyAssetClient_BuildFailureWithoutDetailIsStillReadable(t *testing
 	})
 	require.NoError(t, err)
 
-	_, err = c.Register(context.Background(), "package x\n")
+	_, err = c.Register(context.Background(), wasmGuestSource)
 	require.Error(t, err)
 	assert.True(t, strings.HasPrefix(err.Error(), "build job job-1 failed:"),
 		"无细节时也要能定位到作业：got %q", err.Error())

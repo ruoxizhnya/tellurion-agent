@@ -121,9 +121,10 @@ equitydeep:
 # QT-32-B：AI 生成物登记到 tellurion-strategy 的资产服务（拿服务端签发的
 # strategy_id / version_hash；产物载体再加 artifact_hash）。
 #   url 为空 = 登记端口未注入 ⇒ 编译通过后 fail-closed（不产出无坐标的产物）。
-#   carrier 按 2026-10-25 第三轮裁决 ⑩：默认 dsl，仅 L3 才 wasm（那时必须给
-#   abi_version 与 toolchain）。dsl / builtin / external 不产字节码，不会调
-#   build，artifact_hash 留空。
+#   carrier 是两个台阶，必须与源码形状一致（2026-12-10 `CORE-AI-GEN-WASM-CARRIER`）：
+#   dsl = 表达式定义（YAML），wasm = Go 源语言（//go:wasmexport OnBar + env imports）。
+#   Copilot 生成的是 Go 源码 ⇒ 默认 wasm；dsl/builtin/external 不产字节码、不调
+#   build。登记前 client 会做形状校验，形状不符即 fail-closed（零请求）。
 strategy_asset:
   # 宿主直跑默认本机 :8090；容器里由 compose 的 STRATEGY_ASSET_URL 覆盖成
   # 宿主网关（host.docker.internal:8090，该服务不在本栈内）。
@@ -134,7 +135,7 @@ strategy_asset:
   # 空 = 不发 Authorization：资产服务公开期链路照旧；等 strategy 把 5 条写端点
   # 并入鉴权闸后，空 token 会在登记时以 401 暴露（fail-closed，不静默降级）。
   token: ""
-  carrier: "dsl"
+  carrier: "wasm"
   abi_version: ""
   scope: "market"
   entry: "OnBar"

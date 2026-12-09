@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -94,7 +95,10 @@ func NewStrategyAssetClient(cfg StrategyAssetConfig) (*StrategyAssetClient, erro
 		return nil, fmt.Errorf("strategy asset: base url is empty")
 	}
 	if cfg.Carrier == "" {
-		cfg.Carrier = AssetCarrierDSL
+		// 不做缺省填充：dsl 与 wasm 是两个台阶（表达式定义 / Go ABI 源），
+		// 填一个默认值等于替调用方选错台阶（2026-12-10 carrier 错配收敛，
+		// 见 core `CORE-AI-GEN-WASM-CARRIER`）。
+		return nil, fmt.Errorf("strategy asset: carrier is required (dsl = expression definition; wasm = Go source with //go:wasmexport)")
 	}
 	if _, err := carrierNeedsArtifact(cfg.Carrier); err != nil {
 		return nil, err
@@ -128,6 +132,13 @@ func (c *StrategyAssetClient) Carrier() string { return c.cfg.Carrier }
 // 失败时返回**已经拿到的部分坐标**（例如定义建了、源码传失败了）与错误：
 // 调用方把部分坐标落链，比一行空白更能说明这条生成走到了哪一步。
 func (c *StrategyAssetClient) Register(ctx context.Context, source string) (AssetRef, error) {
+	// 形状校验必须在**任何请求之前**：把一份 core strategy.Strategy 形状的
+	// Go 源码登记成 dsl（或把缺 //go:wasmexport 的源码登记成 wasm），过去会
+	// 静默产出一份「有坐标但不可执行」的资产；错误只在运行期才暴露。
+	if err := ValidateSourceForCarrier(c.cfg.Carrier, c.cfg.Entry, source); err != nil {
+		return AssetRef{Carrier: c.cfg.Carrier}, err
+	}
+
 	needsArtifact, err := carrierNeedsArtifact(c.cfg.Carrier)
 	if err != nil {
 		return AssetRef{}, err
@@ -324,6 +335,70 @@ func carrierNeedsArtifact(carrier string) (bool, error) {
 		return false, nil
 	}
 	return false, fmt.Errorf("strategy asset: unknown carrier %q", carrier)
+}
+
+// ErrSourceCarrierMismatch 表示生成物的形状与所登记的载体台阶不一致
+// （2026-12-10 `CORE-AI-GEN-WASM-CARRIER`）。
+//
+// 两个台阶：dsl = 表达式定义（YAML），wasm = Go 源语言（`//go:wasmexport <entry>`
+// + `//go:wasmimport env ...`）。把 Go 源码登记成 dsl、或把 core
+// `strategy.Strategy` 形状登记成 wasm，都会产出「有坐标但不可执行」的资产。
+var ErrSourceCarrierMismatch = errors.New("strategy asset: source shape does not match carrier")
+
+// ValidateSourceForCarrier 在**任何网络请求之前**校验生成物与载体形状一致。
+//
+// 判据刻意只做结构性检查（不做编译）：真正的编译门在资产服务的 build 作业。
+// 这里拦的是「形状根本不对」——它不可能被下游编译修正，只会在运行期变成
+// 一份永远跑不起来的资产。
+func ValidateSourceForCarrier(carrier, entry, source string) error {
+	if _, err := carrierNeedsArtifact(carrier); err != nil {
+		return err
+	}
+	if strings.TrimSpace(entry) == "" {
+		entry = "OnBar"
+	}
+	src := strings.TrimSpace(source)
+
+	switch carrier {
+	case AssetCarrierDSL:
+		if src == "" {
+			return fmt.Errorf("%w: dsl 载体需要表达式定义（YAML），当前源码为空", ErrSourceCarrierMismatch)
+		}
+		if looksLikeGoSource(src) {
+			return fmt.Errorf("%w: dsl 载体不接受 Go 源码 —— Go 是 wasm 台阶的源语言"+
+				"（//go:wasmexport %s + env imports）；两级台阶见 CORE-AI-GEN-WASM-CARRIER",
+				ErrSourceCarrierMismatch, entry)
+		}
+	case AssetCarrierWASM:
+		if src == "" {
+			return fmt.Errorf("%w: wasm 载体需要 Go ABI 源码，当前为空", ErrSourceCarrierMismatch)
+		}
+		if !strings.Contains(src, "//go:wasmexport "+entry) {
+			return fmt.Errorf("%w: wasm 载体要求导出 //go:wasmexport %s —— 当前源码是 core "+
+				"strategy.Strategy 形状，不是 wasm ABI 形状（CORE-AI-GEN-WASM-CARRIER）",
+				ErrSourceCarrierMismatch, entry)
+		}
+		if strings.Contains(src, "tellurion/pkg/strategy") {
+			return fmt.Errorf("%w: wasm 载体不得 import core 包（tellurion/pkg/strategy）；"+
+				"TinyGo 目标只认 env 白名单导入", ErrSourceCarrierMismatch)
+		}
+	case AssetCarrierSO:
+		// AI 产物不得走原生插件：ADR-024 禁 plugin.Open（Windows 无法验证）。
+		return fmt.Errorf("%w: so 载体禁用于 AI 生成物（ADR-024 禁 plugin.Open）；"+
+			"人工插件走 ADR-001 路径", ErrSourceCarrierMismatch)
+	case AssetCarrierBuiltin, AssetCarrierExternal:
+		if src != "" {
+			return fmt.Errorf("%w: %s 载体不接收 AI 生成源码（它指向已注册实现 / 外部服务）",
+				ErrSourceCarrierMismatch, carrier)
+		}
+	}
+	return nil
+}
+
+// looksLikeGoSource 只回答「这看起来是不是一份 Go 源文件」，不解析语法。
+func looksLikeGoSource(src string) bool {
+	return strings.HasPrefix(src, "package ") || strings.Contains(src, "\npackage ") ||
+		strings.Contains(src, "//go:wasmexport ") || strings.Contains(src, "//go:wasmimport ")
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {
