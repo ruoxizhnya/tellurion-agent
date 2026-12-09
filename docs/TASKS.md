@@ -162,6 +162,16 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
   生产启用仍依赖 `AGENT-COPILOT-WORKING-DIR` ③ 的容器化构建沙箱。TinyGo 权威编译的模板兼容性
   已由 core `CORE-AI-GEN-WASM-CARRIER` C5 于 2026-12-10 真栈实测通过
   （`tinygo/tinygo:0.34.0 -target=wasm-unknown`，产物 703 B，两内核均 completed）。
+- **④b 2026-12-10 补记（资产编译已接回，C6）**：④ 说的是**本仓 Copilot 的本地预检门**
+  （运行镜像无 Go 工具链），它不变；「登记后拿不到 artifact_hash」这条链已由 core
+  `CORE-AI-GEN-WASM-CARRIER` C6 修好 —— `tellurion-strategy:Dockerfile.service`
+  （`tinygo/tinygo:0.34.0` 基底 + `cmd/compiler` + **构建期**生成 `/app/toolchains.lock`）
+  让 `POST /api/strategies/{id}/build` 返回 202 并真产出产物（不再是 503 `compile_unavailable`）。
+  本仓新增活栈腿 `pkg/ai/client/live_register_test.go`：`STRATEGY_ASSET_LIVE_URL` 为空即 skip，
+  设置了就走真三步（create → source → build 轮询到终态），断言服务端签发的
+  `version_hash` / `artifact_hash` 都是 64 位 hex。2026-12-10 真栈实测
+  `strategy_id=st_19d090d10306647512bbf03af5b466c6`、`artifact_hash=0c93dc8b…cdf83a9`，
+  1.03s PASS。跑法：`STRATEGY_ASSET_LIVE_URL=http://localhost:8090 go test ./pkg/ai/client -run TestLiveRegister -count=1 -v`。
 - **⑤ 重开条件**：容器化构建沙箱落地（`AGENT-COPILOT-WORKING-DIR` 解⛔）时，把本地门从 wasip1 预检
   扩展到「与资产服务同一个 TinyGo 镜像」。
 
