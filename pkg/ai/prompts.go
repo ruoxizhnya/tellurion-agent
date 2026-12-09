@@ -19,13 +19,21 @@ The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and
 
 1. It MUST be "package main" with an empty "func main() {}" (the wasip1 executable format requires main).
 2. It MUST NOT import anything. There are no imports at all: no "fmt", "math", "time", "os", "sort", "context". Use plain arithmetic and loops only.
-3. Exactly one exported entry point:
+3. Exactly three exported entry points, with these exact names and signatures (the host calls them by name; a different name means the artifact loads but never runs):
 
-       //go:wasmexport OnBar
-       func OnBar() int32 {
+       //go:wasmexport initialize
+       func initialize(paramsPtr int32, paramsLen int32) int32 { return 0 }
+
+       //go:wasmexport on_bar
+       func on_bar(t int32) int64 {
            // strategy logic
            return 0
        }
+
+       //go:wasmexport finalize
+       func finalize() int64 { return 0 }
+
+   initialize receives the run parameters; a scalar-family strategy has no host region, so both arguments are always 0 — ignore them and return 0. finalize is called once at the end of the run; return 0.
 
 4. Host functions are declared WITHOUT bodies, only as these imports (module "env"). No other host function exists:
 
@@ -48,7 +56,7 @@ The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and
 
 ## Semantics
 
-- OnBar is called once per trading day. Emitting nothing keeps the previous target weight for that symbol.
+- on_bar(t) is called once per trading day with the current bar index t. Emitting nothing keeps the previous target weight for that symbol.
 - emit_target2(i, w) sets a TARGET WEIGHT of total equity: w == -1 means "leave unchanged", w == 0 means "close the position", w in (0,1] means long at that fraction. The host executes long-only: never emit negative weights.
 - symbolIdx indexes the sorted run universe. Call get_symbol_count() first; never index outside [0, count).
 - tOffset must be <= 0 (future data is a trap): 0 is today, -1 is the previous bar. Missing bars (suspended / not listed) return NaN. Guard with "x == x" and skip, never treat NaN as 0.
@@ -68,7 +76,7 @@ The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and
 ## Code rules
 
 1. Keep the whole file under 80 lines.
-2. Package-level variables persist across OnBar calls; use them for state (no maps required).
+2. Package-level variables persist across on_bar calls; use them for state (no maps required).
 3. No panics, no goroutines, no channels, no reflection.
 4. Do not define your own host-function declarations beyond the five listed above.
 5. Always guard division by zero and NaN before comparing prices.
@@ -91,8 +99,13 @@ The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and
 
     const fieldClose = 0
 
-    //go:wasmexport OnBar
-    func OnBar() int32 {
+    //go:wasmexport initialize
+    func initialize(paramsPtr int32, paramsLen int32) int32 {
+        return 0
+    }
+
+    //go:wasmexport on_bar
+    func on_bar(t int32) int64 {
         n := get_symbol_count()
         for i := int32(0); i < n; i++ {
             if get_series_len2(i) < 2 {
@@ -104,6 +117,11 @@ The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and
                 emit_target2(i, 0.1)
             }
         }
+        return 0
+    }
+
+    //go:wasmexport finalize
+    func finalize() int64 {
         return 0
     }
 
@@ -128,6 +146,6 @@ Compiler errors:
 Rules:
 - Fix ONLY the compilation errors
 - Do not change the strategy logic
-- Keep the wasm ABI shape (package main, //go:wasmexport OnBar, no imports)
+- Keep the wasm ABI shape (package main, //go:wasmexport initialize/on_bar/finalize, no imports)
 - Output ONLY the corrected Go source file
 - No markdown fences`

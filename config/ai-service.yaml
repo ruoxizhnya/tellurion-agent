@@ -129,7 +129,7 @@ equitydeep:
 # strategy_id / version_hash；产物载体再加 artifact_hash）。
 #   url 为空 = 登记端口未注入 ⇒ 编译通过后 fail-closed（不产出无坐标的产物）。
 #   carrier 是两个台阶，必须与源码形状一致（2026-12-10 `CORE-AI-GEN-WASM-CARRIER`）：
-#   dsl = 表达式定义（YAML），wasm = Go 源语言（//go:wasmexport OnBar + env imports）。
+#   dsl = 表达式定义（YAML），wasm = Go 源语言（//go:wasmexport on_bar + env imports）。
 #   Copilot 生成的是 Go 源码 ⇒ 默认 wasm；dsl/builtin/external 不产字节码、不调
 #   build。登记前 client 会做形状校验，形状不符即 fail-closed（零请求）。
 strategy_asset:
@@ -147,7 +147,9 @@ strategy_asset:
   # 编译门收敛到同一种形状）。dsl 载体必须留空 abi_version。
   abi_version: "on_bar/2"
   scope: "market"
-  entry: "OnBar"
+  # 入口名 = 宿主调用的 wasm 导出名（core pkg/sandbox/wasm 调 on_bar）；
+  # 不是自由取值 —— 写成 OnBar 会「导出存在但宿主找不到」。
+  entry: "on_bar"
   # 编译服务登记 artifact 时使用的工具链标识；必须与 tellurion-strategy 的
   # 编译器（cmd/compiler / assetservice 的 --compiler-toolchain-name）一致，
   # 否则 build 作业与取件端点会报 ErrArtifactNotFound。部署可用

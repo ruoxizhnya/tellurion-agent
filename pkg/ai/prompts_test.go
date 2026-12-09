@@ -14,7 +14,12 @@ import (
 
 func TestSystemPromptTargetsWasmABIV2(t *testing.T) {
 	required := []string{
-		"//go:wasmexport OnBar",
+		"//go:wasmexport initialize",
+		"func initialize(paramsPtr int32, paramsLen int32) int32",
+		"//go:wasmexport on_bar",
+		"func on_bar(t int32) int64",
+		"//go:wasmexport finalize",
+		"func finalize() int64",
 		"//go:wasmimport env get_bar2",
 		"//go:wasmimport env get_series_len2",
 		"//go:wasmimport env get_date2",
@@ -28,6 +33,9 @@ func TestSystemPromptTargetsWasmABIV2(t *testing.T) {
 		if !strings.Contains(SystemPrompt, want) {
 			t.Errorf("SystemPrompt 缺少 wasm ABI 要素 %q", want)
 		}
+	}
+	if strings.Contains(SystemPrompt, "//go:wasmexport OnBar") {
+		t.Error("SystemPrompt 仍用 OnBar 导出名 —— 宿主按 on_bar 调用，制品会「导出存在但找不到」")
 	}
 	if strings.Contains(SystemPrompt, "tellurion/pkg/strategy") {
 		t.Error("SystemPrompt 仍指向 core strategy 形状 —— 编译成 wasm 后该形状不存在")

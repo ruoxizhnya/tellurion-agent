@@ -26,15 +26,15 @@ import (
 const testVersionHash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 // dslSource 是 dsl 台阶的形状（表达式定义）；wasmGuestSource 是 wasm 台阶的
-// 形状（Go ABI：//go:wasmexport OnBar + env 白名单导入）。两者不能互换——
+// 形状（Go ABI：//go:wasmexport on_bar + env 白名单导入）。两者不能互换——
 // 形状校验就是钉这件事（CORE-AI-GEN-WASM-CARRIER）。
 const (
 	dslSource       = "expression:\n  signal:\n    expression: \"close > 0\"\n"
 	wasmGuestSource = "package main\n\n" +
-		"//go:wasmimport env get_bar\n" +
-		"func getBar(tOffset, fieldID int32) float64\n\n" +
-		"//go:wasmexport OnBar\n" +
-		"func OnBar() int32 { return 0 }\n"
+		"//go:wasmimport env get_bar2\n" +
+		"func get_bar2(symbolIdx, tOffset, fieldID int32) float64\n\n" +
+		"//go:wasmexport on_bar\n" +
+		"func on_bar(t int32) int64 { return 0 }\n"
 )
 
 type recordedCall struct {
@@ -146,7 +146,7 @@ func TestStrategyAssetClient_DSLRegistersSourceWithoutBuild(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(calls[0].body), &create))
 	assert.Equal(t, "dsl", create["carrier"])
 	assert.Equal(t, "market", create["scope"], "缺省 scope 必须显式发，服务端只校验存在")
-	assert.Equal(t, "OnBar", create["entry"])
+	assert.Equal(t, "on_bar", create["entry"], "入口名是宿主调用的导出名，不是自由取值")
 	_, hasABI := create["abi_version"]
 	assert.False(t, hasABI, "dsl 的 abi_version 必须为空（服务端对非空会 invalid_abi_version）")
 
@@ -328,7 +328,7 @@ func TestNewStrategyAssetClient_RequiresCarrier(t *testing.T) {
 	assert.Contains(t, err.Error(), "carrier is required")
 }
 
-// 缺省值：market + OnBar + 轮询上界；调用方不传也要有确定的形状（carrier 除外）。
+// 缺省值：market + on_bar + 轮询上界；调用方不传也要有确定的形状（carrier 除外）。
 func TestNewStrategyAssetClient_Defaults(t *testing.T) {
 	c, err := NewStrategyAssetClient(StrategyAssetConfig{
 		BaseURL: "http://127.0.0.1:8090/", Carrier: AssetCarrierWASM,
@@ -337,7 +337,7 @@ func TestNewStrategyAssetClient_Defaults(t *testing.T) {
 	assert.Equal(t, AssetCarrierWASM, c.Carrier(), "carrier 原样保留，不被缺省覆盖")
 	assert.Equal(t, "http://127.0.0.1:8090", c.cfg.BaseURL, "尾部斜杠要去掉，否则拼出 //api")
 	assert.Equal(t, "market", c.cfg.Scope)
-	assert.Equal(t, "OnBar", c.cfg.Entry)
+	assert.Equal(t, "on_bar", c.cfg.Entry)
 	assert.Equal(t, time.Second, c.cfg.PollInterval)
 	assert.Equal(t, 2*time.Minute, c.cfg.PollTimeout)
 }

@@ -85,8 +85,8 @@ type StrategyAssetClient struct {
 
 // NewStrategyAssetClient 构造客户端，并补齐缺省值后**校验载体**。
 //
-// 缺省：scope=market、entry=OnBar（资产服务对非空只做存在性校验，取值随
-// 定义；这两个是内置载体之外最保守的默认）、poll 1s / 2min。
+// 缺省：scope=market、entry=on_bar（宿主按名字调用 wasm 导出，入口名不是自由
+// 取值；这两个是内置载体之外最保守的默认）、poll 1s / 2min。
 // 未知载体在这里就拒绝：等请求打到服务端再被拒，错误里只剩一个 400。
 func NewStrategyAssetClient(cfg StrategyAssetConfig) (*StrategyAssetClient, error) {
 	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -107,7 +107,7 @@ func NewStrategyAssetClient(cfg StrategyAssetConfig) (*StrategyAssetClient, erro
 		cfg.Scope = "market"
 	}
 	if cfg.Entry == "" {
-		cfg.Entry = "OnBar"
+		cfg.Entry = "on_bar"
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = time.Second
@@ -355,7 +355,9 @@ func ValidateSourceForCarrier(carrier, entry, source string) error {
 		return err
 	}
 	if strings.TrimSpace(entry) == "" {
-		entry = "OnBar"
+		// 入口名就是宿主调用的 wasm 导出名（pkg/sandbox/wasm 的 on_bar）。
+		// 用 OnBar 会让制品「导出存在但宿主找不到」—— 2026-12-10 C5 真栈实测。
+		entry = "on_bar"
 	}
 	src := strings.TrimSpace(source)
 

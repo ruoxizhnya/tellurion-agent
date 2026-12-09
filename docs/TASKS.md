@@ -146,16 +146,22 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **① 目标**：Copilot 生成的是 wasm 台阶的源语言（host ABI `on_bar/2`），本地编译门用
   `GOOS=wasip1 GOARCH=wasm` 编译**同一种形状**，而不是 core `strategy.Strategy` 形状。
 - **② 做了什么**：`pkg/ai/prompts.go` 换成 ABI v2 模板（`package main` + 空 `main`、零 import、
-  五个 `//go:wasmimport env` 标量、`//go:wasmexport OnBar`、权重语义 `-1` 不动 / `0` 清仓 / `(0,1]` 多头）；
+  五个 `//go:wasmimport env` 标量、三个 `//go:wasmexport` 入口 `initialize` / `on_bar` / `finalize`、
+  权重语义 `-1` 不动 / `0` 清仓 / `(0,1]` 多头）；
   `pkg/copilot` 的 `BuildExecutor.Run` 增加 env，构建目录优先 `copilot.wasm_working_dir`；
   `cmd/ai/builders.go` 透传到 kit `runner.Options.Env`；`config/ai-service.yaml` 的
   `abi_version` 改 `on_bar/2`、`toolchain` 明写 `tinygo 0.34.0`，新增 `config/copilot-wasm/go.mod`。
+- **②b 2026-12-10 C5 订正**：导出名原为 `OnBar`，而 core 宿主按 `on_bar` / `initialize` / `finalize`
+  调用 —— 真栈实测「制品加载成功但 `initialize` 找不到」。模板与 client 的 `entry` 缺省
+  （`config/ai-service.yaml: strategy_asset.entry`）一并改为 `on_bar`；TinyGo 0.34.0 实测接受
+  任意导出名（`-target=wasm-unknown` 编译通过，产物 703 B）。
 - **③ 判据**：`go test ./pkg/ai -run 'TestSystemPrompt|TestPromptTemplate'`（模板在 wasip1 下真编译通过，
   无 Go 才 skip）；`go test ./pkg/copilot -run TestCopilotService_Run_BuildUsesWasmABIEnv`。
   破坏验证（独立 worktree）：摘掉 `GOOS/GOARCH` ⇒ 前者红；把模板的 `func main() {}` 改坏 ⇒ 编译腿红。
 - **④ 边界（未解决，不虚报）**：运行镜像 `alpine:3.19` 无 Go 工具链，本地门只在 CI / 开发机生效；
-  生产启用仍依赖 `AGENT-COPILOT-WORKING-DIR` ③ 的容器化构建沙箱。TinyGo 权威编译（`-target=wasm-unknown`）
-  的模板兼容性属于 `C5` 端到端，不在本条声称。
+  生产启用仍依赖 `AGENT-COPILOT-WORKING-DIR` ③ 的容器化构建沙箱。TinyGo 权威编译的模板兼容性
+  已由 core `CORE-AI-GEN-WASM-CARRIER` C5 于 2026-12-10 真栈实测通过
+  （`tinygo/tinygo:0.34.0 -target=wasm-unknown`，产物 703 B，两内核均 completed）。
 - **⑤ 重开条件**：容器化构建沙箱落地（`AGENT-COPILOT-WORKING-DIR` 解⛔）时，把本地门从 wasip1 预检
   扩展到「与资产服务同一个 TinyGo 镜像」。
 
