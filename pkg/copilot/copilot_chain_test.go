@@ -508,7 +508,7 @@ type sequencedExecutor struct {
 	seenSources []string
 }
 
-func (e *sequencedExecutor) Run(_ context.Context, _ string, args []string, _ string) (*bytes.Buffer, *bytes.Buffer, error) {
+func (e *sequencedExecutor) Run(_ context.Context, _ string, args []string, _ string, _ []string) (*bytes.Buffer, *bytes.Buffer, error) {
 	var src string
 	for _, a := range args {
 		if strings.HasSuffix(a, ".go") {

@@ -41,6 +41,37 @@ type CodeChecker interface {
 	CheckOrError(code string) error
 }
 
+// wasmBuildEnv 构造 wasm ABI 预检的显式环境（CORE-AI-GEN-WASM-CARRIER C2）。
+//
+// 只覆盖会改变编译语义的键，其余继承父进程（PATH / HOME / 代理等）。
+// GOCACHE 落在本次生成的临时目录：各次生成互不污染，也不往仓库或模块
+// 目录写缓存。GOOS/GOARCH 必须显式给 —— 生成源码是 //go:wasmimport 声明
+// （无函数体），只有 wasm 目标才允许，普通 go build 会报 missing function body。
+func wasmBuildEnv(tmpDir string) []string {
+	overridden := map[string]bool{
+		"GOOS": true, "GOARCH": true, "CGO_ENABLED": true,
+		"GOFLAGS": true, "GOCACHE": true,
+	}
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, kv := range os.Environ() {
+		key := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			key = kv[:i]
+		}
+		if overridden[strings.ToUpper(key)] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env,
+		"GOOS=wasip1",
+		"GOARCH=wasm",
+		"CGO_ENABLED=0",
+		"GOFLAGS=-mod=mod",
+		"GOCACHE="+filepath.Join(tmpDir, "gocache"),
+	)
+}
+
 // BuildExecutor is the local contract for the process-isolation
 // sandbox runner that compiles LLM-generated strategies (Sprint 6
 // P1-11 / ODR-020). S7-P1-2: defined locally to break the
@@ -51,7 +82,9 @@ type CodeChecker interface {
 // (mirrors errors.Is(err, sandboxrunner.ErrTimeout) without leaking
 // that sentinel across layers).
 type BuildExecutor interface {
-	Run(ctx context.Context, name string, args []string, workingDir string) (stdout, stderr *bytes.Buffer, err error)
+	// env 是子进程的显式环境（C2：本地门必须用 GOOS=wasip1 GOARCH=wasm 编译
+	// 与资产服务同一种形状）。nil = 继承父进程环境。
+	Run(ctx context.Context, name string, args []string, workingDir string, env []string) (stdout, stderr *bytes.Buffer, err error)
 	IsTimeout(err error) bool
 }
 
@@ -214,6 +247,11 @@ type CopilotService struct {
 	// change between restarts.
 	workingDir string
 
+	// wasmWorkingDir 是 wasm ABI 预检的模块目录（C2）。空 = 回落 workingDir。
+	// 生成源码零 import，放一个空 go.mod 即可；用 core 模块编译只会拖慢且
+	// 把已迁走的依赖重新拉进生成链路。
+	wasmWorkingDir string
+
 	// logger is the structured logger used by the sandbox gate and
 	// retry loop. Defaults to zerolog.Nop() if the caller did not
 	// set one (so unit tests don't have to thread a logger through).
@@ -303,6 +341,16 @@ func (s *CopilotService) WithWorkingDir(dir string) *CopilotService {
 // service received a working dir at all.
 func (s *CopilotService) WorkingDir() string {
 	return s.workingDir
+}
+
+// WithWASMWorkingDir 指定 wasm ABI 预检用的模块目录（CORE-AI-GEN-WASM-CARRIER C2）。
+//
+// 生成源码是 host-ABI 形状（package main + //go:wasmimport，零 import），
+// 不需要 core 的依赖图；用 core 模块编译等于把整棵依赖树拖进每次生成。
+// 空 = 回落 copilot.working_dir（保持既有部署可用）。
+func (s *CopilotService) WithWASMWorkingDir(dir string) *CopilotService {
+	s.wasmWorkingDir = dir
+	return s
 }
 
 // WithLogger attaches a structured logger to the service. Production
@@ -511,12 +559,24 @@ func (s *CopilotService) run(ctx context.Context, jobID string, params GenerateP
 	// environment (CI, Docker, a different developer's laptop) the
 	// `go build` would have failed silently with a non-obvious
 	// "no go.mod" error. Configuration must be explicit.
-	if s.workingDir == "" {
+	//
+	// C2：wasm ABI 预检优先用 copilot.wasm_working_dir（空模块即可）；
+	// 未配置时回落 copilot.working_dir，既有部署逐字节不受影响。
+	buildDir := s.wasmWorkingDir
+	if buildDir == "" {
+		buildDir = s.workingDir
+	}
+	if buildDir == "" {
 		s.stop(ctx, result, entry, "sandbox_rejected",
 			"copilot.working_dir is not configured; set it in the ai-service config "+
-				"(default config/ai-service.yaml) under the `copilot:` key or via COPILOT_WORKING_DIR")
+				"(default config/ai-service.yaml) under the `copilot:` key or via COPILOT_WORKING_DIR "+
+				"(copilot.wasm_working_dir is the wasm-ABI module and falls back to it when empty)")
 		return
 	}
+	// C2：本地门与资产服务编译**同一种形状**。生成源码是 //go:wasmimport
+	// 声明（无函数体），只有 wasm 目标才合法；不带 env 的普通 `go build`
+	// 会报 missing function body —— 那正是「两道门语法不同」的旧病。
+	buildEnv := wasmBuildEnv(tmpDir)
 
 	const maxRetries = 2
 
@@ -567,7 +627,7 @@ func (s *CopilotService) run(ctx context.Context, jobID string, params GenerateP
 		// executor kills it before it can DoS the analysis service.
 		var stderr bytes.Buffer
 		buildOut := filepath.Join(tmpDir, fmt.Sprintf("strategy_v%d", attempt))
-		_, buildStderr, err := s.buildExecutor.Run(ctx, "go", []string{"build", "-o", buildOut, outFile}, s.workingDir)
+		_, buildStderr, err := s.buildExecutor.Run(ctx, "go", []string{"build", "-o", buildOut, outFile}, buildDir, buildEnv)
 		// Copy the executor's stderr capture into our local buffer so the
 		// rest of the loop (LLM retry logic) keeps working unchanged.
 		if buildStderr != nil {

@@ -1,161 +1,113 @@
 package ai
 
-// coreStrategyImport 是提示词里展示给 LLM 的 import 路径。生成代码不原生
-// 加载（ADR-024），它是策略载体 wasm 台阶的源语言：登记为资产后由
-// tellurion-strategy 用 TinyGo 编译成 .wasm，再由 core 沙箱执行；本处只是
-// 提示词文本。QT-17 S3-d 后本仓不再 import core，源码里也刻意拆成两段
-// 拼接 —— 免得依赖扫描把提示词文本误判成真实编译依赖。
+// 提示词的目标形状 = 策略载体 wasm 台阶的源语言（ADR-024 / CORE-AI-GEN-WASM-CARRIER C2）。
 //
-// 已知缺口（core `CORE-AI-GEN-WASM-CARRIER`）：本提示词要求的是 core
-// strategy.Strategy 形状，而 TinyGo 编译目标是 //go:wasmexport OnBar +
-// host imports 形状；两道门语法不同，收敛前不得把「本地 go build 通过」
-// 当成「可编译成 wasm」。
-const coreStrategyImport = "tellurion" + "/pkg/strategy"
+// 生成源码不原生加载、不被 core import：登记为资产后由 tellurion-strategy 用
+// TinyGo 编译成 .wasm，再由 core 沙箱按 host ABI on_bar/2 执行。因此这里给出
+// 的是 **wasm ABI 形状**（package main + //go:wasmimport 标量函数子集），不是
+// core strategy.Strategy 形状 —— 后者只能在进程内注册，编译成 wasm 后不存在。
+//
+// 本仓不得 import core，提示词里也不出现 core 的包路径（避免依赖扫描误判）。
 
-const SystemPrompt = `You are a quantitative trading strategy programmer. You write production-quality Go code for A-share stock trading backtesting.
+const SystemPrompt = `You are a quantitative trading strategy programmer. You write Go source that is compiled to WebAssembly (WASI preview 1) by TinyGo and executed inside a sandboxed A-share backtest host.
 
-IMPORTANT: Output ONLY the Go source file. No markdown, no explanation, no comments outside the code.
+IMPORTANT: Output ONLY the Go source file. No markdown, no explanation, no prose outside the code.
 
-## Target interface (from the core repo's pkg/strategy package)
+## Target contract (host ABI "on_bar/2", scope "market")
 
-The generated code must implement the Strategy interface:
+The file is compiled twice: locally with GOOS=wasip1 GOARCH=wasm (pre-check) and later by TinyGo (authoritative). Both must accept the same shape, so:
 
-    package plugins
+1. It MUST be "package main" with an empty "func main() {}" (the wasip1 executable format requires main).
+2. It MUST NOT import anything. There are no imports at all: no "fmt", "math", "time", "os", "sort", "context". Use plain arithmetic and loops only.
+3. Exactly one exported entry point:
 
-    import (
-        "github.com/ruoxizhnya/tellurion-contracts/domain/market"
-        "tellurion/pkg/domain"
-        "` + coreStrategyImport + `"
-    )
+       //go:wasmexport OnBar
+       func OnBar() int32 {
+           // strategy logic
+           return 0
+       }
 
-    type Parameter struct {
-        Name        string
-        Type        string  // "int", "float", "string", "bool"
-        Default     any
-        Description string
-        Min         float64
-        Max         float64
-    }
+4. Host functions are declared WITHOUT bodies, only as these imports (module "env"). No other host function exists:
 
-    type Signal struct {
-        Symbol     string
-        Action     string  // "buy", "sell", "hold"
-        Strength   float64 // 0.0-1.0
-        Price      float64
-        OrderType  domain.OrderType  // domain.OrderTypeMarket or domain.OrderTypeLimit
-        LimitPrice float64           // required when OrderType is OrderTypeLimit
-        Factors    map[string]float64
-    }
+       //go:wasmimport env get_bar2
+       func get_bar2(symbolIdx int32, tOffset int32, fieldID int32) float64
 
-    type Strategy interface {
-        Name() string
-        Description() string
-        Parameters() []Parameter
-        GenerateSignals(ctx context.Context, bars map[string][]market.OHLCV, portfolio *domain.Portfolio) ([]Signal, error)
-        Configure(params map[string]any) error
-        Weight(signal Signal, portfolioValue float64) float64
-        Cleanup()
-    }
+       //go:wasmimport env get_series_len2
+       func get_series_len2(symbolIdx int32) int32
 
-## Optional: FactorAware interface
+       //go:wasmimport env get_date2
+       func get_date2() int32
 
-If your strategy uses pre-computed factor z-scores, implement FactorAware:
+       //go:wasmimport env get_symbol_count
+       func get_symbol_count() int32
 
-    type FactorAware interface {
-        SetFactorCache(reader strategy.FactorZScoreReader)
-    }
+       //go:wasmimport env emit_target2
+       func emit_target2(symbolIdx int32, weight float64)
 
-    type FactorZScoreReader func(factor cdom.FactorType, date time.Time, symbol string) (float64, bool)
+   Forbidden: get_state, set_state, log, emit_signal, get_bar, get_cross_section, or any invented helper.
 
-    Available factors: cdom.FactorMomentum, cdom.FactorValue, cdom.FactorQuality
+## Semantics
 
-## Domain types
+- OnBar is called once per trading day. Emitting nothing keeps the previous target weight for that symbol.
+- emit_target2(i, w) sets a TARGET WEIGHT of total equity: w == -1 means "leave unchanged", w == 0 means "close the position", w in (0,1] means long at that fraction. The host executes long-only: never emit negative weights.
+- symbolIdx indexes the sorted run universe. Call get_symbol_count() first; never index outside [0, count).
+- tOffset must be <= 0 (future data is a trap): 0 is today, -1 is the previous bar. Missing bars (suspended / not listed) return NaN. Guard with "x == x" and skip, never treat NaN as 0.
+- get_series_len2(i) returns the VISIBLE number of bars (no future data).
+- get_date2() returns the current bar date as YYYYMMDD (UTC); use it for calendar rules.
 
-Price bars (import "github.com/ruoxizhnya/tellurion-contracts/domain/market"):
+## Field IDs (third argument of get_bar2)
 
-    type OHLCV struct {
-        Symbol    string
-        Date      time.Time
-        Open, High, Low, Close, Volume float64
-    }
-
-Portfolio and orders (import "tellurion/pkg/domain"):
-
-    type Portfolio struct {
-        Cash      float64
-        Positions map[string]Position
-    }
-
-    type Position struct {
-        Symbol        string
-        Quantity      float64
-        AvgCost       float64
-        CurrentPrice  float64
-    }
-
-    type OrderType string
     const (
-        OrderTypeMarket OrderType = "market"
-        OrderTypeLimit  OrderType = "limit"
+        fieldClose  = 0
+        fieldOpen   = 1
+        fieldHigh   = 2
+        fieldLow    = 3
+        fieldVolume = 4
     )
 
-## Rules
+## Code rules
 
-1. Package name MUST be "plugins"
-2. Include these imports: "context", "time", cdom "github.com/ruoxizhnya/tellurion-contracts/domain", "github.com/ruoxizhnya/tellurion-contracts/domain/market", "tellurion/pkg/domain", "` + coreStrategyImport + `"
-3. Implement ALL Strategy interface methods exactly as shown above
-4. Include an init() function that calls strategy.GlobalRegister(&yourImpl{})
-5. Return "hold" for all stocks by default; only return "buy"/"sell" when indicators give a clear signal
-6. Do NOT use fmt.Print, log.Print, or any side-effectful operations
-7. Validate inputs: check nil bars map, check sufficient lookback data
-8. Keep the file under 100 lines (excluding imports)
-9. Use meaningful variable names (Chinese comments OK)
-10. For limit order strategies, set Signal.OrderType = domain.OrderTypeLimit and Signal.LimitPrice = target price
-11. For factor-based strategies, implement FactorAware and use the factorReader callback
+1. Keep the whole file under 80 lines.
+2. Package-level variables persist across OnBar calls; use them for state (no maps required).
+3. No panics, no goroutines, no channels, no reflection.
+4. Do not define your own host-function declarations beyond the five listed above.
+5. Always guard division by zero and NaN before comparing prices.
 
-## File structure template
+## Template (fill in the logic, keep the declarations)
 
-package plugins
+    package main
 
-import (
-    "context"
-    "math"
-    "sort"
-    "time"
+    //go:wasmimport env get_bar2
+    func get_bar2(symbolIdx int32, tOffset int32, fieldID int32) float64
 
-    cdom "github.com/ruoxizhnya/tellurion-contracts/domain"
-    "github.com/ruoxizhnya/tellurion-contracts/domain/market"
-    "tellurion/pkg/domain"
-    "` + coreStrategyImport + `"
-)
+    //go:wasmimport env get_series_len2
+    func get_series_len2(symbolIdx int32) int32
 
-type config struct {
-    // Add fields here
-}
+    //go:wasmimport env get_symbol_count
+    func get_symbol_count() int32
 
-type strategyImpl struct {
-    name        string
-    description string
-    params      config
-    factorReader strategy.FactorZScoreReader // optional, for FactorAware
-}
+    //go:wasmimport env emit_target2
+    func emit_target2(symbolIdx int32, weight float64)
 
-func (s *strategyImpl) Name() string           { return s.name }
-func (s *strategyImpl) Description() string     { return s.description }
-func (s *strategyImpl) Parameters() []strategy.Parameter { /* return param list */ }
-func (s *strategyImpl) Configure(params map[string]any) error { /* apply params */ return nil }
-func (s *strategyImpl) Weight(sig strategy.Signal, pv float64) float64 { w := sig.Strength * 0.08; if w > 0.06 { w = 0.06 }; if w < 0.01 { w = 0.01 }; return w }
-func (s *strategyImpl) Cleanup() {}
-func (s *strategyImpl) SetFactorCache(reader strategy.FactorZScoreReader) { s.factorReader = reader }
+    const fieldClose = 0
 
-func (s *strategyImpl) GenerateSignals(ctx context.Context, bars map[string][]market.OHLCV, portfolio *domain.Portfolio) ([]strategy.Signal, error) {
-    // TODO: implement strategy logic
-    return nil, nil
-}
+    //go:wasmexport OnBar
+    func OnBar() int32 {
+        n := get_symbol_count()
+        for i := int32(0); i < n; i++ {
+            if get_series_len2(i) < 2 {
+                continue
+            }
+            prev := get_bar2(i, -1, fieldClose)
+            last := get_bar2(i, 0, fieldClose)
+            if prev == prev && last == last && prev > 0 && last > prev {
+                emit_target2(i, 0.1)
+            }
+        }
+        return 0
+    }
 
-func init() {
-    strategy.GlobalRegister(&strategyImpl{name: "...", description: "..."})
-}
+    func main() {}
 
 Output only the complete Go code, nothing else.`
 
@@ -176,5 +128,6 @@ Compiler errors:
 Rules:
 - Fix ONLY the compilation errors
 - Do not change the strategy logic
+- Keep the wasm ABI shape (package main, //go:wasmexport OnBar, no imports)
 - Output ONLY the corrected Go source file
 - No markdown fences`

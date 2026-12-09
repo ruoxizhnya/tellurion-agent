@@ -111,6 +111,13 @@ copilot:
   # 类型住在契约仓，本仓已无 pkg/domain；消费方实现以 tellurion-agent 的 copilot 为准）。
   # 空 = 拒绝构建（fail closed, status="sandbox_rejected"）。
   working_dir: ""
+  # wasm ABI 预检用的模块目录（CORE-AI-GEN-WASM-CARRIER C2）。生成源码是
+  # package main + //go:wasmimport（零 import），放一个空 go.mod 即可；用 core
+  # 模块编译只会把已迁走的依赖重新拖进生成链路。空 = 回落 working_dir。
+  # 预检固定以 GOOS=wasip1 GOARCH=wasm 编译（与资产服务的编译门同形状）；
+  # 生产镜像今天没有 Go 工具链（AGENT-COPILOT-WORKING-DIR ⛔），该门只在
+  # CI / 开发机生效，容器内启用仍依赖容器化构建沙箱。
+  wasm_working_dir: "config/copilot-wasm"
 
 # equitydeep 研究档案（EQD-P2-1 的 research.profile 工具）：vault 回退路径。
 # 键 equitydeep.vault_path（env EQUITYDEEP_VAULT_PATH）；空 = 关闭 vault 回退，
@@ -136,10 +143,16 @@ strategy_asset:
   # 并入鉴权闸后，空 token 会在登记时以 401 暴露（fail-closed，不静默降级）。
   token: ""
   carrier: "wasm"
-  abi_version: ""
+  # wasm 目标的 host ABI 与实例模型（CORE-AI-GEN-WASM-CARRIER C2：生成侧与
+  # 编译门收敛到同一种形状）。dsl 载体必须留空 abi_version。
+  abi_version: "on_bar/2"
   scope: "market"
   entry: "OnBar"
-  toolchain: ""
+  # 编译服务登记 artifact 时使用的工具链标识；必须与 tellurion-strategy 的
+  # 编译器（cmd/compiler / assetservice 的 --compiler-toolchain-name）一致，
+  # 否则 build 作业与取件端点会报 ErrArtifactNotFound。部署可用
+  # STRATEGY_ASSET_TOOLCHAIN 覆盖。
+  toolchain: "tinygo 0.34.0"
   poll_interval: 1s
   poll_timeout: 2m
 

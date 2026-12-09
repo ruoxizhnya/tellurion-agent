@@ -10,6 +10,7 @@ package copilot
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -410,6 +411,45 @@ func TestCopilotService_Run_StaticcheckRejectsPanic(t *testing.T) {
 
 	assert.Equal(t, "sandbox_rejected", status)
 	assert.Contains(t, buildErr, "panic")
+}
+
+// TestCopilotService_Run_BuildUsesWasmABIEnv 钉住 C2 的本地门形状：
+// 生成源码按 GOOS=wasip1 GOARCH=wasm 编译，且工作目录优先用
+// copilot.wasm_working_dir（空模块），不去解析 core 的依赖图。
+func TestCopilotService_Run_BuildUsesWasmABIEnv(t *testing.T) {
+	mock := &ai.MockClient{
+		Configured:       true,
+		GenerateResponse: "package main\n\nfunc main() {}\n",
+	}
+	exec := &stubBuildExecutor{}
+	wasmDir := t.TempDir()
+	coreDir := t.TempDir()
+	svc := newCopilotWithMock(mock).
+		WithBuildExecutor(exec).
+		WithWorkingDir(coreDir).
+		WithWASMWorkingDir(wasmDir)
+
+	res := svc.Generate(context.Background(), GenerateParams{Description: "wasm gate"})
+	require.NotNil(t, res)
+	waitTerminal(t, svc, res.JobID, 2*time.Second)
+
+	assert.Equal(t, wasmDir, exec.buildDir(),
+		"wasm ABI pre-check must run in copilot.wasm_working_dir, not the core module")
+
+	env := exec.buildEnv()
+	var goos, goarch int
+	for _, kv := range env {
+		switch {
+		case kv == "GOOS=wasip1":
+			goos++
+		case kv == "GOARCH=wasm":
+			goarch++
+		}
+	}
+	assert.Equal(t, 1, goos, "GOOS=wasip1 must be set exactly once")
+	assert.Equal(t, 1, goarch, "GOARCH=wasm must be set exactly once")
+	assert.Contains(t, strings.Join(env, "\n"), "GOCACHE=",
+		"build cache must be redirected into the per-run temp dir")
 }
 
 // waitTerminal polls GetJob until the run() goroutine has written a

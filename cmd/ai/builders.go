@@ -124,9 +124,10 @@ func NewSandboxRunnerAdapter(logger zerolog.Logger) *SandboxRunnerAdapter {
 	return &SandboxRunnerAdapter{r: runner.New(opts...)}
 }
 
-// Run 实现 strategy.BuildExecutor。
-func (a *SandboxRunnerAdapter) Run(ctx context.Context, name string, args []string, workingDir string) (*bytes.Buffer, *bytes.Buffer, error) {
-	return a.r.Run(ctx, name, args, runner.Options{Dir: workingDir})
+// Run 实现 copilot.BuildExecutor。env 非 nil 时显式交给 runner（C2：wasm
+// ABI 预检需要 GOOS/GOARCH/GOCACHE），nil 则继承父进程环境。
+func (a *SandboxRunnerAdapter) Run(ctx context.Context, name string, args []string, workingDir string, env []string) (*bytes.Buffer, *bytes.Buffer, error) {
+	return a.r.Run(ctx, name, args, runner.Options{Dir: workingDir, Env: env})
 }
 
 // IsTimeout 实现 strategy.BuildExecutor。
@@ -151,7 +152,8 @@ func BuildCopilot(v *viper.Viper, chain copilot.ChainSink, assets copilot.AssetR
 		WithChainSink(chain).
 		WithAssetRegistrar(assets).
 		WithLogger(logger.With().Str("component", "copilot").Logger()).
-		WithWorkingDir(v.GetString("copilot.working_dir"))
+		WithWorkingDir(v.GetString("copilot.working_dir")).
+		WithWASMWorkingDir(v.GetString("copilot.wasm_working_dir"))
 	logger.Info().
 		Bool("ai_configured", copilotService.IsConfigured()).
 		Bool("asset_registrar", assets != nil).

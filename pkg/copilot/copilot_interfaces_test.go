@@ -97,10 +97,16 @@ type stubBuildExecutor struct {
 	mu              sync.Mutex
 	compiledSource  string
 	compiledSources int32
+	lastEnv         []string
+	lastDir         string
 }
 
-func (s *stubBuildExecutor) Run(ctx context.Context, name string, args []string, workingDir string) (*bytes.Buffer, *bytes.Buffer, error) {
+func (s *stubBuildExecutor) Run(ctx context.Context, name string, args []string, workingDir string, env []string) (*bytes.Buffer, *bytes.Buffer, error) {
 	atomic.AddInt32(&s.runCalls, 1)
+	s.mu.Lock()
+	s.lastEnv = env
+	s.lastDir = workingDir
+	s.mu.Unlock()
 	if s.stdout == nil {
 		s.stdout = &bytes.Buffer{}
 	}
@@ -131,6 +137,20 @@ func (s *stubBuildExecutor) compiled() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.compiledSource
+}
+
+// buildEnv 返回最后一次构建收到的显式环境。
+func (s *stubBuildExecutor) buildEnv() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastEnv
+}
+
+// buildDir 返回最后一次构建的工作目录。
+func (s *stubBuildExecutor) buildDir() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastDir
 }
 
 // ---- Tests ---------------------------------------------------------------
