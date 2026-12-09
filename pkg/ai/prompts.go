@@ -1,8 +1,15 @@
 package ai
 
-// coreStrategyImport 是提示词里展示给 LLM 的 import 路径（生成代码是
-// artifact，不执行；ADR-024）。QT-17 S3-d 后本仓不再 import core，源码里
-// 也刻意拆成两段拼接 —— 免得依赖扫描把提示词文本误判成真实编译依赖。
+// coreStrategyImport 是提示词里展示给 LLM 的 import 路径。生成代码不原生
+// 加载（ADR-024），它是策略载体 wasm 台阶的源语言：登记为资产后由
+// tellurion-strategy 用 TinyGo 编译成 .wasm，再由 core 沙箱执行；本处只是
+// 提示词文本。QT-17 S3-d 后本仓不再 import core，源码里也刻意拆成两段
+// 拼接 —— 免得依赖扫描把提示词文本误判成真实编译依赖。
+//
+// 已知缺口（core `CORE-AI-GEN-WASM-CARRIER`）：本提示词要求的是 core
+// strategy.Strategy 形状，而 TinyGo 编译目标是 //go:wasmexport OnBar +
+// host imports 形状；两道门语法不同，收敛前不得把「本地 go build 通过」
+// 当成「可编译成 wasm」。
 const coreStrategyImport = "tellurion" + "/pkg/strategy"
 
 const SystemPrompt = `You are a quantitative trading strategy programmer. You write production-quality Go code for A-share stock trading backtesting.
