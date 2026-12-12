@@ -28,8 +28,8 @@ truth:
   tasks: docs/TASKS.md
 
 status: evergreen
-last-verified: 2026-11-12
-verified-by: 2026-11-12 补 `docs/runbook.md`（起停、`/healthz`（兼容 `/health`）vs `/readyz`、DB 不可达、`ai.*` 迁移缺失、`AI not configured`、`chain sink not configured`、`sandbox_rejected` 分支），命令/端口/env 逐项对照代码、`Dockerfile`、`deploy/compose.yaml`；此前 2026-11-11 实读 README / AGENTS / ARCHITECTURE / api-schema / db-schema / dataflow / config/ai-service.yaml / deploy/compose.yaml / go.mod；端口与端点数量未写入
+last-verified: 2026-12-12
+verified-by: 2026-12-12 按 13 仓口径复核：实读本卡正文（含 ADR-038 / ADR-041 口径与四族反代边界），机器校验 frontmatter / truth 路径 / 仓名 / 边互认 / requires 与工作区 go.mod；未发现漂移；端口与端点数量未写入。此前 2026-11-12 补 runbook 并逐项对照代码、Dockerfile 与 compose
 ---
 
 # 服务卡：tellurion-agent
