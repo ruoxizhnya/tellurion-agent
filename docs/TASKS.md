@@ -165,6 +165,9 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
     wasm 覆盖项（secret 不再跨界）；② 构建失败时 `buildErr` 在 stderr 为空时回落
     `err.Error()`，拒绝原因不再被吞。判据 `TestWasmBuildEnv_OnlySandboxAllowlistedKeys` /
     `TestCopilotService_Run_BuildFailureKeepsExecutorReason`（破坏验证见 commit）。
+    ③ 沙箱侧再补一条：请求里的 `PATH/HOME/TMPDIR` 一律丢弃，由沙箱用镜像环境重建
+    （`baseEnvKeys` / `baseEnv`）——调用方容器的 PATH 没有 `/usr/local/go/bin`，
+    转发后构建报 `go: exec: line 6: go: not found`。判据 `TestValidate_DropsBaseEnvKeys`。
   - 本条状态改为 ✅（真栈验收在 `CORE-AI-GEN-WASM-CARRIER` 阶段 5 记录）。
 
 ### CORE-AI-GEN-WASM-CARRIER-C2 · 生成目标与本地编译门收敛到 wasm ABI [P2] ✅（2026-12-10）

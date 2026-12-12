@@ -40,6 +40,13 @@ var envAllowlist = map[string]struct{}{
 // deniedBuildFlags 是能让 `go build` 执行任意命令 / 读任意文件的开关。
 var deniedBuildFlags = []string{"-toolexec", "-exec", "-overlay"}
 
+// baseEnvKeys 是**沙箱自己说了算**的键：子进程看到的是沙箱镜像的文件系统，
+// 调用方容器里的 PATH/HOME/TMPDIR 在这里没有意义。转发调用方的 PATH 会让
+// `go` 直接找不到（2026-12-12 真栈：ai-service 的 PATH 没有
+// /usr/local/go/bin，构建报 `go: exec: line 6: go: not found`）。
+// 请求里带这几个键不报错，一律丢弃，由 baseEnv 用沙箱进程环境重建。
+var baseEnvKeys = map[string]struct{}{"PATH": {}, "HOME": {}, "TMPDIR": {}}
+
 type execRequest struct {
 	Argv []string `json:"argv"`
 	Dir  string   `json:"dir"`
@@ -135,7 +142,10 @@ func (s *server) handleExec(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-	stdout, stderr, runErr := s.runner.Run(ctx, req.Argv[0], req.Argv[1:], runner.Options{Dir: dir, Env: env})
+	// baseEnv 在前、调用方白名单 env 在后：基础键已在 validate 里被丢弃，
+	// 这里不会出现同名覆盖。
+	childEnv := append(s.baseEnv(), env...)
+	stdout, stderr, runErr := s.runner.Run(ctx, req.Argv[0], req.Argv[1:], runner.Options{Dir: dir, Env: childEnv})
 
 	resp := execResponse{}
 	if stdout != nil {
@@ -192,12 +202,27 @@ func (s *server) validate(req execRequest) (string, []string, error) {
 		if !ok || name == "" {
 			return "", nil, errors.New("env must be NAME=VALUE")
 		}
+		if _, base := baseEnvKeys[name]; base {
+			continue // 沙箱自有，见 baseEnvKeys 注释
+		}
 		if _, allowed := envAllowlist[name]; !allowed {
 			return "", nil, fmt.Errorf("env %s is not allowed", name)
 		}
 		env = append(env, kv)
 	}
 	return dir, env, nil
+}
+
+// baseEnv 用沙箱进程环境重建 PATH/HOME/TMPDIR —— 工具链位置由镜像决定，
+// 不由调用方声明。
+func (s *server) baseEnv() []string {
+	env := make([]string, 0, len(baseEnvKeys))
+	for _, k := range []string{"PATH", "HOME", "TMPDIR"} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 // isAbsoluteArg 判定参数是否是绝对路径。

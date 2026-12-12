@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +55,38 @@ func TestValidate_Whitelist(t *testing.T) {
 				t.Fatalf("job was accepted but must be rejected: %+v", req)
 			}
 		})
+	}
+}
+
+// TestValidate_DropsBaseEnvKeys：调用方带 PATH/HOME/TMPDIR 不报错也不生效——
+// 工具链位置由沙箱镜像决定（2026-12-12 真栈 `go: exec: line 6: go: not found`
+// 的回归护栏）。
+func TestValidate_DropsBaseEnvKeys(t *testing.T) {
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "job1")
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	s := &server{root: root, timeout: 30 * time.Second}
+	req := execRequest{
+		Argv: []string{"go", "build", "-o", filepath.Join(jobDir, "out"), filepath.Join(jobDir, "main.go")},
+		Dir:  jobDir,
+		Env:  []string{"PATH=/nowhere/bin", "HOME=/nowhere", "TMPDIR=/nowhere", "GOOS=wasip1"},
+	}
+	_, env, err := s.validate(req)
+	if err != nil {
+		t.Fatalf("request carrying base env keys must be accepted: %v", err)
+	}
+	for _, kv := range env {
+		for _, base := range []string{"PATH=", "HOME=", "TMPDIR="} {
+			if strings.HasPrefix(kv, base) {
+				t.Fatalf("%s must be dropped, caller's value leaked: %q", base, kv)
+			}
+		}
+	}
+	child := append(s.baseEnv(), env...)
+	if !strings.Contains(strings.Join(child, "\n"), "PATH="+os.Getenv("PATH")) {
+		t.Fatalf("child env must carry the sandbox PATH, got %q", child)
 	}
 }
 
