@@ -43,25 +43,27 @@ type CodeChecker interface {
 
 // wasmBuildEnv 构造 wasm ABI 预检的显式环境（CORE-AI-GEN-WASM-CARRIER C2）。
 //
-// 只覆盖会改变编译语义的键，其余继承父进程（PATH / HOME / 代理等）。
-// GOCACHE 落在本次生成的临时目录：各次生成互不污染，也不往仓库或模块
-// 目录写缓存。GOOS/GOARCH 必须显式给 —— 生成源码是 //go:wasmimport 声明
-// （无函数体），只有 wasm 目标才允许，普通 go build 会报 missing function body。
+// 只透传构建沙箱白名单内的键（cmd/buildsandbox 的 envAllowlist），不继承整个
+// 父进程环境：远端执行器会把这份 env 原样发给沙箱，而沙箱对白名单外的键直接
+// 400 拒绝（实测 `rejected: env HOSTNAME is not allowed`，2026-12-12 真栈），
+// 同时 ai-service 的进程环境里有 DB 口令与 LLM key —— 伸到沙箱边界是事故。
+// GOCACHE 落在本次生成的临时目录：各次生成互不污染，也不往仓库或模块目录写
+// 缓存。GOOS/GOARCH 必须显式给 —— 生成源码是 //go:wasmimport 声明（无函数
+// 体），只有 wasm 目标才允许，普通 go build 会报 missing function body。
 func wasmBuildEnv(tmpDir string) []string {
-	overridden := map[string]bool{
-		"GOOS": true, "GOARCH": true, "CGO_ENABLED": true,
-		"GOFLAGS": true, "GOCACHE": true,
+	inherited := map[string]bool{
+		"HOME": true, "PATH": true, "TMPDIR": true,
+		"GOPATH": true, "GOMODCACHE": true,
 	}
-	env := make([]string, 0, len(os.Environ())+5)
+	env := make([]string, 0, len(inherited)+5)
 	for _, kv := range os.Environ() {
-		key := kv
-		if i := strings.IndexByte(kv, '='); i >= 0 {
-			key = kv[:i]
-		}
-		if overridden[strings.ToUpper(key)] {
+		i := strings.IndexByte(kv, '=')
+		if i < 0 {
 			continue
 		}
-		env = append(env, kv)
+		if inherited[kv[:i]] {
+			env = append(env, kv)
+		}
 	}
 	return append(env,
 		"GOOS=wasip1",
@@ -634,7 +636,14 @@ func (s *CopilotService) run(ctx context.Context, jobID string, params GenerateP
 			stderr.Write(buildStderr.Bytes())
 		}
 		if err != nil {
+			// 远端执行器的拒绝原因（如沙箱 400 / 不可达）不在 stderr 里：
+			// 只取 stderr 会把 chain 的 build_error 写成空串，读库的人只能
+			// 看到「失败了」。两者都空时用 err 兜底（2026-12-12 真栈：
+			// `rejected: env HOSTNAME is not allowed` 曾整条丢失）。
 			buildErr := stderr.String()
+			if buildErr == "" {
+				buildErr = err.Error()
+			}
 			if s.buildExecutor.IsTimeout(err) {
 				s.logger.Warn().
 					Err(err).

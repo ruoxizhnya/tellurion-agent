@@ -157,6 +157,14 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
     为 0700，降权到其他 uid 会读不到源码；改用「只读根 + 无出网 + 全部 capability 丢弃 +
     命令白名单 + 资源限额」收敛。**启动期遗留清扫未做**（copilot 仍靠 `defer os.RemoveAll`），
     崩溃遗留登记为残留。
+  - **真栈暴露与修复（2026-12-12，随阶段 5 端到端）**：容器里 ai-service 的进程环境含
+    `HOSTNAME` / `DATABASE_PASSWORD` / `AI_API_KEY`，而 `wasmBuildEnv` 原先把整个
+    `os.Environ()` 交给远端执行器 → 沙箱白名单 400（`rejected: env HOSTNAME is not allowed`），
+    生成腿三次尝试全部 `build_failed` 且 chain 的 `build_error` 为空。两处修复：
+    ① `wasmBuildEnv` 只透传沙箱白名单内的 `HOME/PATH/TMPDIR/GOPATH/GOMODCACHE` + 五个
+    wasm 覆盖项（secret 不再跨界）；② 构建失败时 `buildErr` 在 stderr 为空时回落
+    `err.Error()`，拒绝原因不再被吞。判据 `TestWasmBuildEnv_OnlySandboxAllowlistedKeys` /
+    `TestCopilotService_Run_BuildFailureKeepsExecutorReason`（破坏验证见 commit）。
   - 本条状态改为 ✅（真栈验收在 `CORE-AI-GEN-WASM-CARRIER` 阶段 5 记录）。
 
 ### CORE-AI-GEN-WASM-CARRIER-C2 · 生成目标与本地编译门收敛到 wasm ABI [P2] ✅（2026-12-10）

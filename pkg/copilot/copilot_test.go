@@ -10,6 +10,7 @@ package copilot
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -450,6 +451,56 @@ func TestCopilotService_Run_BuildUsesWasmABIEnv(t *testing.T) {
 	assert.Equal(t, 1, goarch, "GOARCH=wasm must be set exactly once")
 	assert.Contains(t, strings.Join(env, "\n"), "GOCACHE=",
 		"build cache must be redirected into the per-run temp dir")
+}
+
+// TestWasmBuildEnv_OnlySandboxAllowlistedKeys 钉住 2026-12-12 真栈暴露的形状：
+// 远端执行器把 env 原样发给构建沙箱，而沙箱只认 envAllowlist 里的键，其余
+// 一律 400。转发整个 os.Environ() 时 ai-service 的 HOSTNAME / DB 口令 /
+// LLM key 都会撞上这条白名单（真栈实测 `rejected: env HOSTNAME is not allowed`），
+// 生成腿因此全部 build_failed 且 build_error 为空。
+func TestWasmBuildEnv_OnlySandboxAllowlistedKeys(t *testing.T) {
+	t.Setenv("HOSTNAME", "ai-service")
+	t.Setenv("DATABASE_PASSWORD", "secret-should-not-cross")
+	t.Setenv("AI_API_KEY", "llm-key-should-not-cross")
+	tmp := t.TempDir()
+
+	env := wasmBuildEnv(tmp)
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{"HOSTNAME=", "DATABASE_PASSWORD=", "AI_API_KEY="} {
+		assert.NotContains(t, joined, forbidden,
+			"%s must not be forwarded to the build sandbox (allowlist rejects it)", forbidden)
+	}
+	assert.Contains(t, joined, "GOCACHE="+filepath.Join(tmp, "gocache"),
+		"GOCACHE must still be redirected into the per-run temp dir")
+	assert.Contains(t, joined, "GOOS=wasip1")
+	assert.Contains(t, joined, "GOARCH=wasm")
+}
+
+// TestCopilotService_Run_BuildFailureKeepsExecutorReason：远端执行器的拒绝
+// 原因不在 stderr 里（只说「沙箱 400 / 不可达」），旧实现只取 stderr 会把
+// chain 的 build_error 写成空串。终态的 BuildErr 必须带上 err 文本。
+func TestCopilotService_Run_BuildFailureKeepsExecutorReason(t *testing.T) {
+	mock := &ai.MockClient{
+		Configured:       true,
+		GenerateResponse: "package main\n\nfunc main() {}\n",
+	}
+	exec := &stubBuildExecutor{err: errors.New("copilot: build sandbox rejected the job: HTTP 400: rejected: env HOSTNAME is not allowed")}
+	svc := newCopilotWithMock(mock).
+		WithBuildExecutor(exec).
+		WithWorkingDir(t.TempDir())
+
+	res := svc.Generate(context.Background(), GenerateParams{Description: "env leak"})
+	require.NotNil(t, res)
+	waitTerminal(t, svc, res.JobID, 2*time.Second)
+
+	job := svc.GetJob(res.JobID)
+	job.Lock()
+	status, buildErr := job.Status, job.BuildErr
+	job.Unlock()
+
+	assert.Equal(t, "build_failed", status)
+	assert.Contains(t, buildErr, "env HOSTNAME is not allowed",
+		"executor rejection reason must reach the job, not be swallowed by an empty stderr")
 }
 
 // waitTerminal polls GetJob until the run() goroutine has written a
