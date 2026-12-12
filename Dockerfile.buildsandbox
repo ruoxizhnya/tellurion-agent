@@ -15,12 +15,13 @@ RUN CGO_ENABLED=0 go build -o /out/buildsandbox ./cmd/buildsandbox
 
 FROM golang:1.26.11-alpine
 RUN apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /work /work/.cache/go-build
+    && mkdir -p /work /work/.cache/go-build /work/.tmp
 COPY --from=build /go/pkg/mod /go/pkg/mod
 COPY --from=build /out/buildsandbox /app/buildsandbox
 ENV HOME=/work \
     GOCACHE=/work/.cache/go-build \
-    GOMODCACHE=/go/pkg/mod
+    GOMODCACHE=/go/pkg/mod \
+    TMPDIR=/work/.tmp
 WORKDIR /work
 EXPOSE 8095
 HEALTHCHECK --interval=10s --timeout=3s \

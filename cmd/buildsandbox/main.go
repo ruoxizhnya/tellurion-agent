@@ -69,13 +69,26 @@ func main() {
 	if err != nil {
 		log.Fatalf("buildsandbox: resolve work root: %v", err)
 	}
+	// 卷会遮住镜像里预建的目录：启动时补建 Go 工具链的可写位置，否则
+	// `go build` 会在 /work/.tmp（TMPDIR）或 GOCACHE 处报 read-only / not found。
+	for _, dir := range []string{
+		filepath.Join(absRoot, ".tmp"),
+		filepath.Join(absRoot, ".cache", "go-build"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Fatalf("buildsandbox: prepare %s: %v", dir, err)
+		}
+	}
 	s := &server{
 		root:    absRoot,
 		timeout: *timeout,
 		runner: runner.New(
 			runner.WithTimeout(*timeout),
 			runner.WithLimits(runner.Limits{
-				MemoryBytes: 1 << 30, // 1 GiB
+				// Go 编译器预留大量虚拟地址空间（arena / mmap），RLIMIT_AS 按虚拟内存
+				// 计，1 GiB 会在编译 runtime 时直接 OOM（实测 274 MiB 占用即触发）。
+				// 4 GiB 是虚拟地址上限；真实内存由 compose 的 mem_limit 收敛。
+				MemoryBytes: 4 << 30,
 				CPUSeconds:  25,
 				OpenFiles:   256,
 			}),
