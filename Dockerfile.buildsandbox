@@ -1,0 +1,28 @@
+# Copilot 构建沙箱镜像（CORE-AI-GEN-WASM-CARRIER 阶段 4）。
+#
+# 与 ai-service 镜像分离的原因：ai-service 持有 DB 口令与 LLM key，不应该为了
+# `go build` 把整条 Go 工具链装进同一个镜像。本镜像只跑 cmd/buildsandbox：
+# 只接受 `go build` 白名单命令，绝对路径必须落在 /work 内。
+#
+# 模块缓存来自构建期的 `go mod download`：沙箱无出网，生成代码所需的依赖必须
+# 已在镜像里，否则编译失败（这是有意的信任边界，不是缺陷）。
+FROM golang:1.26.11-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/buildsandbox ./cmd/buildsandbox
+
+FROM golang:1.26.11-alpine
+RUN apk add --no-cache ca-certificates tzdata \
+    && mkdir -p /work /work/.cache/go-build
+COPY --from=build /go/pkg/mod /go/pkg/mod
+COPY --from=build /out/buildsandbox /app/buildsandbox
+ENV HOME=/work \
+    GOCACHE=/work/.cache/go-build \
+    GOMODCACHE=/go/pkg/mod
+WORKDIR /work
+EXPOSE 8095
+HEALTHCHECK --interval=10s --timeout=3s \
+    CMD wget -qO- http://127.0.0.1:8095/healthz || exit 1
+ENTRYPOINT ["/app/buildsandbox"]

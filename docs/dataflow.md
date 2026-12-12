@@ -183,3 +183,18 @@ agent 侧的顺序：
 - 表结构 → `docs/db-schema.md`
 - 接口形状 → `docs/api-schema.md`
 - 本文件只讲**流向与顺序**，不重复字段定义。
+
+## 4.1 Copilot 编译腿（阶段 4，2026-12-12）
+
+```
+LLM 生成源码 → copilot 写作业目录（TMPDIR=/work/tmp，共享卷）
+   → BuildExecutor（进程内 runner 或 RemoteBuildExecutor）
+   → [远端] POST /v1/exec {argv:["go","build",...], dir, env} → ai-build-sandbox
+        ├─ 白名单：只允许 go build；绝对路径必须在 /work 内；拒 -toolexec/-exec/-overlay
+        ├─ infrastructure：仅 internal 网络（无出网）、只读根、cap_drop ALL、30s/1GiB
+        └─ 返回 {exit_code, stdout, stderr, timed_out}
+   → 失败原因回给生成循环（stderr 原文），产物留在共享卷由 copilot 清理
+```
+
+- 选择规则：`COPILOT_BUILD_SANDBOX_URL` 非空 ⇒ 远端；空 ⇒ 进程内 runner（仅 CI / 开发机）。
+- 沙箱**不**替代资产服务的编译门：这里只是本地预检，真编译仍在 `tellurion-strategy`。

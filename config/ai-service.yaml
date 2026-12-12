@@ -115,9 +115,14 @@ copilot:
   # package main + //go:wasmimport（零 import），放一个空 go.mod 即可；用 core
   # 模块编译只会把已迁走的依赖重新拖进生成链路。空 = 回落 working_dir。
   # 预检固定以 GOOS=wasip1 GOARCH=wasm 编译（与资产服务的编译门同形状）；
-  # 生产镜像今天没有 Go 工具链（AGENT-COPILOT-WORKING-DIR ⛔），该门只在
-  # CI / 开发机生效，容器内启用仍依赖容器化构建沙箱。
+  # 生产镜像（alpine）没有 Go 工具链，该门只在 CI / 开发机生效。
   wasm_working_dir: "config/copilot-wasm"
+  # 构建沙箱地址（CORE-AI-GEN-WASM-CARRIER 阶段 4）。非空时 Copilot 的
+  # `go build` 腿派发到独立容器（cmd/buildsandbox）：无出网、只读根、命令白名单；
+  # 空 = 保持进程内 runner（仅 CI / 开发机可用）。生产装配见
+  # tellurion:deploy/compose/copilot-sandbox.override.yml。
+  # env: COPILOT_BUILD_SANDBOX_URL
+  build_sandbox_url: ""
 
 # equitydeep 研究档案（EQD-P2-1 的 research.profile 工具）：vault 回退路径。
 # 键 equitydeep.vault_path（env EQUITYDEEP_VAULT_PATH）；空 = 关闭 vault 回退，

@@ -114,7 +114,7 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
 - **实测**：`go build/vet/test ./... -count=1 -p 1` 全 0；总覆盖 65.1%（门 60%），`pkg/ai/tools` 93.8%。
 - **⑤ 证据**：`reports/v2/E-V02-1/mutation.log`（把闸门改成只记日志继续执行 ⇒ exit 1，红在副作用计数断言；还原 SHA256 一致后 exit 0）。
 
-### AGENT-COPILOT-WORKING-DIR · 容器里 `copilot.working_dir` 为空，代码生成必被沙箱拒绝 [P1] ⛔
+### AGENT-COPILOT-WORKING-DIR · 容器里 `copilot.working_dir` 为空，代码生成必被沙箱拒绝 [P1] ✅（2026-12-12，形态 B）
 
 - **① 目标**：给容器形态的 copilot 一个**满足四条底线的构建沙箱**（每作业独立目录、路径不逃出沙箱根、跑完清理、命令白名单），让 `POST /api/copilot/generate` 能走到 build 腿；不是只填一个路径。
 - **② 上下文（2026-11-11 取证，结论：同进程方案不够）**：
@@ -140,6 +140,24 @@ completed-2026-11-13: `AGENT-PROBE-HEALTHZ` / `AGENT-README-DEPENDENCY-WORDING` 
   `pkg/copilot` 的 `Run` 现在接收显式 env，本地门固定 `GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0` +
   每作业 `GOCACHE`，并优先使用 `copilot.wasm_working_dir`（空模块）编译零 import 的 ABI 源码。
   但**本条维持 ⛔**：那只是「CI / 开发机上形状一致」，运行镜像仍无 Go 工具链，容器内启用仍取决于本节 ③ 的容器化沙箱。
+
+- **落地（2026-12-12，选定 B，随 `CORE-AI-GEN-WASM-CARRIER` 阶段 4）**：
+  - 新增 `cmd/buildsandbox`（agent）：只接 `POST /v1/exec`，白名单 `go build`；绝对路径必须落在
+    `-work-root`（默认 `/work`）内；`-toolexec` / `-exec` / `-overlay` 一律拒；env 只透传
+    `GOOS/GOARCH/CGO_ENABLED/GOCACHE/GOMODCACHE/GOPATH/GOFLAGS/HOME/TMPDIR/PATH`；
+    kit runner 30s / 1GiB / 25 CPU 秒。判据 `TestValidate_Whitelist`（9 条拒绝腿）+ `TestValidate_MissingDir`。
+  - 新增 `pkg/copilot/remote_executor.go`：`RemoteBuildExecutor` 实现原 `BuildExecutor` 接口
+    （调用点零改动），非零退出映射为 error、`timed_out` 映射为 `ErrRemoteBuildTimeout`；
+    `BuildCopilot` 在 `COPILOT_BUILD_SANDBOX_URL` 非空时切到远端执行器，空则保持本地 runner。
+    判据 `TestRemoteBuildExecutor_*` 三条。
+  - 新增 `Dockerfile.buildsandbox`（golang:1.26.11-alpine + 构建期预热模块缓存，无出网可用）
+    与 core 的 `deploy/compose/copilot-sandbox.override.yml`（internal 网络无出网、`read_only`
+    根、`cap_drop: ALL`、`no-new-privileges`、共享 `/work` 卷）。
+  - **与 ③ 的偏差（如实登记）**：沙箱进程仍以 uid 0 运行。作业目录由 ai-service 以 root 创建且
+    为 0700，降权到其他 uid 会读不到源码；改用「只读根 + 无出网 + 全部 capability 丢弃 +
+    命令白名单 + 资源限额」收敛。**启动期遗留清扫未做**（copilot 仍靠 `defer os.RemoveAll`），
+    崩溃遗留登记为残留。
+  - 本条状态改为 ✅（真栈验收在 `CORE-AI-GEN-WASM-CARRIER` 阶段 5 记录）。
 
 ### CORE-AI-GEN-WASM-CARRIER-C2 · 生成目标与本地编译门收敛到 wasm ABI [P2] ✅（2026-12-10）
 

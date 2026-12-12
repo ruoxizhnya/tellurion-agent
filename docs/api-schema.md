@@ -359,3 +359,14 @@ verified-by: 2026-12-07 M0 补做 —— 新增 `GET /api/explore/runs/{runID}/r
 - 不做数据抓取（在 data）
 - 不做策略执行沙箱（在 core 的 WASM host）
 - 不直连 core 表（QT-17 之后连 `pkg/storage` 都不 import）
+
+## 6. 内部服务：构建沙箱（`cmd/buildsandbox`，2026-12-12）
+
+- `POST /v1/exec`，body `{argv:[...], dir, env?}` → `{exit_code, stdout, stderr, timed_out}`。
+  只接受 `argv[0]=="go" && argv[1]=="build"`；`dir` 与 argv 里的绝对路径必须在 `-work-root`
+  （默认 `/work`）内；`-toolexec` / `-exec` / `-overlay` 拒绝；env 仅白名单
+  （`GOOS/GOARCH/CGO_ENABLED/GOCACHE/GOMODCACHE/GOPATH/GOFLAGS/HOME/TMPDIR/PATH`）。
+- `GET /healthz` → 200。
+- 部署约束：只在 internal 网络（无出网）、只读根、`cap_drop: ALL`、`no-new-privileges`，
+  与 ai-service 共享 `/work` 作业卷；**不对外发布端口**。
+- 失败语义：白名单拒绝 → 400；编译失败 → 200 + `exit_code≠0`；超时 → 200 + `timed_out=true`。

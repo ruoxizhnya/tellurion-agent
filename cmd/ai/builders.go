@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -145,10 +146,22 @@ func (a *SandboxRunnerAdapter) IsTimeout(err error) bool {
 // QT-32-B 起多注入一个资产登记端口：编译通过后由它拿回真坐标；它同样是
 // fail-closed 的（nil → 编译通过也不放过）。
 func BuildCopilot(v *viper.Viper, chain copilot.ChainSink, assets copilot.AssetRegistrar, aiStore *aistore.Store, logger zerolog.Logger) *copilot.CopilotService {
+	// 生产镜像（alpine）没有 Go 工具链：本地 runner 只在 CI / 开发机可用。
+	// 配了 sandbox URL 就把 build 腿派发到独立构建容器（无出网 / 只读根 /
+	// 非 root，与 ai-service 共享作业卷）；没配则保持原行为（本地 runner），
+	// 但生产里 working_dir 为空仍会在 copilot 里 fail-closed。
+	var executor copilot.BuildExecutor = NewSandboxRunnerAdapter(logger)
+	if sandboxURL := strings.TrimSpace(v.GetString("copilot.build_sandbox_url")); sandboxURL != "" {
+		executor = copilot.NewRemoteBuildExecutor(sandboxURL)
+		logger.Info().
+			Str("build_sandbox", sandboxURL).
+			Msg("copilot build step runs in the sandbox container")
+	}
+
 	copilotService := copilot.NewCopilotService().
 		WithLLMClient(newLLMClient(aiStore)).
 		WithCodeChecker(StaticCheckAdapter{}).
-		WithBuildExecutor(NewSandboxRunnerAdapter(logger)).
+		WithBuildExecutor(executor).
 		WithChainSink(chain).
 		WithAssetRegistrar(assets).
 		WithLogger(logger.With().Str("component", "copilot").Logger()).
